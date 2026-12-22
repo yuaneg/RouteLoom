@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>LSUIElement</key><true/>
+<key>CFBundleExecutable</key><string>RouteLoomUI</string>
+<key>CFBundleIdentifier</key><string>local.yuaneg.dualvpn</string>
+<key>CFBundleIconFile</key><string>App.icns</string>
+<key>CFBundleName</key><string>RouteLoom</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>

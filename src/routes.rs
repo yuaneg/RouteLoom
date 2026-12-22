@@ -1,0 +1,310 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PushedRoute {
+    net: Ip,
+    prefix: u32,
+}
+impl PushedRoute {
+    fn parse(option: &str) -> Option<Self> {
+        let mut args = option.split_whitespace();
+        if args.next()? != "route" {
+            return None;
+        }
+        let net = args.next()?.parse::<Ip>().ok()?;
+        let mask = u32::from(
+            args.next()
+                .unwrap_or("255.255.255.255")
+                .parse::<Ip>()
+                .ok()?,
+        );
+        let prefix = mask.leading_ones();
+        if prefix == 0 || mask != u32::MAX << (32 - prefix) || args.next() == Some("net_gateway") {
+            return None;
+        }
+        Some(Self {
+            net: Ip::from(u32::from(net) & mask),
+            prefix,
+        })
+    }
+    fn covers(&self, ip: Ip) -> bool {
+        (u32::from(ip) ^ u32::from(self.net)).leading_zeros() >= self.prefix
+    }
+}
+#[test]
+fn pushed_routes() {
+    let r = PushedRoute::parse("route 10.77.0.0 255.255.0.0 vpn_gateway 20").unwrap();
+    assert!(r.covers("10.77.0.42".parse().unwrap()));
+    assert!(!r.covers("10.25.0.233".parse().unwrap()));
+    assert!(PushedRoute::parse("route 192.0.2.1").unwrap().prefix == 32);
+    for line in [
+        "redirect-gateway def1",
+        "route 0.0.0.0 0.0.0.0",
+        "route 10.0.0.0 255.0.255.0",
+        "route 10.0.0.0 255.0.0.0 net_gateway",
+    ] {
+        assert!(PushedRoute::parse(line).is_none());
+    }
+}
+impl std::fmt::Display for PushedRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.prefix == 32 {
+            write!(f, "{}", self.net)
+        } else {
+            write!(f, "{}/{}", self.net, self.prefix)
+        }
+    }
+}
+impl PushedRoute {
+    fn host(net: Ip) -> Self {
+        Self { net, prefix: 32 }
+    }
+    fn private(self) -> bool {
+        let [a, b, _, _] = self.net.octets();
+        match (a, b) {
+            (10, _) => self.prefix >= 8,
+            (172, 16..=31) => self.prefix >= 12,
+            (192, 168) => self.prefix >= 16,
+            _ => false,
+        }
+    }
+    fn cidr(s: &str) -> Result<Self> {
+        let (address, bits) = s.split_once('/').unwrap_or((s, "32"));
+        let route = Self {
+            net: address.parse()?,
+            prefix: bits.parse()?,
+        };
+        ensure!(
+            (1..=32).contains(&route.prefix)
+                && route.net == Ip::from(u32::from(route.net) & (u32::MAX << (32 - route.prefix))),
+            "网段无效"
+        );
+        Ok(route)
+    }
+}
+impl PushedRoute {
+    fn subtract(self, other: Self, out: &mut Vec<Self>) {
+        if other.prefix <= self.prefix && other.covers(self.net) {
+            return;
+        }
+        if !self.covers(other.net) {
+            out.push(self);
+            return;
+        }
+        let prefix = self.prefix + 1;
+        let right = Ip::from(u32::from(self.net) | (1 << (32 - prefix)));
+        for net in [self.net, right] {
+            Self { net, prefix }.subtract(other, out)
+        }
+    }
+}
+fn without(mut list: Vec<PushedRoute>, blocked: &[PushedRoute]) -> Vec<PushedRoute> {
+    for &ban in blocked {
+        let mut next = vec![];
+        for r in list {
+            r.subtract(ban, &mut next)
+        }
+        list = next;
+    }
+    list.sort_by_key(|r| (r.prefix, r.net));
+    let mut keep: Vec<PushedRoute> = vec![];
+    for r in list {
+        if !keep.iter().any(|b| b.covers(r.net)) {
+            keep.push(r)
+        }
+    }
+    keep
+}
+fn local_networks() -> Result<Vec<PushedRoute>> {
+    let mut nets = vec![];
+    // The live LAN prefix can change after moving between Wi-Fi networks.
+    unsafe {
+        let mut head = std::ptr::null_mut();
+        checked(libc::getifaddrs(&mut head))?;
+        let mut ptr = head;
+        while !ptr.is_null() {
+            let a = &*ptr;
+            ptr = a.ifa_next;
+            if a.ifa_addr.is_null()
+                || a.ifa_netmask.is_null()
+                || (*a.ifa_addr).sa_family as i32 != libc::AF_INET
+                || a.ifa_flags & libc::IFF_UP as u32 == 0
+            {
+                continue;
+            }
+            let addr = Ip::from(
+                (*(a.ifa_addr as *const libc::sockaddr_in))
+                    .sin_addr
+                    .s_addr
+                    .to_ne_bytes(),
+            );
+            let mask = Ip::from(
+                (*(a.ifa_netmask as *const libc::sockaddr_in))
+                    .sin_addr
+                    .s_addr
+                    .to_ne_bytes(),
+            );
+            if let Some(net) = PushedRoute::parse(&format!("route {addr} {mask}")) {
+                nets.push(net)
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+    Ok(nets)
+}
+fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result<Vec<PushedRoute>> {
+    ensure!(!profile.id.is_empty(), "线路 ID 无效");
+    let dir =
+        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/DualVPN");
+    let cache = dir.join("Pushed");
+    fs::create_dir_all(&cache)?;
+    let private: Vec<_> = push.iter().copied().filter(|r| r.private()).collect();
+    let text = private
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dest = cache.join(&profile.id);
+    if fs::read_to_string(&dest).ok().as_ref() != Some(&text) {
+        let tmp = cache.join(format!("{}.{}.tmp", profile.id, std::process::id()));
+        fs::write(&tmp, text)?;
+        fs::rename(tmp, dest)?;
+    }
+    let mut blocked = local_networks()?;
+    blocked.extend([PushedRoute::host(ip), PushedRoute::host(gw)]);
+    let profiles: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(dir.join("profiles.json"))?)?;
+    let position = profiles
+        .iter()
+        .position(|p| p["id"] == profile.id)
+        .unwrap_or(usize::MAX);
+    let mut rivals = vec![];
+    for (other, p) in profiles.into_iter().enumerate() {
+        if let Some(id) = p["id"].as_str().filter(|v| safe_id(v) && *v != profile.id) {
+            if let Ok(routes) = fs::read_to_string(cache.join(id)) {
+                for line in routes.lines() {
+                    rivals.push((PushedRoute::cidr(line)?, other < position));
+                }
+            }
+        }
+    }
+    let mut plan = prioritize(private, &blocked, &rivals);
+    // Preserve only exact, previously authorised public hosts that this
+    // server actually pushed during the current connection.
+    for &r in push {
+        if r.prefix == 32
+            && !r.private()
+            && !blocked.iter().any(|b| b.covers(r.net))
+            && !plan.contains(&r)
+            && grant(unsafe { libc::getuid() }, ip, gw, r).is_ok_and(|key| approved(&key))
+        {
+            plan.push(r);
+        }
+    }
+    ensure!(plan.len() <= 128, "分流规则过多");
+    Ok(plan)
+}
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+#[test]
+fn exclude_overlap() -> Result<()> {
+    let r = PushedRoute::cidr("10.77.0.0/16")?;
+    let skip = [
+        PushedRoute::cidr("10.77.21.0/24")?,
+        PushedRoute::cidr("10.77.23.0/24")?,
+    ];
+    let plan = without(vec![r, r], &skip);
+    for i in 0..65536u32 {
+        let ip = Ip::from(u32::from(r.net) + i);
+        assert_eq!(
+            plan.iter().filter(|r| r.covers(ip)).count(),
+            usize::from(!skip.iter().any(|b| b.covers(ip)))
+        );
+    }
+    assert!(without(vec![r], &[PushedRoute::cidr("10.0.0.0/8")?]).is_empty());
+    Ok(())
+}
+
+// Split a broad route around the other profile's more-specific networks.
+// Equal prefixes use saved profile order, independent of connection timing.
+fn prioritize(
+    routes: Vec<PushedRoute>,
+    local: &[PushedRoute],
+    rivals: &[(PushedRoute, bool)],
+) -> Vec<PushedRoute> {
+    let mut winners = vec![];
+    for own in routes {
+        let excluded: Vec<_> = rivals
+            .iter()
+            .filter(|(r, first)| r.prefix > own.prefix || (*first && r.prefix == own.prefix))
+            .map(|(r, _)| *r)
+            .collect();
+        winners.extend(without(vec![own], &excluded));
+    }
+    without(winners, local)
+}
+#[test]
+fn prefer_specific() -> Result<()> {
+    let broad = PushedRoute::cidr("10.77.0.0/16")?;
+    let child = PushedRoute::cidr("10.77.21.0/24")?;
+    assert_eq!(prioritize(vec![child], &[], &[(broad, true)]), vec![child]);
+    assert!(!prioritize(vec![broad], &[], &[(child, false)])
+        .iter()
+        .any(|r| r.covers(child.net)));
+    assert!(prioritize(vec![child], &[], &[(child, true)]).is_empty());
+    assert_eq!(prioritize(vec![child], &[], &[(child, false)]), vec![child]);
+    assert!(prioritize(vec![child], &[broad], &[]).is_empty());
+    Ok(())
+}
+
+#[test]
+fn multiple_vpns_partition_every_address() -> Result<()> {
+    let broad = PushedRoute::cidr("10.77.0.0/16")?;
+    let specific = PushedRoute::cidr("10.77.21.0/24")?;
+    let narrow = PushedRoute::cidr("10.77.21.128/25")?;
+    let lan = PushedRoute::cidr("10.77.21.192/26")?;
+    let pushed = [broad, specific, narrow, specific];
+    let plans: Vec<_> = pushed
+        .iter()
+        .enumerate()
+        .map(|(i, &own)| {
+            let others: Vec<_> = pushed
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(j, &r)| (r, j < i))
+                .collect();
+            prioritize(vec![own], &[lan], &others)
+        })
+        .collect();
+    for offset in 0..65536 {
+        let addr = Ip::from(u32::from(broad.net) + offset);
+        let winners: Vec<_> = plans
+            .iter()
+            .enumerate()
+            .filter(|(_, plan)| plan.iter().any(|r| r.covers(addr)))
+            .map(|(i, _)| i)
+            .collect();
+        let expected = if lan.covers(addr) {
+            vec![]
+        } else if narrow.covers(addr) {
+            vec![2]
+        } else if specific.covers(addr) {
+            vec![1]
+        } else {
+            vec![0]
+        };
+        assert_eq!(winners, expected, "{addr}");
+    }
+    Ok(())
+}
+
+// Watch atomic cache renames, including the first push from a new peer.
+// Also detect profile reorder/removal without polling network destinations.
+fn route_stamp() -> Result<(SystemTime, SystemTime)> {
+    let dir =
+        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/DualVPN");
+    Ok((
+        fs::metadata(dir.join("Pushed"))?.modified()?,
+        fs::metadata(dir.join("profiles.json"))?.modified()?,
+    ))
+}

@@ -1,0 +1,16 @@
+/target/
+*.app/
+.DS_Store
+*.ovpn
+*.conf
+*.key
+*.p12
+*.pfx
+*.crt
+*.pem
+*.log
+*.zip
+.env*
+profiles.json
+/docs/
+/双线连接.command
