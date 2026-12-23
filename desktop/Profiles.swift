@@ -63,6 +63,7 @@ enum Vault {
     @Published var secret=""
     @Published var keyPassword=""
     @Published var prefix=""
+    @Published var showAdvanced=false
     @Published var error=""
     let index:Int?
     init(_ p:Profile,_ i:Int?){value=p;index=i}
