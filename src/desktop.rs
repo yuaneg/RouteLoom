@@ -88,20 +88,47 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
         !routes.is_empty() || dns.servers.contains(&gw),
         "无路由或网关 DNS"
     );
+    s.read_exact(&mut size)?;
+    let length = u16::from_be_bytes(size) as usize;
+    ensure!(length <= 13000, "代理例外过长");
+    let proxy = if length > 0 {
+        let mut data = vec![0; length];
+        s.read_exact(&mut data)?;
+        let names: Vec<String> = serde_json::from_slice(&data)?;
+        Some(bypass_rules(&routes, &names)?)
+    } else {
+        None
+    };
     let (tun, name) = configure(ip, gw, &routes)?;
     transfer(&s, Some(&tun))?;
     s.write_all(format!("{name}\n").as_bytes())?;
     // Keep the descriptor installed until the client confirms receipt.
     s.read_exact(&mut [0])?;
-    if !dns.servers.is_empty() {
+    {
         // The control stream is the lease. Never retain the utun in this thread.
         s.set_read_timeout(None)?;
         thread::Builder::new().spawn(move || {
-            if let Ok(_store) = dns.install(&name) {
-                if s.write_all(&[1]).is_ok() {
-                    let _ = s.read_exact(&mut [0]);
+            let _store = if dns.servers.is_empty() {
+                None
+            } else {
+                let Ok(store) = dns.install(&name) else {
+                    return;
+                };
+                Some(store)
+            };
+            let lease = proxy.map(ProxyLease::acquire);
+            let status = if matches!(lease, Some((_, false))) {
+                2
+            } else {
+                1
+            };
+            if s.write_all(&[status]).is_ok() {
+                if let Some((ref owner, _)) = lease {
+                    discovery::start(owner, name.clone(), routes.clone());
                 }
+                guard::monitor(&s, &name, uid, ip, gw, &routes);
             }
+            drop(lease);
         })?;
     }
     Ok(())
@@ -112,6 +139,14 @@ fn service() -> Result<()> {
     let _ = fs::remove_file(CONTROL);
     let listener = UnixListener::bind(CONTROL)?;
     fs::set_permissions(CONTROL, fs::Permissions::from_mode(0o666))?;
+    PROXY_STATE.lock().unwrap().sync();
+    thread::spawn(|| loop {
+        thread::sleep(Duration::from_secs(4));
+        let mut state = PROXY_STATE.lock().unwrap();
+        if state.retry || !state.lines.is_empty() {
+            state.sync();
+        }
+    });
     for s in listener.incoming().flatten() {
         let _ = serve_one(s);
     }
@@ -122,7 +157,8 @@ fn authorized(
     gw: Ip,
     ips: &[PushedRoute],
     dns: &Dns,
-) -> Result<(Sock, String, Option<UnixStream>)> {
+    proxy: Option<&[String]>,
+) -> Result<(Sock, String, Option<UnixStream>, bool)> {
     ensure!(
         ips.len() <= 128 && (!ips.is_empty() || dns.servers.contains(&gw)),
         "路由数量异常"
@@ -130,14 +166,15 @@ fn authorized(
     if !env::args().any(|s| s == "--desktop") {
         ensure_helper()?;
     }
-    request_interface(ip, gw, ips, dns)
+    request_interface(ip, gw, ips, dns, proxy)
 }
 fn request_interface(
     ip: Ip,
     gw: Ip,
     ips: &[PushedRoute],
     dns: &Dns,
-) -> Result<(Sock, String, Option<UnixStream>)> {
+    proxy: Option<&[String]>,
+) -> Result<(Sock, String, Option<UnixStream>, bool)> {
     let mut s = (0..50)
         .find_map(|_| {
             UnixStream::connect(CONTROL).ok().or_else(|| {
@@ -167,22 +204,24 @@ fn request_interface(
     let data = dns.encode();
     s.write_all(&(data.len() as u16).to_be_bytes())?;
     s.write_all(data.as_bytes())?;
+    let data = proxy
+        .map(serde_json::to_vec)
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(data.len() <= 13000, "代理例外过长");
+    s.write_all(&(data.len() as u16).to_be_bytes())?;
+    s.write_all(&data)?;
     let tun = transfer(&s, None)?.context("接口无效")?;
     s.write_all(&[1])?;
     let mut name = String::new();
     let mut reader = BufReader::new(&s);
     reader.read_line(&mut name)?;
     ensure!(name.starts_with("utun"), "助手返回接口异常");
-    let lease = if !dns.servers.is_empty() {
-        use std::io::Read;
-        let mut ok = [0];
-        reader.read_exact(&mut ok).context("系统 DNS 注册失败")?;
-        ensure!(ok == [1], "系统 DNS 注册异常");
-        Some(s)
-    } else {
-        None
-    };
-    Ok((tun, name.trim().to_owned(), lease))
+    use std::io::Read;
+    let mut ok = [0];
+    reader.read_exact(&mut ok).context("网络助手配置失败")?;
+    ensure!(matches!(ok, [1] | [2]), "网络助手配置异常");
+    Ok((tun, name.trim().to_owned(), Some(s), ok == [1]))
 }
 #[test]
 fn descriptor() -> Result<()> {

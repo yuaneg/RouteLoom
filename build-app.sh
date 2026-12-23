@@ -21,7 +21,7 @@ cp -c target/release/routeloom "$app/MacOS/"
 install -m 755 target/engine/openvpn "$app/MacOS/openvpn"
 mkdir -p "$app/Resources/Licenses"
 cp target/engine/licenses/* "$app/Resources/Licenses/"
-swiftc -target arm64-apple-macos14.0 -parse-as-library -O desktop/App.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "$app/MacOS/RouteLoomUI"
+swiftc -target arm64-apple-macos14.0 -parse-as-library -O desktop/App.swift desktop/Updates.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "$app/MacOS/RouteLoomUI"
 codesign --force --deep --sign - RouteLoom.app
 codesign --verify --deep --strict RouteLoom.app
 bash tests/bundle-test.sh RouteLoom.app

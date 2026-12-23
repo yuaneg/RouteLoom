@@ -116,7 +116,7 @@ fn ensure_helper() -> Result<()> {
     Ok(())
 }
 const INSTALL_SCRIPT: &str = r#"on run argv
-do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的路由和临时系统 DNS。日常连接无需再次授权。" with administrator privileges
+do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的路由、临时 DNS 和系统代理例外。日常连接无需再次授权。" with administrator privileges
 end run"#;
 
 #[test]

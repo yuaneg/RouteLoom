@@ -31,6 +31,14 @@ struct Editor:View{
                     Divider()
                     DisclosureGroup(isExpanded:$draft.showAdvanced) {
                         VStack(alignment:.leading,spacing:8) {
+                            Toggle(isOn:Binding(get:{draft.value.proxyBypass ?? true},set:{draft.value.proxyBypass=$0})) {
+                                Label("自动绕过系统代理",systemImage:"arrow.triangle.branch")
+                            }.toggleStyle(.switch)
+                            if draft.value.proxyBypass != false {
+                                TextField("额外域名（可选），如 corp.example",text:$draft.domains)
+                                Text("自动匹配 ClashX Meta 直连失败的域名，首次失败后可刷新重试。额外域名可留空，手填时包含子域。").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Divider()
                             SecureField(draft.value.keyCredential == nil ? "私钥或 PKCS#12 密码（可选）":"私钥密码（留空保留，换文件需重填）",text:$draft.keyPassword)
                             if draft.value.certOnly != true && draft.value.dynamic {
                                 SecureField(draft.value.prefixCredential == nil ? "验证码前的固定密码（可选）":"固定密码（留空保留）",text:$draft.prefix)

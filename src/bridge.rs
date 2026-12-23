@@ -141,13 +141,23 @@ fn bridge(
             }
             continue;
         }
+        let proxy = profile
+            .proxy_domains
+            .as_ref()
+            .map(|custom| proxy_domains(custom, &pushed_dns.domains))
+            .transpose()?;
+        let mut applied = true;
         let mut lease = None;
         let mut _local_dns = None;
-        if !dns.servers.is_empty()
+        if proxy.is_some()
+            || !dns.servers.is_empty()
             || !session
                 .interface
                 .as_ref()
-                .is_some_and(|(i, g, t, _, _)| *i == ip && *g == gw && t == ips)
+                .is_some_and(|(i, g, t, _, _, control)| {
+                    *i == ip && *g == gw && t == ips
+                        && control.as_ref().is_none_or(|s| guard::active(s, 0))
+                })
         {
             session.interface = None;
             if stopped() {
@@ -160,16 +170,22 @@ fn bridge(
                 }
                 pair
             } else {
-                let (tun, name, control) = authorized(ip, gw, ips, &dns)?;
+                let (tun, name, control, ok) = authorized(ip, gw, ips, &dns, proxy.as_deref())?;
+                applied = ok;
                 lease = control;
                 (tun, name)
             };
-            session.interface = Some((ip, gw, ips.to_vec(), tun, name));
+            session.interface = Some((ip, gw, ips.to_vec(), tun, name, lease));
         }
-        let (_, _, _, tun, name) = session.interface.as_ref().unwrap();
+        let (_, _, _, tun, name, lease) = session.interface.as_ref().unwrap();
         ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
         session.healthy = true;
-        println!("VPN 已连接 · {name} · {} 条路由", ips.len());
+        let warning = if applied {
+            ""
+        } else {
+            " · 代理例外待重试"
+        };
+        println!("VPN 已连接 · {name} · {} 条路由{warning}", ips.len());
         let mut fds = [
             s.as_raw_fd(),
             tun.as_raw_fd(),
@@ -200,7 +216,13 @@ fn bridge(
                     .any(|f| f.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0),
                 "隧道接口异常"
             );
-            ensure!(fds[2].revents == 0, "DNS 助手已退出");
+            if fds[2].revents & libc::POLLIN != 0 {
+                use std::io::Read;
+                let mut status = [0];
+                lease.as_ref().context("网络助手已退出")?.read_exact(&mut status)?;
+                let notice = if status[0] == 1 { " · 部分路由冲突" } else { "" };
+                println!("VPN 已连接 · {name} · {} 条路由{notice}{warning}", ips.len());
+            }
             if fds[0].revents & 1 != 0 {
                 let n = from_vpn
                     .attempt(|| s.recv(&mut b))
@@ -271,21 +293,19 @@ fn configure(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, String)> {
         "配置接口失败"
     );
     for dst in ips {
-        ensure!(
-            Command::new("/sbin/route")
-                .args([
-                    "-n",
-                    "add",
-                    if dst.prefix == 32 { "-host" } else { "-net" },
-                    &dst.to_string(),
-                    "-interface",
-                    &name
-                ])
-                .output()?
-                .status
-                .success(),
-            "路由失败 {dst}"
-        );
+        if let Err(err) = add_business_route(dst, &name) {
+            // A pre-existing TUN entry is handled by the lease monitor.
+            if !guard::occupied(*dst) { return Err(err); }
+        }
     }
     Ok((tun, name))
+}
+
+fn add_business_route(dst: &PushedRoute, name: &str) -> Result<()> {
+    let result = Command::new("/sbin/route")
+        .args(["-n", "add", if dst.prefix == 32 { "-host" } else { "-net" },
+            &dst.to_string(), "-interface", name])
+        .output()?;
+    ensure!(result.status.success(), "路由失败 {dst}");
+    Ok(())
 }

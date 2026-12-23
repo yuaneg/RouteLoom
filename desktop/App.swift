@@ -37,6 +37,7 @@ import AppKit
     }
     func save(_ d:Draft,connect:Bool=false)throws{
         var p=d.value
+        if p.proxyBypass != false { p.proxyDomains=try Profile.parseDomains(d.domains) }
         let old=d.index.map{profiles[$0]}
         p.name=p.name.trimmingCharacters(in:.whitespacesAndNewlines)
         p.username=p.username.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -436,10 +437,35 @@ struct Panel:View{
         add("导入线路…","square.and.arrow.down",#selector(importProfile)).isEnabled=vpn.draft==nil
         menu.addItem(.separator())
         let settings=add("设置","gearshape",#selector(credentials))
+        add(checkingRelease ? "正在检查更新…" : "检查更新…","arrow.triangle.2.circlepath",#selector(checkRelease)).isEnabled = !checkingRelease
         settings.submenu=settingsMenu()
         settings.isEnabled=vpn.draft==nil && !cleaning && installing==nil
         menu.addItem(.separator())
         add("退出 RouteLoom","rectangle.portrait.and.arrow.right",#selector(quit)).keyEquivalent="q"
+    }
+    private var checkingRelease = false
+    @objc func checkRelease() {
+        guard !checkingRelease else { return }
+        checkingRelease = true
+        Task { @MainActor in
+            defer { checkingRelease = false }
+            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
+            let alert = NSAlert()
+            var page = Updates.latest
+            do {
+                let (tag, newer, url) = try await Updates.check(current: current)
+                page = url
+                alert.messageText = newer ? "发现新版本 v(tag)" : "暂无新版本"
+                alert.informativeText = "当前版本 v(current) · GitHub 最新正式版 v(tag)"
+            } catch {
+                alert.messageText = "暂时无法检查更新"
+                alert.informativeText = "当前版本 v(current)。请检查网络，或直接查看 GitHub 发布页。"
+            }
+            alert.addButton(withTitle: "查看发布页")
+            alert.addButton(withTitle: "关闭")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(page) }
+        }
     }
     @objc func change(_ sender:NSMenuItem){
         if vpn.state[sender.tag] != "正在断开" { vpn.toggle(sender.tag) }

@@ -27,7 +27,11 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           cargo test --locked
+          swiftc -parse-as-library desktop/Updates.swift tests/UpdateTests.swift -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
           bash tests/uninstall-test.sh
+          clang -Wall -Wextra -Werror tests/proxy-store.c -framework CoreFoundation -framework SystemConfiguration -o "$RUNNER_TEMP/proxy-store"
+          "$RUNNER_TEMP/proxy-store" "$RUNNER_TEMP/proxy-test.plist"
           swiftc -parse-as-library desktop/{Profiles,Importer,Cleanup}.swift tests/CleanupTests.swift -o "$RUNNER_TEMP/cleanup-tests"
           "$RUNNER_TEMP/cleanup-tests"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then

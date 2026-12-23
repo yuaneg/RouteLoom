@@ -52,6 +52,7 @@ fn vector() {
     );
 }
 struct Profile {
+    proxy_domains: Option<Vec<String>>,
     id: String,
     config: std::path::PathBuf,
     username: String,
@@ -116,7 +117,18 @@ impl Profile {
                 "附加凭据格式错误"
             );
         }
+        let proxy_domains = if v["proxyBypass"].as_bool().unwrap_or(true) {
+            let custom: Vec<String> = if v["proxyDomains"].is_null() {
+                vec![]
+            } else {
+                serde_json::from_value(v["proxyDomains"].clone())?
+            };
+            Some(proxy_domains(&custom, &[])?)
+        } else {
+            None
+        };
         Ok(Self {
+            proxy_domains,
             challenge,
             answers: None,
             key_password,
@@ -175,7 +187,7 @@ impl Profile {
 }
 #[derive(Default)]
 struct Session {
-    interface: Option<(Ip, Ip, Vec<PushedRoute>, Sock, String)>,
+    interface: Option<(Ip, Ip, Vec<PushedRoute>, Sock, String, Option<UnixStream>)>,
     healthy: bool,
     path_lost: bool,
     previous: Option<(u64, String)>,
@@ -475,6 +487,10 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
     result
 }
 fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--clear-proxy-leases") {
+        ensure!(unsafe{libc::geteuid()}==0 && PROXY_STATE.lock().unwrap().sync(), "无法清理代理例外");
+        return Ok(());
+    }
     if env::args().nth(1).as_deref() == Some("--network-service") {
         return service();
     }
@@ -531,9 +547,12 @@ include!("bridge.rs");
 
 include!("desktop.rs");
 include!("routes.rs");
+mod guard;
 include!("transport.rs");
 include!("dns.rs");
+include!("proxy.rs");
 
 include!("reconnect.rs");
 
 include!("helper.rs");
+mod discovery;

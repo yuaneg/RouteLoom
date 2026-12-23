@@ -15,6 +15,12 @@
 
 系统助手的标识为 `org.routeloom.app.network`，与本机用户名无关。完整检查方式见 [设置与卸载](../README.md#cleanup)。
 
+## OpenVPN 服务器连接从哪里出去？
+
+2.0.12 起，内置引擎恢复使用上游 OpenVPN 的 macOS 套接字行为。客户端不再指定物理接口，也不强制指定某张 utun。macOS 根据目标地址选路，Mihomo TUN 打开时可能经过它，关闭时可能直接经过 Wi-Fi。显式配置 HTTP 或 SOCKS 代理时，应检查到代理服务器的路由。
+
+浏览器到公司网站的连接和 OpenVPN 到 VPN 服务器的连接各自选路。请分别检查两个目标的出口，详见[分流与代理例外](routing.md)。
+
 ## 在本机验包
 
 ```sh
@@ -28,6 +34,12 @@ otool -L "$app/Contents/MacOS/openvpn"
 
 ## 复现引擎构建
 
-可在 Release 附件或发布说明中的链接获取引擎源码。相同引擎版本可能共用一份源码包和对应的校验文件。`RouteLoom-engine-sources.tar.gz` 供开发者使用。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust。
+可在 Release 附件或发布说明中的链接获取引擎源码。相同引擎版本可能共用一份源码包和对应的校验文件。`RouteLoom-engine-sources.tar.gz` 供开发者使用。当前构建使用上游引擎源码，无需网卡绑定补丁。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust。
 
 查看 [引擎构建脚本](../build-engine.sh)、[打包脚本](../build-app.sh) 和 [依赖检查](../tests/bundle-test.sh)。
+
+## 检查新版本
+
+在菜单栏点击「检查更新…」。应用通过临时 URLSession 向 [GitHub Latest](https://github.com/yuaneg/RouteLoom/releases/latest) 发送 HEAD 请求，读取重定向后的正式标签，按主、次、补丁版本比较。无法确认时会提示检查失败。打开发布页后可下载 DMG，退出旧应用再替换。升级助手可能需要一次管理员授权。
+
+开发者可执行 `swiftc -parse-as-library desktop/Updates.swift tests/UpdateTests.swift -o target/update-tests`，然后执行 `target/update-tests --live` 核对线上版本。省略 `--live` 只测试本地解析。

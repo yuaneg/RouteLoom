@@ -17,3 +17,8 @@ test "$(plutil -extract Label raw "$1/Contents/Resources/network.plist")" = "$id
 for file in "$1"/Contents/Resources/{install,uninstall}.sh "$bin"/{RouteLoomUI,routeloom}; do
   grep -aFq "$id.network" "$file"
 done
+# Catch an old 2.0.10/11 engine accidentally reused from the build cache.
+if LC_ALL=C grep -aFq 'RouteLoom: IP_BOUND_IF' "$engine" || LC_ALL=C grep -aFq -- '--bind-dev' "$bin/routeloom"; then
+  echo "Unexpected interface binding in the packaged transport" >&2
+  exit 1
+fi

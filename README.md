@@ -7,15 +7,18 @@
 
 RouteLoom 是一个常驻 macOS 菜单栏的 OpenVPN 客户端。SwiftUI 管理线路和凭据，Rust 负责调度 OpenVPN、处理隧道和计算 IPv4 路由。没有预置账号，无需 Docker。
 
-## ✨ 2.0.9 更新
+## ✨ v2.0.14 有什么新变化？
 
-- 自动 DNS 在后台运行，连接卡片保留网卡和路由信息。用 `scutil --dns` 查看 macOS 当前使用的解析器。
-- 切换其他 TUN 后，如果服务器出口已切换并保持稳定且收不到隧道数据，客户端会提前重拨。详见[恢复条件](docs/recovery.md)。
-- 升级前请退出旧版，替换整个应用。首次连接时系统可能要求重新授权更新网络助手。
+- 🔄 **检查更新**　点击菜单栏图标 →「检查更新…」，对比当前版本和 GitHub 最新正式版。只在点击时联网，不自动安装。[检查方式与验包](docs/engine.md)
+- 🔎 **自动发现域名（实验功能）**　ClashX Meta 用户可将额外域名留空。网络助手从本机警告中识别 DIRECT 失败目标，核对 DNS、VPN 地址范围和实际出口后，为匹配的主机名临时绕过系统代理。首次失败后请刷新。[隐私、限制和清理](docs/routing.md#proxy-bypass)
+- 🛤️ **业务路由修复**　切换 TUN 后，每条在线线路约每秒检查一次路由。助手补回缺失规则，遇到网段冲突时尝试细分。同一单机地址无法细分时，卡片显示「部分路由冲突」。[查看示例](docs/routing.md#route-guard)
+- 🌐 **跟随系统选路**　OpenVPN 服务器连接由 macOS 选择出口，各条线路的业务地址继续使用独立的 utun。
+
+从「管理线路 → 编辑 → 高级设置」可关闭默认开启的「自动绕过系统代理」。开启时，系统代理例外可能影响同一网络服务上的其他应用。仅对可信 VPN 开启。升级时请先退出旧版，替换应用后按提示更新网络助手。
 
 ## 🧭 工作原理
 
-**访问域名时，先查地址，再选出口。** 以下按 2.0.9 的逻辑说明。假设开发线下发了 DNS 服务器 `10.80.1.53`、域名 `corp.example` 和路由 `10.80.0.0/16`。浏览器使用系统解析、直接联网时，访问代码仓库的过程如下。
+**访问域名时，先查地址，再选出口。** 以下按 2.0.14 的逻辑说明。假设开发线下发了 DNS 服务器 `10.80.1.53`、域名 `corp.example` 和路由 `10.80.0.0/16`。浏览器使用系统解析、直接联网时，访问代码仓库的过程如下。
 
 ```mermaid
 flowchart TD
@@ -184,6 +187,10 @@ if /bin/launchctl print "system/$name" >/dev/null 2>&1; then
   echo '助手仍在运行，停止清理'
   exit 1
 fi
+tool="/Library/PrivilegedHelperTools/$name"
+if [ -x "$tool" ] && /usr/bin/grep -aq -- '--clear-proxy-leases' "$tool"; then
+    "$tool" --clear-proxy-leases
+fi
 /bin/rm -f /Library/LaunchDaemons/org.routeloom.app.network.plist \
   /Library/PrivilegedHelperTools/org.routeloom.app.network \
   /Library/PrivilegedHelperTools/org.routeloom.app.users \
@@ -213,7 +220,15 @@ open RouteLoom.app
 
 向 main 推送或提交 Pull Request 时，GitHub Actions 运行单元测试、构建并校验应用。维护者推送形如 `v1.0.0` 的新版本标签时，工作流在校验通过后自动发布。若已从相同标签在本地构建并发布，则保留现有附件。引擎版本不变时，手动发布的版本可能在说明中链接[对应的引擎源码](docs/engine.md)。
 
+<a id="tests"></a>
+
 ## 🧪 测过哪些场景？
+
+v2.0.14 本地检查涵盖路由表解析、模拟冲突、代理例外合并与撤回、GitHub 版本比较。真实 ClashX Meta 请求验证了目标识别与线路匹配，例外写入在隔离环境验证。尚未验证新版安装后浏览器自动恢复的完整过程。
+
+[设计与权限边界](docs/设计与审查.md) · [历史兼容性测试](docs/OpenVPN兼容性测试.md) · [历史多线路测试](docs/多线路恢复与扩展测试.md)
+
+以下为历史版本测试记录。
 
 本地使用 OpenVPN 2.7.8 客户端和 2.4、2.5、2.6、2.7 系列服务端测试过 TAP/TUN、TCP/UDP、双线同时掉线、下发地址变化、TOTP 去重及 100 次连接与断开。休眠测试通过暂停进程、使服务端会话失效和模拟唤醒通知完成。CI 不连接真实 VPN。未覆盖长时间合盖、热点切换、长期连续运行或所有配置组合。
 

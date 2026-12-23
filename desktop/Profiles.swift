@@ -8,6 +8,26 @@ struct Profile: Codable,Identifiable {
     var name="",path="",username=""
     var dynamic=false
     var certOnly:Bool?
+    var proxyBypass:Bool?
+    var proxyDomains:[String]?
+    static func parseDomains(_ text:String)throws->[String] {
+        var result=[String]()
+        for raw in text.lowercased().split(whereSeparator:{$0.isWhitespace || $0=="," || $0=="，"}) {
+            var value=String(raw)
+            if value.hasPrefix("*."){value.removeFirst(2)}
+            if value.hasSuffix("."){value.removeLast()}
+            let labels=value.split(separator:".",omittingEmptySubsequences:false)
+            guard value.utf8.count<=253,labels.count>1,
+                  labels.last?.contains(where:{$0.isLetter}) == true,
+                  labels.allSatisfy({label in
+                      (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
+                      label.allSatisfy{$0.isASCII && ($0.isLetter || $0.isNumber || $0=="-")}
+                  }) else {throw Failure("请填写完整域名，如 corp.example，不要包含网址路径或端口")}
+            if !result.contains(value){result.append(value)}
+        }
+        guard result.count<=32 else{throw Failure("最多填写 32 个域名")}
+        return result
+    }
     var keyCredential:String?,prefixCredential:String?
     var credential:String?
     static let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RouteLoom")
@@ -63,10 +83,11 @@ enum Vault {
     @Published var secret=""
     @Published var keyPassword=""
     @Published var prefix=""
+    @Published var domains:String
     @Published var showAdvanced=false
     @Published var error=""
     let index:Int?
-    init(_ p:Profile,_ i:Int?){value=p;index=i}
+    init(_ p:Profile,_ i:Int?){value=p;index=i;domains=p.proxyDomains?.joined(separator:", ") ?? ""}
     func detectLogin(){
         guard let required=try? Importer.requiresAccount(value.path) else{return}
         value.certOnly = !required
