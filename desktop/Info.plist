@@ -2,12 +2,12 @@
 <plist version="1.0"><dict>
 <key>LSUIElement</key><true/>
 <key>CFBundleExecutable</key><string>RouteLoomUI</string>
-<key>CFBundleIdentifier</key><string>local.yuaneg.routeloom</string>
+<key>CFBundleIdentifier</key><string>org.routeloom.app</string>
 <key>CFBundleIconFile</key><string>App.icns</string>
 <key>CFBundleName</key><string>RouteLoom</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2.0.1</string>
-<key>CFBundleShortVersionString</key><string>2.0.1</string>
+<key>CFBundleVersion</key><string>2.0.2</string>
+<key>CFBundleShortVersionString</key><string>2.0.2</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

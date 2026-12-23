@@ -16,7 +16,7 @@ esac
 INNER
 chmod +x launchctl
 touch running fail
-name=local.yuaneg.routeloom
+name=org.routeloom.app
 touch "Library/LaunchDaemons/$name.network.plist" Library/PrivilegedHelperTools/$name.{users,network} "var/run/$name.sock" Library/keep
 if sh test.sh;then exit 1;fi
 test "$(find Library var -type f | wc -l)" -eq 5

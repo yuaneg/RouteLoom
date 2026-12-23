@@ -6,7 +6,7 @@ umask 022
 case "${1:-}" in ''|*[!0-9]*) exit 1;; esac
 [ "$1" -ge 500 ] && [ "$1" -lt 4294967295 ] || exit 1
 cd "$(dirname "$0")"
-name=local.yuaneg.routeloom.network
+name=org.routeloom.app.network
 tool=/Library/PrivilegedHelperTools/$name
 plist=/Library/LaunchDaemons/$name.plist
 plutil -lint network.plist
@@ -16,7 +16,7 @@ install -o root -g wheel -m 644 network.plist "$plist.new"
 launchctl bootout "system/$name" 2>/dev/null || true
 mv -f "$tool.new" "$tool"
 mv -f "$plist.new" "$plist"
-users=/Library/PrivilegedHelperTools/local.yuaneg.routeloom.users
+users=/Library/PrivilegedHelperTools/org.routeloom.app.users
 touch "$users"
 chown root:wheel "$users"
 chmod 644 "$users"

@@ -13,6 +13,8 @@
 
 应用不从 PATH 查找 OpenVPN，也不回退到 Homebrew。引擎缺失时请重新安装完整应用。更新 Homebrew 不会更新内置版本，获取引擎修复请更新 RouteLoom。此构建未启用 PKCS#11 硬件令牌、外部插件和 DCO。
 
+系统助手的标识为 `org.routeloom.app.network`，与本机用户名无关。完整检查方式见 [设置与卸载](../README.md#cleanup)。
+
 ## 在本机验包
 
 ```sh

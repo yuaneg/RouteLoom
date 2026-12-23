@@ -1,6 +1,6 @@
-const TOOL: &str = "/Library/PrivilegedHelperTools/local.yuaneg.routeloom.network";
-const OWNERS: &str = "/Library/PrivilegedHelperTools/local.yuaneg.routeloom.users";
-const PLIST: &str = "/Library/LaunchDaemons/local.yuaneg.routeloom.network.plist";
+const TOOL: &str = "/Library/PrivilegedHelperTools/org.routeloom.app.network";
+const OWNERS: &str = "/Library/PrivilegedHelperTools/org.routeloom.app.users";
+const PLIST: &str = "/Library/LaunchDaemons/org.routeloom.app.network.plist";
 
 fn trusted_file(path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;

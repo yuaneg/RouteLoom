@@ -11,3 +11,9 @@ engine="$bin/openvpn"
 env -i PATH=/usr/bin:/bin:/sbin:/usr/sbin "$engine" --version
 env -i PATH=/usr/bin:/bin:/sbin:/usr/sbin "$engine" --show-ciphers | grep 'AES-256-GCM'
 env -i PATH=/usr/bin:/bin:/sbin:/usr/sbin "$engine" --genkey secret /dev/stdout | grep -c '^-----BEGIN OpenVPN Static key'
+id=$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist")
+test "$id" = org.routeloom.app
+test "$(plutil -extract Label raw "$1/Contents/Resources/network.plist")" = "$id.network"
+for file in "$1"/Contents/Resources/{install,uninstall}.sh "$bin"/{RouteLoomUI,routeloom}; do
+  grep -aFq "$id.network" "$file"
+done

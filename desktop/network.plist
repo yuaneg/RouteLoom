@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>Label</key><string>local.yuaneg.routeloom.network</string>
+<key>Label</key><string>org.routeloom.app.network</string>
 <key>ProgramArguments</key><array>
-<string>/Library/PrivilegedHelperTools/local.yuaneg.routeloom.network</string>
+<string>/Library/PrivilegedHelperTools/org.routeloom.app.network</string>
 <string>--network-service</string>
 </array>
 <key>KeepAlive</key><true/>

@@ -5,7 +5,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 if [[ ! -f target/engine/openvpn || build-engine.sh -nt target/engine/openvpn ]]; then
   ./build-engine.sh
 fi
-cargo build --release --locked
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" cargo build --release --locked
 app=RouteLoom.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources" target/App.iconset
 swift desktop/Icon.swift

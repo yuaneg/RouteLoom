@@ -40,12 +40,12 @@ extension Vault {
 }
 
 enum Cleanup {
-    static let label="local.yuaneg.routeloom.network"
+    static let label="org.routeloom.app.network"
     static let helperPaths=[
         "/Library/LaunchDaemons/\(label).plist",
         "/Library/PrivilegedHelperTools/\(label)",
-        "/Library/PrivilegedHelperTools/local.yuaneg.routeloom.users",
-        "/var/run/local.yuaneg.routeloom.sock"
+        "/Library/PrivilegedHelperTools/org.routeloom.app.users",
+        "/var/run/org.routeloom.app.sock"
     ]
     static var helperExists:Bool {helperPaths.contains{FileManager.default.fileExists(atPath:$0)}}
     static var enrolled:Bool {

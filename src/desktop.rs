@@ -44,7 +44,7 @@ fn transfer(stream: &UnixStream, send: Option<&Sock>) -> Result<Option<Sock>> {
         Ok(Some(tun))
     }
 }
-const CONTROL: &str = "/var/run/local.yuaneg.routeloom.sock";
+const CONTROL: &str = "/var/run/org.routeloom.app.sock";
 fn peer(s: &UnixStream) -> Result<u32> {
     let (mut uid, mut gid) = (0, 0);
     checked(unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) })?;
