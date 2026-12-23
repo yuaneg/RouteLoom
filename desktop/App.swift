@@ -455,11 +455,11 @@ struct Panel:View{
             do {
                 let (tag, newer, url) = try await Updates.check(current: current)
                 page = url
-                alert.messageText = newer ? "发现新版本 v(tag)" : "暂无新版本"
-                alert.informativeText = "当前版本 v(current) · GitHub 最新正式版 v(tag)"
+                alert.messageText = newer ? "发现新版本 v\(tag)" : "暂无新版本"
+                alert.informativeText = "当前版本 v\(current) · GitHub 最新正式版 v\(tag)"
             } catch {
                 alert.messageText = "暂时无法检查更新"
-                alert.informativeText = "当前版本 v(current)。请检查网络，或直接查看 GitHub 发布页。"
+                alert.informativeText = "当前版本 v\(current)。请检查网络，或直接查看 GitHub 发布页。"
             }
             alert.addButton(withTitle: "查看发布页")
             alert.addButton(withTitle: "关闭")
