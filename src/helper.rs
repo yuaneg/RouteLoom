@@ -76,8 +76,8 @@ fn validate_request(
     );
     for &r in routes {
         ensure!((1..=32).contains(&r.prefix), "无效前缀");
-        ensure!(r.private() && PushedRoute::cidr(&r.to_string())? == r
-            && !r.covers(ip) && !r.covers(gw), "仅允许不覆盖隧道端点的私网路由");
+        ensure!(r.allowed() && PushedRoute::cidr(&r.to_string())? == r
+            && !r.covers(ip) && !r.covers(gw), "仅允许不覆盖隧道端点的私网或公网单主机路由");
         ensure!(
             !local.iter().any(|l| l.covers(r.net) || r.covers(l.net)),
             "禁止覆盖本地网络"
@@ -116,7 +116,7 @@ fn ensure_helper() -> Result<()> {
     Ok(())
 }
 const INSTALL_SCRIPT: &str = r#"on run argv
-do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并自动配置私有网段。日常连接无需再次授权。" with administrator privileges
+do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的私网和公网单主机路由。日常连接无需再次授权。" with administrator privileges
 end run"#;
 
 #[test]
@@ -124,7 +124,7 @@ fn automatic_private_grants() -> Result<()> {
     let ip = "10.92.0.2".parse()?;
     let gw = "10.92.0.1".parse()?;
     let local = [PushedRoute::cidr("192.168.7.0/24")?];
-    for net in ["10.80.0.0/16", "172.16.0.0/12", "192.168.5.2"] {
+    for net in ["10.80.0.0/16", "172.16.0.0/12", "192.168.5.2", "93.184.216.34"] {
         validate_request(501, ip, gw, &[PushedRoute::cidr(net)?], &local)?;
     }
     for net in [
@@ -132,6 +132,7 @@ fn automatic_private_grants() -> Result<()> {
         "192.168.0.0/16",
         "10.92.0.0/16",
         "8.8.8.0/24",
+        "198.18.0.1",
         "203.0.113.99",
         "127.0.0.1",
     ] {

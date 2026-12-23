@@ -66,6 +66,17 @@ impl PushedRoute {
             _ => false,
         }
     }
+    // Public networks remain on the original connection. Only unicast hosts
+    // explicitly pushed by this server can be forwarded outside RFC 1918.
+    fn allowed(self) -> bool {
+        if self.private() {
+            return true;
+        }
+        self.prefix == 32 && !matches!(self.net.octets(),
+            [0 | 127 | 224..=255, ..] | [100, 64..=127, ..] | [169, 254, ..]
+            | [192, 0, 0 | 2, _] | [192, 88, 99, _] | [198, 18 | 19, ..]
+            | [198, 51, 100, _] | [203, 0, 113, _])
+    }
     fn cidr(s: &str) -> Result<Self> {
         let (address, bits) = s.split_once('/').unwrap_or((s, "32"));
         let route = Self {
@@ -156,8 +167,8 @@ fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result
         std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom");
     let cache = dir.join("Pushed");
     fs::create_dir_all(&cache)?;
-    let private: Vec<_> = push.iter().copied().filter(|r| r.private()).collect();
-    let text = private
+    let accepted: Vec<_> = push.iter().copied().filter(|r| r.allowed()).collect();
+    let text = accepted
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
@@ -188,7 +199,7 @@ fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result
             }
         }
     }
-    let plan = prioritize(private, &blocked, &rivals);
+    let plan = prioritize(accepted, &blocked, &rivals);
     ensure!(plan.len() <= 128, "分流规则过多");
     Ok(plan)
 }
@@ -297,4 +308,19 @@ fn route_stamp() -> Result<(SystemTime, SystemTime)> {
         fs::metadata(dir.join("Pushed"))?.modified()?,
         fs::metadata(dir.join("profiles.json"))?.modified()?,
     ))
+}
+
+#[test]
+fn public_host_split_routing() -> Result<()> {
+    let host = PushedRoute::parse("route 93.184.216.34 255.255.255.255").unwrap();
+    assert!(host.allowed());
+    assert!(PushedRoute::parse("route 93.184.216.34 255.255.255.255 net_gateway").is_none());
+    for net in ["93.184.216.0/24","93.184.216.34/31","127.0.0.1","169.254.1.1",
+        "198.18.0.1","224.0.0.1","0.0.0.0","255.255.255.255","100.64.0.1"] {
+        assert!(!PushedRoute::cidr(net)?.allowed());
+    }
+    assert!(prioritize(vec![host], &[host], &[]).is_empty());
+    assert!(prioritize(vec![host], &[], &[(host,true)]).is_empty());
+    assert_eq!(prioritize(vec![host], &[], &[(host,false)]), vec![host]);
+    Ok(())
 }
