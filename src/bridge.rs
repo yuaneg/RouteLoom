@@ -1,3 +1,4 @@
+include!("packet_io.rs");
 type Mac = [u8; 6];
 fn local(ip: Ip) -> Mac {
     let [a, b, c, d] = ip.octets();
@@ -5,7 +6,8 @@ fn local(ip: Ip) -> Mac {
 }
 fn arp(s: &Sock, ip: Ip, gw: Ip, dst: Mac, reply: bool) -> Result<()> {
     let m = local(ip);
-    s.send(
+    PacketIo::default().write(
+        s,
         &[
             &dst[..],
             &m,
@@ -50,10 +52,6 @@ fn resolve(s: &Sock, ip: Ip, gw: Ip) -> Result<Mac> {
         }
     }
     anyhow::bail!("网关 {gw} 无 ARP 回复")
-}
-fn send(s: &Sock, ip: Ip, mac: Mac, p: &[u8]) -> Result<()> {
-    s.send(&[&mac[..], &local(ip), &[8, 0], p].concat())?;
-    Ok(())
 }
 fn checked(code: i32) -> std::io::Result<i32> {
     if code < 0 {
@@ -166,25 +164,47 @@ fn bridge(
             revents: 0,
         });
         let mut b = [0u8; 65536];
+        let mut to_tun = PacketIo::default();
+        let mut to_vpn = PacketIo::default();
+        let mut from_tun = PacketIo::default();
+        let mut from_vpn = PacketIo::default();
         while !stopped() && !changed()? {
             ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
-            checked(unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) })?;
-            if fds[0].revents & 1 != 0 {
-                let n = s.recv(&mut b)?;
-                if profile.tun {
-                    if n >= 20 && b[0] >> 4 == 4 && b[16..20] == ip.octets() {
-                        tun.send(&[&[0, 0, 0, 2][..], &b[..n]].concat())?;
-                    }
+            if let Err(e) = checked(unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) }) {
+                if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                answer(s, ip, &b[..n])?;
-                if n >= 34 && b[12..14] == [8, 0] && b[30..34] == ip.octets() {
-                    b[10..14].copy_from_slice(&[0, 0, 0, 2]);
-                    tun.send(&b[10..n])?;
+                return Err(e.into());
+            }
+            ensure!(
+                !fds.iter()
+                    .any(|f| f.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0),
+                "隧道接口异常"
+            );
+            if fds[0].revents & 1 != 0 {
+                let n = from_vpn
+                    .attempt(|| s.recv(&mut b))
+                    .context("读取 OpenVPN 失败")?
+                    .unwrap_or(0);
+                if profile.tun {
+                    if n >= 20 && n <= b.len() - 4 && b[0] >> 4 == 4 && b[16..20] == ip.octets() {
+                        b.copy_within(..n, 4);
+                        b[..4].copy_from_slice(&[0, 0, 0, 2]);
+                        to_tun.write(tun, &b[..n + 4]).context("写入 utun 失败")?;
+                    }
+                } else {
+                    answer(s, ip, &b[..n])?;
+                    if n >= 34 && b[12..14] == [8, 0] && b[30..34] == ip.octets() {
+                        b[10..14].copy_from_slice(&[0, 0, 0, 2]);
+                        to_tun.write(tun, &b[10..n]).context("写入 utun 失败")?;
+                    }
                 }
             }
             if fds[1].revents & 1 != 0 {
-                let n = tun.recv(&mut b)?;
+                let n = from_tun
+                    .attempt(|| tun.recv(&mut b))
+                    .context("读取 utun 失败")?
+                    .unwrap_or(0);
                 if n >= 24
                     && b[..4] == [0, 0, 0, 2]
                     && ips
@@ -192,9 +212,10 @@ fn bridge(
                         .any(|r| r.covers(Ip::new(b[20], b[21], b[22], b[23])))
                 {
                     if profile.tun {
-                        s.send(&b[4..n])?;
+                        to_vpn.write(s, &b[4..n]).context("写入 OpenVPN 失败")?;
                     } else {
-                        send(s, ip, mac, &b[4..n])?;
+                        let frame = [&mac[..], &local(ip), &[8, 0], &b[4..n]].concat();
+                        to_vpn.write(s, &frame).context("写入 OpenVPN 失败")?;
                     }
                 }
             }
