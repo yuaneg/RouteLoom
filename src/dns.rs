@@ -1,0 +1,253 @@
+use std::ffi::{c_char, c_void, CString};
+extern "C" {
+    fn rl_dns_open(
+        name: *const c_char,
+        servers: *const *const c_char,
+        domains: *const *const c_char,
+    ) -> *mut c_void;
+    fn rl_dns_close(store: *mut c_void);
+}
+
+struct DnsStore(*mut c_void);
+impl Drop for DnsStore {
+    fn drop(&mut self) {
+        unsafe { rl_dns_close(self.0) }
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Clone)]
+struct Dns {
+    // RouteLoom never installs a default IP route. Automatic therefore uses
+    // split DNS unless the server explicitly requests full DNS.
+    full: bool,
+    servers: Vec<Ip>,
+    domains: Vec<String>,
+}
+impl Dns {
+    fn parse(&mut self, opt: &str) {
+        let fields: Vec<_> = opt.split_ascii_whitespace().collect();
+        let (kind, values) = match fields.as_slice() {
+            ["dhcp-option", "DNSMODE", mode] => {
+                self.full = mode.eq_ignore_ascii_case("full");
+                return;
+            }
+            ["dhcp-option", k, rest @ ..] => (*k, rest),
+            ["dns", "server", _, "address", rest @ ..] => ("DNS", rest),
+            ["dns", "server", _, "resolve-domains", rest @ ..]
+            | ["dns", "search-domains", rest @ ..] => ("DOMAIN", rest),
+            _ => return,
+        };
+        for value in values {
+            match kind {
+                "DNS" => {
+                    if let Ok(a) = value.parse::<Ip>() {
+                        if self.servers.len() < 3
+                            && PushedRoute::host(a).allowed()
+                            && !self.servers.contains(&a)
+                        {
+                            self.servers.push(a);
+                        }
+                    }
+                }
+                "DOMAIN" | "DOMAIN-SEARCH" | "ADAPTER_DOMAIN_SUFFIX" => {
+                    let d = value.trim_end_matches('.').to_ascii_lowercase();
+                    if self.domains.len() < 16
+                        && d.len() <= 253
+                        && d.split('.').all(|l| {
+                            (1..=63).contains(&l.len())
+                                && !l.starts_with('-')
+                                && !l.ends_with('-')
+                                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        })
+                        && !self.domains.contains(&d)
+                    {
+                        self.domains.push(d);
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    fn selected(&self) -> Self {
+        if self.servers.is_empty() || (!self.full && self.domains.is_empty()) {
+            return Self::default();
+        }
+        let mut dns = self.clone();
+        if dns.full {
+            dns.domains.clear();
+        }
+        dns
+    }
+    fn extend_routes(&self, routes: &mut Vec<PushedRoute>, ip: Ip, gw: Ip) {
+        for a in self.selected().servers {
+            if a != ip && a != gw && !routes.iter().any(|r| r.allowed() && r.covers(a)) {
+                routes.push(PushedRoute::host(a));
+            }
+        }
+    }
+    fn reachable(&self, routes: &[PushedRoute], gw: Ip) -> Self {
+        let mut dns = self.selected();
+        dns.servers
+            .retain(|&a| a == gw || routes.iter().any(|r| r.covers(a)));
+        if dns.servers.is_empty() {
+            return Self::default();
+        }
+        dns
+    }
+    fn encode(&self) -> String {
+        self.servers
+            .iter()
+            .map(|a| format!("dhcp-option DNS {a}\n"))
+            .chain(self.full.then(|| "dhcp-option DNSMODE full\n".to_owned()))
+            .chain(
+                self.domains
+                    .iter()
+                    .map(|d| format!("dhcp-option DOMAIN {d}\n")),
+            )
+            .collect()
+    }
+    fn decode(data: &str, routes: &[PushedRoute], gw: Ip) -> Result<Self> {
+        let mut dns = Self::default();
+        for opt in data.lines() {
+            dns.parse(opt);
+        }
+        ensure!(
+            dns.encode() == data && dns.reachable(routes, gw) == dns,
+            "无效 DNS 请求"
+        );
+        Ok(dns)
+    }
+    fn install(&self, name: &str) -> Result<DnsStore> {
+        ensure!(
+            !self.servers.is_empty() && self.selected() == *self,
+            "DNS 模式或地址无效"
+        );
+        let name = CString::new(name)?;
+        let servers: Vec<_> = self
+            .servers
+            .iter()
+            .map(|ip| CString::new(ip.to_string()).unwrap())
+            .collect();
+        let domains: Vec<_> = self
+            .domains
+            .iter()
+            .map(|d| CString::new(d.as_str()))
+            .collect::<std::result::Result<_, _>>()?;
+        let ptrs = |v: &[CString]| {
+            v.iter()
+                .map(|s| s.as_ptr())
+                .chain([std::ptr::null()])
+                .collect::<Vec<_>>()
+        };
+        let store = unsafe {
+            rl_dns_open(
+                name.as_ptr(),
+                ptrs(&servers).as_ptr(),
+                ptrs(&domains).as_ptr(),
+            )
+        };
+        ensure!(!store.is_null(), "无法注册 macOS 系统 DNS");
+        Ok(DnsStore(store))
+    }
+}
+
+#[test]
+fn pushed_dns_policy() -> Result<()> {
+    let mut dns = Dns::default();
+    for opt in [
+        "dhcp-option DNS 10.1.0.1",
+        "dns server 0 address 10.1.0.1 10.2.0.2",
+        "dhcp-option DNS 127.0.0.1",
+        "dhcp-option DNS ::1",
+    ] {
+        dns.parse(opt);
+    }
+    assert_eq!(dns.servers.len(), 2);
+    assert!(dns.domains.is_empty());
+    for opt in [
+        "dhcp-option DOMAIN Corp.test.",
+        "dhcp-option DOMAIN-SEARCH corp.test a.test",
+        "dns server 0 resolve-domains b.test",
+        "dhcp-option DOMAIN *",
+    ] {
+        dns.parse(opt);
+    }
+    assert_eq!(dns.domains, ["corp.test", "a.test", "b.test"]);
+    let gw = "10.1.0.1".parse()?;
+    let mut routes = vec![];
+    dns.extend_routes(&mut routes, "10.1.0.4".parse()?, gw);
+    assert_eq!(routes, [PushedRoute::cidr("10.2.0.2/32")?]);
+    assert_eq!(Dns::decode(&dns.encode(), &routes, gw)?, dns);
+    assert!(Dns::decode(&dns.encode(), &[], gw).is_err());
+    assert!(Dns::decode("dhcp-option DNS 127.0.0.1\n", &routes, gw).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated macOS system resolver test; requires administrator"]
+fn macos_dns_lifetime() -> Result<()> {
+    let visible = |domain: &str| -> Result<bool> {
+        let output = Command::new("/usr/sbin/scutil").arg("--dns").output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).contains(domain))
+    };
+    let wait = |domain: &str, expected: bool| -> Result<()> {
+        for _ in 0..60 {
+            if visible(domain)? == expected {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        anyhow::bail!("unexpected visibility {domain}, expected {expected}")
+    };
+    let a = "routeloom-a.test";
+    let b = "routeloom-b.test";
+    ensure!(
+        !visible(a)? && !visible(b)?,
+        "test domain already configured"
+    );
+    let mut dns = Dns::default();
+    dns.parse("dhcp-option DNS 10.222.230.53");
+    dns.parse(&format!("dhcp-option DOMAIN {a}"));
+    let first = dns.install("testA")?;
+    dns.domains = vec![b.into()];
+    let second = dns.install("testB")?;
+    wait(a, true)?;
+    wait(b, true)?;
+    drop(first);
+    wait(a, false)?;
+    wait(b, true)?;
+    drop(second);
+    wait(b, false)?;
+    Ok(())
+}
+
+#[test]
+fn automatic_dns_modes() -> Result<()> {
+    let gw = "10.11.0.1".parse()?;
+    let ip = "10.11.0.2".parse()?;
+    let mut dns = Dns::default();
+    dns.parse("dhcp-option DNSMODE full");
+    assert_eq!(dns.selected(), Dns::default());
+    dns = Dns::default();
+    dns.parse("dhcp-option DNS 10.20.0.53");
+    let mut routes = vec![];
+    dns.extend_routes(&mut routes, ip, gw);
+    assert!(routes.is_empty());
+    assert!(dns.reachable(&[], gw).servers.is_empty());
+    assert_eq!(dns.selected(), Dns::default());
+    dns.parse("dhcp-option DNSMODE full");
+    dns.extend_routes(&mut routes, ip, gw);
+    assert_eq!(routes.len(), 1);
+    dns.parse("dhcp-option DOMAIN corp.test");
+    let full = dns.reachable(&routes, gw);
+    assert!(full.full && full.domains.is_empty());
+    assert_eq!(Dns::decode(&full.encode(), &routes, gw)?, full);
+    dns.parse("dhcp-option DNSMODE split");
+    let split = dns.reachable(&routes, gw);
+    assert!(!split.full);
+    assert_eq!(split.domains, ["corp.test"]);
+    assert_eq!(Dns::decode(&split.encode(), &routes, gw)?, split);
+    assert_eq!(dns.reachable(&[], gw), Dns::default());
+    assert!(Dns::decode("dhcp-option DNS 10.20.0.53\n", &routes, gw).is_err());
+    Ok(())
+}

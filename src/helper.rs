@@ -65,7 +65,7 @@ fn validate_request(
     local: &[PushedRoute],
 ) -> Result<()> {
     ensure!(uid >= 500 && ip != gw, "用户或隧道端点无效");
-    ensure!((1..=128).contains(&routes.len()), "路由数量异常");
+    ensure!(routes.len() <= 128, "路由数量异常");
     ensure!(
         ip.is_private() && gw.is_private(),
         "隧道地址和网关必须为私有 IPv4"
@@ -116,7 +116,7 @@ fn ensure_helper() -> Result<()> {
     Ok(())
 }
 const INSTALL_SCRIPT: &str = r#"on run argv
-do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的私网和公网单主机路由。日常连接无需再次授权。" with administrator privileges
+do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的路由和临时系统 DNS。日常连接无需再次授权。" with administrator privileges
 end run"#;
 
 #[test]

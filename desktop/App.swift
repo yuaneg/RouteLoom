@@ -190,7 +190,7 @@ import AppKit
                         else if line.hasPrefix("自动重连") {self.since[i]=nil;self.state[i]="等待重连";self.details[i]=line}
                         else if line.hasPrefix("VPN 已连接") {
                             self.state[i]="已连接";if self.since[i]==nil{self.since[i]=Date()}
-                            self.details[i]=line.contains("无匹配路由") ? "未收到可用的分流路由":""
+                            self.details[i]=String(line.dropFirst("VPN 已连接 · ".count))
                         }
                         else if line=="等待新验证码" {self.state[i]="等待新验证码";self.details[i]=""}
                         else if line=="正在拨号" {self.state[i]="正在连接";self.details[i]=""}
@@ -211,7 +211,7 @@ import AppKit
                 if self.deleting.contains(i){self.finishRemoval(i);return}
                 self.desired[i]=false
                 if stopped {self.details[i]=""}
-                else if self.details[i].isEmpty {self.details[i]="连接已停止，请检查配置或重新连接"}
+                else if self.details[i].isEmpty || self.details[i].hasPrefix("utun") || self.details[i].hasPrefix("无匹配路由") {self.details[i]="连接已停止，请检查配置或重新连接"}
             }
         }
     }

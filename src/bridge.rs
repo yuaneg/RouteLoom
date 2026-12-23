@@ -104,6 +104,8 @@ fn bridge(
     ip: Ip,
     gw: Ip,
     pushed: &[PushedRoute],
+    pushed_dns: &Dns,
+    mut path: Option<PathWatch>,
     child: &mut std::process::Child,
     session: &mut Session,
     profile: &Profile,
@@ -128,7 +130,8 @@ fn bridge(
             stamp = current;
             Ok(route_plan(profile, pushed, ip, gw)? != plan)
         };
-        if ips.is_empty() {
+        let dns = pushed_dns.reachable(ips, gw);
+        if ips.is_empty() && dns.servers.is_empty() {
             session.interface = None;
             session.healthy = true;
             println!("VPN 已连接 · 无匹配路由");
@@ -138,19 +141,28 @@ fn bridge(
             }
             continue;
         }
-        if !session
-            .interface
-            .as_ref()
-            .is_some_and(|(i, g, t, _, _)| *i == ip && *g == gw && t == ips)
+        let mut lease = None;
+        let mut _local_dns = None;
+        if !dns.servers.is_empty()
+            || !session
+                .interface
+                .as_ref()
+                .is_some_and(|(i, g, t, _, _)| *i == ip && *g == gw && t == ips)
         {
             session.interface = None;
             if stopped() {
                 return Ok(());
             }
             let (tun, name) = if unsafe { libc::geteuid() } == 0 {
-                configure(ip, gw, ips)?
+                let pair = configure(ip, gw, ips)?;
+                if !dns.servers.is_empty() {
+                    _local_dns = Some(dns.install(&pair.1)?);
+                }
+                pair
             } else {
-                authorized(ip, gw, ips)?
+                let (tun, name, control) = authorized(ip, gw, ips, &dns)?;
+                lease = control;
+                (tun, name)
             };
             session.interface = Some((ip, gw, ips.to_vec(), tun, name));
         }
@@ -158,7 +170,12 @@ fn bridge(
         ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
         session.healthy = true;
         println!("VPN 已连接 · {name} · {} 条路由", ips.len());
-        let mut fds = [s.as_raw_fd(), tun.as_raw_fd()].map(|fd| libc::pollfd {
+        let mut fds = [
+            s.as_raw_fd(),
+            tun.as_raw_fd(),
+            lease.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        ]
+        .map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
@@ -170,7 +187,9 @@ fn bridge(
         let mut from_vpn = PacketIo::default();
         while !stopped() && !changed()? {
             ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
-            if let Err(e) = checked(unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) }) {
+            if let Err(e) = checked(unsafe {
+                libc::poll(fds.as_mut_ptr(), if lease.is_some() { 3 } else { 2 }, 500)
+            }) {
                 if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
@@ -181,11 +200,17 @@ fn bridge(
                     .any(|f| f.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0),
                 "隧道接口异常"
             );
+            ensure!(fds[2].revents == 0, "DNS 助手已退出");
             if fds[0].revents & 1 != 0 {
                 let n = from_vpn
                     .attempt(|| s.recv(&mut b))
                     .context("读取 OpenVPN 失败")?
                     .unwrap_or(0);
+                if n > 0 {
+                    if let Some(watch) = &mut path {
+                        watch.last_rx = Instant::now();
+                    }
+                }
                 if profile.tun {
                     if n >= 20 && n <= b.len() - 4 && b[0] >> 4 == 4 && b[16..20] == ip.octets() {
                         b.copy_within(..n, 4);
@@ -200,17 +225,19 @@ fn bridge(
                     }
                 }
             }
+            if path.as_mut().is_some_and(PathWatch::lost) {
+                session.path_lost = true;
+                anyhow::bail!("VPN 服务器出口已切换");
+            }
             if fds[1].revents & 1 != 0 {
                 let n = from_tun
                     .attempt(|| tun.recv(&mut b))
                     .context("读取 utun 失败")?
                     .unwrap_or(0);
-                if n >= 24
-                    && b[..4] == [0, 0, 0, 2]
-                    && ips
-                        .iter()
-                        .any(|r| r.covers(Ip::new(b[20], b[21], b[22], b[23])))
-                {
+                if n >= 24 && b[..4] == [0, 0, 0, 2] && {
+                    let dst = Ip::new(b[20], b[21], b[22], b[23]);
+                    ips.iter().any(|r| r.covers(dst)) || (dst == gw && dns.servers.contains(&gw))
+                } {
                     if profile.tun {
                         to_vpn.write(s, &b[4..n]).context("写入 OpenVPN 失败")?;
                     } else {

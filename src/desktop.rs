@@ -64,7 +64,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     if dst == Ip::UNSPECIFIED {
         let mut count = [0u8];
         s.read_exact(&mut count)?;
-        ensure!((1..=128).contains(&count[0]), "无效路由数量");
+        ensure!(count[0] <= 128, "无效路由数量");
         for _ in 0..count[0] {
             let mut data = [0; 5];
             s.read_exact(&mut data)?;
@@ -77,11 +77,33 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
         routes.push(PushedRoute::host(dst))
     }
     validate_request(uid, ip, gw, &routes, &local_networks()?)?;
+    let mut size = [0; 2];
+    s.read_exact(&mut size)?;
+    let len = u16::from_be_bytes(size) as usize;
+    ensure!(len <= 5000, "DNS 配置过长");
+    let mut data = vec![0; len];
+    s.read_exact(&mut data)?;
+    let dns = Dns::decode(std::str::from_utf8(&data)?, &routes, gw)?;
+    ensure!(
+        !routes.is_empty() || dns.servers.contains(&gw),
+        "无路由或网关 DNS"
+    );
     let (tun, name) = configure(ip, gw, &routes)?;
     transfer(&s, Some(&tun))?;
     s.write_all(format!("{name}\n").as_bytes())?;
     // Keep the descriptor installed until the client confirms receipt.
     s.read_exact(&mut [0])?;
+    if !dns.servers.is_empty() {
+        // The control stream is the lease. Never retain the utun in this thread.
+        s.set_read_timeout(None)?;
+        thread::Builder::new().spawn(move || {
+            if let Ok(_store) = dns.install(&name) {
+                if s.write_all(&[1]).is_ok() {
+                    let _ = s.read_exact(&mut [0]);
+                }
+            }
+        })?;
+    }
     Ok(())
 }
 fn service() -> Result<()> {
@@ -95,14 +117,27 @@ fn service() -> Result<()> {
     }
     Ok(())
 }
-fn authorized(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, String)> {
-    ensure!(!ips.is_empty() && ips.len() <= 128, "路由数量异常");
+fn authorized(
+    ip: Ip,
+    gw: Ip,
+    ips: &[PushedRoute],
+    dns: &Dns,
+) -> Result<(Sock, String, Option<UnixStream>)> {
+    ensure!(
+        ips.len() <= 128 && (!ips.is_empty() || dns.servers.contains(&gw)),
+        "路由数量异常"
+    );
     if !env::args().any(|s| s == "--desktop") {
         ensure_helper()?;
     }
-    request_interface(ip, gw, ips)
+    request_interface(ip, gw, ips, dns)
 }
-fn request_interface(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, String)> {
+fn request_interface(
+    ip: Ip,
+    gw: Ip,
+    ips: &[PushedRoute],
+    dns: &Dns,
+) -> Result<(Sock, String, Option<UnixStream>)> {
     let mut s = (0..50)
         .find_map(|_| {
             UnixStream::connect(CONTROL).ok().or_else(|| {
@@ -129,12 +164,25 @@ fn request_interface(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, Strin
             s.write_all(&[dst.prefix as u8])?;
         }
     }
+    let data = dns.encode();
+    s.write_all(&(data.len() as u16).to_be_bytes())?;
+    s.write_all(data.as_bytes())?;
     let tun = transfer(&s, None)?.context("接口无效")?;
     s.write_all(&[1])?;
     let mut name = String::new();
-    BufReader::new(&s).read_line(&mut name)?;
+    let mut reader = BufReader::new(&s);
+    reader.read_line(&mut name)?;
     ensure!(name.starts_with("utun"), "助手返回接口异常");
-    Ok((tun, name.trim().to_owned()))
+    let lease = if !dns.servers.is_empty() {
+        use std::io::Read;
+        let mut ok = [0];
+        reader.read_exact(&mut ok).context("系统 DNS 注册失败")?;
+        ensure!(ok == [1], "系统 DNS 注册异常");
+        Some(s)
+    } else {
+        None
+    };
+    Ok((tun, name.trim().to_owned(), lease))
 }
 #[test]
 fn descriptor() -> Result<()> {

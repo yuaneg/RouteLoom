@@ -177,6 +177,7 @@ impl Profile {
 struct Session {
     interface: Option<(Ip, Ip, Vec<PushedRoute>, Sock, String)>,
     healthy: bool,
+    path_lost: bool,
     previous: Option<(u64, String)>,
     cause: Cause,
     attempt: usize,
@@ -194,6 +195,7 @@ fn supervise(profile: &Profile, probe: bool) -> Result<()> {
     while !stopped() {
         WAKE.store(false, std::sync::atomic::Ordering::Relaxed);
         session.healthy = false;
+        session.path_lost = false;
         session.cause = Cause::Unknown;
         match run(profile, probe, &mut session) {
             Ok(()) => return Ok(()),
@@ -211,6 +213,10 @@ fn supervise(profile: &Profile, probe: bool) -> Result<()> {
                 }
                 if session.healthy {
                     delay = 3
+                }
+                if session.path_lost {
+                    println!("自动重连 · VPN 服务器出口已切换");
+                    continue;
                 }
                 println!("自动重连 · {delay} 秒后重试 · {e}");
                 for _ in 0..delay * 10 {
@@ -357,10 +363,15 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
         let mut gw = None;
         let mut peer_ip = None;
         let mut pushed = Vec::new();
+        let mut dns = Dns::default();
+        let mut remote = None;
         let mut logs = BufReader::new(out).lines();
         while let Some(line) = logs.next() {
             let l = line?;
             session.cause.observe(&l);
+            if let Some(addr) = transport_peer(&l) {
+                remote = Some(addr);
+            }
             if stopped() {
                 return Ok(());
             }
@@ -369,6 +380,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
             }
             if let Some((_, push)) = l.split_once("PUSH_REPLY,") {
                 for opt in push.trim_end_matches('\'').split(',') {
+                    dns.parse(opt);
                     if let Some(route) = PushedRoute::parse(opt) {
                         if probe {
                             println!("下发 {}/{}", route.net, route.prefix)
@@ -413,12 +425,15 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                     }
                     cause
                 }));
+                dns.extend_routes(&mut pushed, ip.context("无 IP")?, gw.context("无网关")?);
                 bridge(
                     mac,
                     &tap,
                     ip.context("未下发 IPv4")?,
                     gw.context("未下发网关")?,
                     &pushed,
+                    &dns,
+                    remote.and_then(PathWatch::new),
                     &mut child,
                     session,
                     profile,
@@ -516,6 +531,8 @@ include!("bridge.rs");
 
 include!("desktop.rs");
 include!("routes.rs");
+include!("transport.rs");
+include!("dns.rs");
 
 include!("reconnect.rs");
 

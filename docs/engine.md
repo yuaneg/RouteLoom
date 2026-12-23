@@ -28,6 +28,6 @@ otool -L "$app/Contents/MacOS/openvpn"
 
 ## 复现引擎构建
 
-Release 附带的 `RouteLoom-engine-sources.tar.gz` 供开发者使用。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust。
+可在 Release 附件或发布说明中的链接获取引擎源码。相同引擎版本可能共用一份源码包和对应的校验文件。`RouteLoom-engine-sources.tar.gz` 供开发者使用。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust。
 
 查看 [引擎构建脚本](../build-engine.sh)、[打包脚本](../build-app.sh) 和 [依赖检查](../tests/bundle-test.sh)。
