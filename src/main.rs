@@ -265,7 +265,9 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
         writeln!(key_writer, "{}", profile.key_password)?;
     }
     drop(key_writer);
-    let mut cmd = Command::new("/opt/homebrew/sbin/openvpn");
+    let engine = env::current_exe()?.with_file_name("openvpn");
+    ensure!(engine.is_file(), "缺少内置 OpenVPN，请重新安装完整的 RouteLoom.app");
+    let mut cmd = Command::new(engine);
     cmd.current_dir(profile.config.parent().context("缺少配置目录")?)
         .args([
             "--config",

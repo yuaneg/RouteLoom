@@ -28,6 +28,13 @@ flowchart LR
 
 想读代码？从[拨号流程](src/main.rs)、[路由计算](src/routes.rs)、[网络助手](src/desktop.rs)和[数据转发](src/bridge.rs)开始。
 
+### 📚 想知道 Mac 上发生了什么？
+
+- [虚拟网卡是怎么创建的？](docs/tunnel.md) 从一个浏览器请求看懂 utun、TUN 和 TAP。
+- [两条 VPN 撞上同一个网段怎么办？](docs/routing.md) 看分流、DNS 和路由排查实例。
+- [点了断开，网络怎么恢复？](docs/recovery.md) 区分主动断开、休眠、自动重连和卸载。
+- [为什么不用装 Homebrew 了？](docs/engine.md) 了解内置引擎、源码和验包方法。
+
 ## 🧩 两条线路都说“这个地址归我”，听谁的？
 
 假设开发环境下发 `10.80.0.0/16`，测试环境下发更具体的 `10.80.5.0/24`，家中局域网是 `192.168.1.0/24`。连上两条线路后，浏览器和终端都会使用系统路由。
@@ -54,7 +61,7 @@ RouteLoom 不改系统 DNS，不会自动解析只能由公司 DNS 查询的域�
 
 ## 安装与导入
 
-1. 准备 Apple Silicon Mac 和 macOS 14 或更高版本。使用 [Homebrew](https://brew.sh/) 安装运行依赖，执行 `brew install openvpn`。应用会启动 `/opt/homebrew/sbin/openvpn`。
+1. 准备 Apple Silicon Mac 和 macOS 14 或更高版本。**从 v1.3.0 起，下载应用即可使用，无需安装 Homebrew、OpenVPN 或 Docker。** 内置引擎随应用更新。首次启用网络助手仍需管理员授权。
 2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 ZIP 和 SHA256SUMS.txt，在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt`。解压后将 RouteLoom.app 放入“应用程序”。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
 3. 打开应用，在菜单栏选择“导入线路”。只选一个可信的 `.ovpn` 或 `.conf` 文件。证书和密钥可以内嵌，也可以使用相对路径或绝对路径。外部文件导入时必须可读，单个最大 4 MiB，拒绝符号链接。
 4. 根据配置选择证书、静态密码或 TOTP，点击“导入并连接”。TOTP 使用 Base32 密钥，默认每 30 秒生成六位验证码。需要“固定密码 + 验证码”时填写固定密码。支持加密私钥、PKCS#12 和静态挑战 SCRV1。
@@ -89,6 +96,8 @@ RouteLoom 不改系统 DNS，不会自动解析只能由公司 DNS 查询的域�
 - 自动授权只覆盖私有 IPv4 隧道地址、私有网关与私有目标网段。助手拒绝默认路由、覆盖本地网络的请求和未经批准的公网目标。旧版已明确批准的公网单主机仍需匹配用户、隧道地址段和网关，且本次服务端实际下发。
 - 这项授权适用于当前用户通过该版本客户端导入的所有可信线路。管理员可检查 `/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users` 中的用户编号和同目录下的 `local.yuaneg.dualvpn.routes` 旧授权记录。
 - 退出应用后，运行仓库中的 `卸载网络助手.command` 可移除助手和授权记录。卸载不会删除用户配置。旧版 DualVPN 与 RouteLoom 共用配置和助手，请勿同时启动。
+
+<a id="cleanup"></a>
 
 ## ⚙️ 设置与卸载
 
@@ -162,7 +171,7 @@ END_ROUTELOOM
 
 ## 从源码构建
 
-安装 Xcode 命令行工具和当前稳定版 Rust，在 Apple Silicon Mac 上执行：
+安装 Xcode 命令行工具和当前稳定版 Rust。首次构建会下载并校验 OpenVPN、OpenSSL、LZO 和 LZ4 源码，编译需要几分钟。开发者可执行 `./build-engine.sh` 强制重建引擎。使用 Apple Silicon Mac 执行以下命令。
 
 ```sh
 git clone https://github.com/yuaneg/RouteLoom.git

@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+bin="$1/Contents/MacOS"
+for exe in "$bin"/{RouteLoomUI,dualvpn,openvpn}; do
+  test -x "$exe"
+  lipo -verify_arch arm64 "$exe"
+  otool -l "$exe" | awk '$1=="minos" {found=1; if ($2+0>14) exit 1} END {if(!found)exit 1}'
+  otool -L "$exe" | awk 'NR>1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print "Unexpected dependency:",$1; exit 1}'
+done
+engine="$bin/openvpn"
+env -i PATH=/usr/bin:/bin:/sbin:/usr/sbin "$engine" --version
+env -i PATH=/usr/bin:/bin:/sbin:/usr/sbin "$engine" --show-ciphers | grep 'AES-256-GCM'
+env -i PATH=/usr/bin:/bin:/sbin:/usr/sbin "$engine" --genkey secret /dev/stdout | grep -c '^-----BEGIN OpenVPN Static key'

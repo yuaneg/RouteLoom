@@ -1,0 +1,31 @@
+# 📦 一个应用包里装了什么？
+
+[返回首页](../README.md) · [下载应用](https://github.com/yuaneg/RouteLoom/releases/latest)
+
+从 v1.3.0 开始，普通用户只需下载 **RouteLoom-macOS-arm64.zip**。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
+
+| 包内位置 | 用途 |
+| --- | --- |
+| Contents/MacOS/RouteLoomUI | 菜单栏和线路管理 |
+| Contents/MacOS/dualvpn | Rust 调度程序，按自身位置查找同目录的引擎 |
+| Contents/MacOS/openvpn | OpenVPN 2.7.8，静态链接 OpenSSL 4.0.3、LZO 2.10 和 LZ4 1.10.0 |
+| Contents/Resources/Licenses | 引擎及依赖的许可文件 |
+
+应用不从 PATH 查找 OpenVPN，也不回退到 Homebrew。引擎缺失时请重新安装完整应用。更新 Homebrew 不会更新内置版本，获取引擎修复请更新 RouteLoom。此构建未启用 PKCS#11 硬件令牌、外部插件和 DCO。
+
+## 在本机验包
+
+```sh
+app=/Applications/RouteLoom.app
+codesign --verify --deep --strict "$app"
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$app/Contents/MacOS/openvpn" --version
+otool -L "$app/Contents/MacOS/openvpn"
+```
+
+最后一条命令列出的依赖应全部来自 macOS 系统目录。临时清空环境只影响这一条命令，不会修改终端配置。
+
+## 复现引擎构建
+
+Release 附带的 `RouteLoom-engine-sources.tar.gz` 供开发者使用。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust。
+
+查看 [引擎构建脚本](../build-engine.sh)、[打包脚本](../build-app.sh) 和 [依赖检查](../tests/bundle-test.sh)。

@@ -2,6 +2,9 @@
 set -e
 cd "${0:A:h}"
 export MACOSX_DEPLOYMENT_TARGET=14.0
+if [[ ! -f target/engine/openvpn || build-engine.sh -nt target/engine/openvpn ]]; then
+  ./build-engine.sh
+fi
 cargo build --release --locked
 app=RouteLoom.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources" target/App.iconset
@@ -15,6 +18,10 @@ if [[ -n "${RELEASE_VERSION:-}" ]]; then
 fi
 rm -f "$app/MacOS/dualvpn"
 cp -c target/release/dualvpn "$app/MacOS/"
+install -m 755 target/engine/openvpn "$app/MacOS/openvpn"
+mkdir -p "$app/Resources/Licenses"
+cp target/engine/licenses/* "$app/Resources/Licenses/"
 swiftc -target arm64-apple-macos14.0 -parse-as-library -O desktop/App.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "$app/MacOS/RouteLoomUI"
 codesign --force --deep --sign - RouteLoom.app
 codesign --verify --deep --strict RouteLoom.app
+bash tests/bundle-test.sh RouteLoom.app
