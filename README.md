@@ -90,6 +90,76 @@ RouteLoom 不改系统 DNS，不会自动解析只能由公司 DNS 查询的域�
 - 这项授权适用于当前用户通过该版本客户端导入的所有可信线路。管理员可检查 `/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users` 中的用户编号和同目录下的 `local.yuaneg.dualvpn.routes` 旧授权记录。
 - 退出应用后，运行仓库中的 `卸载网络助手.command` 可移除助手和授权记录。卸载不会删除用户配置。旧版 DualVPN 与 RouteLoom 共用配置和助手，请勿同时启动。
 
+## ⚙️ 设置与卸载
+
+从 v1.2.0 起，点击 Mac 顶部的 RouteLoom 图标，打开 **设置**。
+
+| 想做什么 | 去哪里 | 会保留什么 |
+|---|---|---|
+| 换密码、查看凭据来源或清除某条线路的凭据 | 🔑 凭据管理 | 线路和证书副本。请先断开这条线路。外部账号文件不会被改写。 |
+| 撤销系统授权，暂时不用 VPN | 🛡️ 网络助手管理 → 移除助手 | 线路和钥匙串。再次连接或重新安装助手时需要管理员确认。 |
+| 连同数据一起删除，或保留部分数据后卸载 | 🗑️ 卸载 RouteLoom… | 自己勾选。确认后断开线路，按所选范围清理，将当前应用移到废纸篓。 |
+
+**只把 App 拖进废纸篓，系统助手和钥匙串条目仍可能留在电脑上。** 想从头开始，请先备份无法重新获取的 TOTP 密钥和证书，再选择卸载并保留所有清理选项的勾选。清理用户数据不可撤销，移除助手会影响这台 Mac 上所有使用 RouteLoom 或旧版 DualVPN 的用户。请先退出其他用户正在运行的客户端。
+
+如果只删除凭据，请在重新连接前编辑线路，重新填写所需的密码、TOTP 和私钥密码。如果只删线路却保留钥匙串，重新导入时不会自动匹配旧凭据。
+
+### 🔍 手动检查残留
+
+以下命令只读，不输出密码或密钥。在「终端」执行。服务或文件不存在时显示找不到属于正常现象。
+
+```sh
+launchctl print system/local.yuaneg.dualvpn.network 2>/dev/null | grep 'state ='
+for f in \
+  /Library/LaunchDaemons/local.yuaneg.dualvpn.network.plist \
+  /Library/PrivilegedHelperTools/local.yuaneg.dualvpn.network \
+  /Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users \
+  /Library/PrivilegedHelperTools/local.yuaneg.dualvpn.routes \
+  /var/run/local.yuaneg.dualvpn.sock \
+  "$HOME/Library/Application Support/DualVPN" \
+  "$HOME/Library/Preferences/local.yuaneg.dualvpn.plist" \
+  "$HOME/Library/Caches/local.yuaneg.dualvpn" \
+  "$HOME/Library/Saved Application State/local.yuaneg.dualvpn.savedState"
+do
+  if [ -e "$f" ] || [ -L "$f" ]; then printf '仍存在  %s\n' "$f"; fi
+done
+security find-generic-password -s local.yuaneg.dualvpn >/dev/null && echo '钥匙串仍有匹配项'
+```
+
+- `.users` 是获准使用助手的本机用户编号，`.routes` 是旧版授权记录，`.sock` 是运行时通信接口。检查助手时同时核对服务和文件。
+- 用户数据目录沿用旧名 `DualVPN`，其中有 `profiles.json`、按 UUID 命名的导入副本、`Pushed` 路由缓存和 `Counters` 验证码周期记录。不要把这个目录或其中的私钥发到 Issue。
+- 钥匙串命令只检查第一条匹配记录。遇到权限错误时请到「钥匙串访问」核实，不能据此判断已清空。
+
+### 🧹 App 已删除，怎样手动清理？
+
+1. **退出所有客户端。** 从菜单栏断开并退出 RouteLoom 和旧版 DualVPN。关闭窗口仍会在后台运行。若只想撤销授权，做完第 2 步即可。
+2. **移除系统助手与授权。** 在可信的完整源码目录中检查 `desktop/uninstall.sh` 后运行 `./卸载网络助手.command`，输入 `REMOVE` 确认。没有源码时，可在终端使用下面的等效命令。只执行其中一种方式。若管理员认证失败或服务仍在运行，先解决错误再继续。
+
+```sh
+sudo /bin/sh <<'END_ROUTELOOM'
+set -eu
+name=local.yuaneg.dualvpn.network
+if /bin/launchctl print "system/$name" >/dev/null 2>&1; then
+  /bin/launchctl bootout "system/$name"
+fi
+if /bin/launchctl print "system/$name" >/dev/null 2>&1; then
+  echo '助手仍在运行，停止清理'
+  exit 1
+fi
+/bin/rm -f /Library/LaunchDaemons/local.yuaneg.dualvpn.network.plist \
+  /Library/PrivilegedHelperTools/local.yuaneg.dualvpn.network \
+  /Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users \
+  /Library/PrivilegedHelperTools/local.yuaneg.dualvpn.routes \
+  /var/run/local.yuaneg.dualvpn.sock
+END_ROUTELOOM
+```
+
+3. **删除钥匙串条目。** 用 Spotlight 打开「钥匙串访问」，搜索 `local.yuaneg.dualvpn`。检查每条记录的服务名，仅删除服务名完全匹配且确认属于本应用的通用密码条目。再次搜索，确认不再有匹配记录。
+4. **移除本机用户数据。** 在访达按 `⌘⇧G`，逐一进入上方检查命令列出的用户目录。检查并备份后，把 `~/Library/Application Support/DualVPN` 及列出的应用缓存和保存状态移到废纸篓。有自行存放的文件请先移出。执行 `defaults delete local.yuaneg.dualvpn` 清除偏好设置。其他 Mac 账号的个人数据需在对应账号下单独清理。
+5. **复查。** 移除仍保留的 RouteLoom.app 或旧版 DualVPN.app，重新执行上面的只读检查。确认服务未加载、文件没有残留、钥匙串无匹配项，再决定是否清空废纸篓。重新安装后应再次请求系统授权。
+
+外部原始配置、独立的账号文件、共享的 TOTP 文件、备份和 Homebrew 安装的 OpenVPN 不在自动清理范围内。只有确定其他程序不再使用时才考虑单独处理。删除本机密钥不会撤销服务器上的证书或 MFA 注册。
+
 ## 从源码构建
 
 安装 Xcode 命令行工具和当前稳定版 Rust，在 Apple Silicon Mac 上执行：

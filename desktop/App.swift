@@ -47,7 +47,7 @@ import AppKit
             p.certOnly = try !Importer.requiresAccount(p.path)
         }
         let cert=p.certOnly==true
-        let replace=old?.certOnly != p.certOnly || changed || old?.dynamic != p.dynamic || old?.username != p.username || !d.secret.isEmpty
+        let replace=old?.certOnly != p.certOnly || changed || old?.dynamic != p.dynamic || old?.username != p.username || !d.secret.isEmpty || (!cert && p.source==nil && p.credential==nil)
         if replace && !cert{
             guard !p.username.isEmpty,!d.secret.isEmpty,!p.username.contains(where:{$0.isNewline}),!d.secret.contains(where:{$0.isNewline}),p.username.utf8.count<=512,d.secret.utf8.count<=512 else{throw Failure("请填写用户名和密码或 TOTP 密钥")}
             if p.dynamic {
@@ -318,7 +318,8 @@ struct Panel:View{
     let vpn=VPN()
     private var observer:AnyCancellable?
     private var item:NSStatusItem!
-    private var panel:NSWindow!
+    var panel:NSWindow!
+    var cleaning=false
     func applicationDidFinishLaunching(_ notification:Notification){
         let main=NSMenu()
         let edit=NSMenu(title:"编辑")
@@ -357,10 +358,10 @@ struct Panel:View{
         panel.center()
         showPanel()
         // Run setup before starting any restored lines or consuming a TOTP.
-        DispatchQueue.main.async { [weak self] in self?.prepareHelper() }
+        DispatchQueue.main.async { [weak self] in if !UserDefaults.standard.bool(forKey:"helperRemoved"){self?.prepareHelper(restore:true)} }
     }
-    private var installing:Process?
-    private func prepareHelper() {
+    var installing:Process?
+    func prepareHelper(restore:Bool=false) {
         guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:"dualvpn") else{return}
         let process=Process()
         process.executableURL=binary
@@ -374,7 +375,8 @@ struct Panel:View{
                     self.showSetupFailure()
                     return
                 }
-                if CommandLine.arguments.contains("--restore"){
+                UserDefaults.standard.removeObject(forKey:"helperRemoved")
+                if restore && CommandLine.arguments.contains("--restore"){
                     for i in self.vpn.indices where !self.vpn.desired[i] && CommandLine.arguments.contains(self.vpn.profiles[i].id){
                         self.vpn.toggle(i)
                     }
@@ -407,6 +409,7 @@ struct Panel:View{
     func menuNeedsUpdate(_ menu:NSMenu){
         menu.autoenablesItems=false
         menu.removeAllItems()
+        if cleaning {menu.addItem(withTitle:"正在清理…",action:nil,keyEquivalent:"").isEnabled=false;return}
         @discardableResult func add(_ title:String,_ icon:String,_ action:Selector)->NSMenuItem {
             let entry=menu.addItem(withTitle:title,action:action,keyEquivalent:"")
             entry.target=self
@@ -432,6 +435,10 @@ struct Panel:View{
         add("管理线路…","slider.horizontal.3",#selector(manage)).isEnabled=vpn.draft==nil
         add("导入线路…","square.and.arrow.down",#selector(importProfile)).isEnabled=vpn.draft==nil
         menu.addItem(.separator())
+        let settings=add("设置","gearshape",#selector(credentials))
+        settings.submenu=settingsMenu()
+        settings.isEnabled=vpn.draft==nil && !cleaning && installing==nil
+        menu.addItem(.separator())
         add("退出 RouteLoom","rectangle.portrait.and.arrow.right",#selector(quit)).keyEquivalent="q"
     }
     @objc func change(_ sender:NSMenuItem){
@@ -443,6 +450,7 @@ struct Panel:View{
     @objc func disconnect(){vpn.all(false)}
     @objc func quit(){vpn.all(false);NSApp.terminate(nil)}
     @objc func showPanel(){
+        guard !cleaning else{return}
         NSApp.activate(ignoringOtherApps:true)
         panel.makeKeyAndOrderFront(nil)
     }

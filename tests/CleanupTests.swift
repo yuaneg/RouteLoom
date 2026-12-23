@@ -1,0 +1,45 @@
+import Foundation
+import Security
+
+@main struct CleanupTests {
+    static func main()throws{
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        defer{try? fm.removeItem(at:root)}
+        let base=root.appendingPathComponent("DualVPN")
+        let managed=base.appendingPathComponent(UUID().uuidString)
+        let outside=root.appendingPathComponent("outside")
+        for dir in [managed,outside,base.appendingPathComponent("Counters"),base.appendingPathComponent("Pushed")]{
+            try fm.createDirectory(at:dir,withIntermediateDirectories:true)
+            try Data().write(to:dir.appendingPathComponent("client.ovpn"))
+        }
+        for name in ["legacy-hosts","profiles.json","unrelated.txt"]{try Data().write(to:base.appendingPathComponent(name))}
+        let link=base.appendingPathComponent(UUID().uuidString)
+        try fm.createSymbolicLink(at:link,withDestinationURL:outside)
+        func exists(_ url:URL)->Bool{fm.fileExists(atPath:url.path)}
+        try Cleanup.cleanFiles(base:base,profiles:false,cache:true)
+        precondition(exists(managed) && exists(base.appendingPathComponent("profiles.json")))
+        for name in ["Counters","Pushed","legacy-hosts"]{precondition(!exists(base.appendingPathComponent(name)))}
+        try Cleanup.cleanFiles(base:base,profiles:true,cache:false)
+        precondition(!exists(managed) && !exists(base.appendingPathComponent("profiles.json")))
+        precondition(exists(link) && exists(outside.appendingPathComponent("client.ovpn")) && exists(base.appendingPathComponent("unrelated.txt")))
+        try Cleanup.cleanFiles(base:base,profiles:true,cache:true)
+        print("Selective cleanup, external files, symlinks and repeat runs PASS")
+        #if TEST_KEYCHAIN
+        let service=Vault.query("")[kSecAttrService as String] as! String
+        precondition(service.hasPrefix("test.routeloom."))
+        let a=try Vault.store("synthetic-password")
+        defer{Vault.remove(a)}
+        let b=try Vault.store("synthetic-otp")
+        defer{Vault.remove(b)}
+        try Vault.erase([a])
+        let keys=try Vault.accounts()
+        precondition(keys==[b])
+        try Vault.erase(keys)
+        let empty=try Vault.accounts()
+        precondition(empty.isEmpty)
+        print("Isolated Keychain selective and full cleanup PASS")
+        #endif
+    }
+}

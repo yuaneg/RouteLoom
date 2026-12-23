@@ -1,0 +1,88 @@
+import Foundation
+import Security
+
+extension Profile {
+    var savedKeys: Set<String> { Set([credential,keyCredential,prefixCredential].compactMap{$0}) }
+    var storageSummary: String {
+        var items=[String]()
+        if source != nil { items.append("外部账号文件") }
+        if otpFile != nil { items.append("外部 TOTP 文件") }
+        if certOnly == true { items.append("客户端证书") }
+        if credential != nil { items.append(dynamic ? "TOTP 密钥":"密码") }
+        if prefixCredential != nil { items.append("固定密码") }
+        if keyCredential != nil { items.append("私钥密码") }
+        return items.isEmpty ? "尚未保存凭据" : items.joined(separator:" · ")
+    }
+}
+
+extension Vault {
+    // Only look up item metadata. Never fetch secrets to populate settings.
+    static func accounts() throws -> Set<String> {
+        var q=query("")
+        q.removeValue(forKey:kSecAttrAccount as String)
+        q[kSecReturnAttributes as String]=true
+        q[kSecMatchLimit as String]=kSecMatchLimitAll
+        var result:CFTypeRef?
+        let status=SecItemCopyMatching(q as CFDictionary,&result)
+        if status==errSecItemNotFound {return []}
+        guard status==errSecSuccess,let rows=result as? [[String:Any]] else{
+            throw Failure("无法检查钥匙串（\(status)）")
+        }
+        return Set(rows.compactMap{$0[kSecAttrAccount as String] as? String})
+    }
+    static func erase(_ ids:Set<String>)throws{
+        for id in ids {
+            let status=SecItemDelete(query(id) as CFDictionary)
+            guard status==errSecSuccess || status==errSecItemNotFound else{
+                throw Failure("钥匙串清理未完成（\(status)），请在“钥匙串访问”中检查。")
+            }
+        }
+        guard try accounts().isDisjoint(with:ids) else{throw Failure("钥匙串中仍有未删除的条目")}
+    }
+}
+
+enum Cleanup {
+    static let label="local.yuaneg.dualvpn.network"
+    static let helperPaths=[
+        "/Library/LaunchDaemons/\(label).plist",
+        "/Library/PrivilegedHelperTools/\(label)",
+        "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users",
+        "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.routes",
+        "/var/run/local.yuaneg.dualvpn.sock"
+    ]
+    static var helperExists:Bool {helperPaths.contains{FileManager.default.fileExists(atPath:$0)}}
+    static var enrolled:Bool {
+        let ids=try? String(contentsOfFile:helperPaths[2],encoding:.utf8)
+        return ids?.split(separator:"\n").contains(Substring(String(getuid()))) == true
+    }
+    static func removeHelper() throws {
+        guard helperExists else{return}
+        guard let script=Bundle.main.url(forResource:"uninstall",withExtension:"sh") else{throw Failure("缺少卸载脚本")}
+        let task=Process()
+        task.executableURL=URL(fileURLWithPath:"/usr/bin/osascript")
+        task.arguments=["-e","""
+        on run argv
+        do shell script "/bin/sh " & quoted form of (item 1 of argv) with prompt "移除本机所有用户共用的 RouteLoom 网络助手和授权记录。" with administrator privileges
+        end run
+        ""","--",script.path]
+        try task.run()
+        task.waitUntilExit()
+        guard task.terminationStatus==0,!helperExists else{throw Failure("已取消或网络助手未完全移除，请检查系统服务。")}
+    }
+    static func cleanFiles(base:URL,profiles:Bool,cache:Bool)throws{
+        let fm=FileManager.default
+        guard fm.fileExists(atPath:base.path) else{return}
+        guard base.standardizedFileURL.path==base.resolvingSymlinksInPath().path else{
+            throw Failure("数据目录包含符号链接，请手动检查。")
+        }
+        for url in try fm.contentsOfDirectory(at:base,includingPropertiesForKeys:nil){
+            let name=url.lastPathComponent
+            let managed=UUID(uuidString:name) != nil && (try? url.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink)==false && fm.fileExists(atPath:url.appendingPathComponent("client.ovpn").path)
+            if (profiles && (name=="profiles.json" || managed)) ||
+                (cache && ["Counters","Pushed","legacy-hosts",".DS_Store"].contains(name)) {
+                try fm.removeItem(at:url)
+            }
+        }
+        if try fm.contentsOfDirectory(atPath:base.path).isEmpty {try fm.removeItem(at:base)}
+    }
+}
