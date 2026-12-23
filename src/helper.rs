@@ -1,0 +1,174 @@
+const TOOL: &str = "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.network";
+const OWNERS: &str = "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users";
+const PLIST: &str = "/Library/LaunchDaemons/local.yuaneg.dualvpn.network.plist";
+
+fn trusted_file(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+fn enrolled(uid: u32) -> bool {
+    uid >= 500
+        && trusted_file(OWNERS)
+        && fs::read_to_string(OWNERS).is_ok_and(|data| data.lines().any(|l| l.parse() == Ok(uid)))
+}
+
+// LOCAL_PEERTOKEN binds the kernel audit token (including pidversion) to this
+// connection. Compare the running code hashes, never a path supplied by a caller.
+fn same_client(s: &UnixStream) -> Result<bool> {
+    extern "C" {
+        fn csops(pid: i32, op: u32, buf: *mut u8, len: usize) -> i32;
+        fn csops_audittoken(
+            pid: i32,
+            op: u32,
+            buf: *mut u8,
+            len: usize,
+            token: *const [u32; 8],
+        ) -> i32;
+    }
+    const CS_OPS_CDHASH: u32 = 5;
+    const LOCAL_PEERTOKEN: i32 = 6;
+    let mut token = [0u32; 8];
+    let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
+    let mut ours = [0u8; 20];
+    let mut theirs = [0u8; 20];
+    unsafe {
+        checked(libc::getsockopt(
+            s.as_raw_fd(),
+            0,
+            LOCAL_PEERTOKEN,
+            token.as_mut_ptr().cast(),
+            &mut size,
+        ))?;
+        ensure!(size == 32 && token[5] > 0, "缺少调用方身份");
+        checked(csops(
+            libc::getpid(),
+            CS_OPS_CDHASH,
+            ours.as_mut_ptr(),
+            ours.len(),
+        ))?;
+        checked(csops_audittoken(
+            token[5] as i32,
+            CS_OPS_CDHASH,
+            theirs.as_mut_ptr(),
+            theirs.len(),
+            &token,
+        ))?;
+    }
+    Ok(ours != [0; 20] && ours == theirs)
+}
+
+fn validate_request(
+    uid: u32,
+    ip: Ip,
+    gw: Ip,
+    routes: &[PushedRoute],
+    local: &[PushedRoute],
+) -> Result<()> {
+    ensure!((1..=128).contains(&routes.len()), "路由数量异常");
+    ensure!(
+        ip.is_private() && gw.is_private(),
+        "隧道地址和网关必须为私有 IPv4"
+    );
+    ensure!(
+        !local.iter().any(|l| l.covers(ip) || l.covers(gw)),
+        "隧道与本地网络冲突"
+    );
+    for &r in routes {
+        ensure!((1..=32).contains(&r.prefix), "无效前缀");
+        let key = grant(uid, ip, gw, r)?;
+        ensure!(
+            r.private() || (r.prefix == 32 && trusted_file(RULES) && approved(&key)),
+            "禁止未经批准的公网目标"
+        );
+        ensure!(
+            !local.iter().any(|l| l.covers(r.net) || r.covers(l.net)),
+            "禁止覆盖本地网络"
+        );
+    }
+    Ok(())
+}
+
+fn ensure_helper() -> Result<()> {
+    let uid = unsafe { libc::getuid() };
+    ensure!(uid >= 500, "请使用普通用户安装");
+    let exe = env::current_exe()?;
+    let lock = fs::File::open(&exe)?;
+    checked(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) })?;
+    ensure!(!stopped(), "手动断开");
+    let ready = || -> Result<bool> {
+        Ok(enrolled(uid)
+            && trusted_file(TOOL)
+            && trusted_file(PLIST)
+            && fs::read(TOOL)? == fs::read(&exe)?)
+    };
+    if !ready()? {
+        let installer = exe
+            .parent()
+            .context("安装路径无效")?
+            .join("../Resources/install.sh");
+        ensure!(installer.is_file(), "请从 RouteLoom.app 安装网络助手");
+        println!("等待系统授权");
+        let status = Command::new("/usr/bin/osascript")
+            .args(["-e", INSTALL_SCRIPT, "--"])
+            .arg(installer)
+            .arg(uid.to_string())
+            .status()?;
+        ensure!(status.success() && ready()?, "授权取消或安装失败");
+    }
+    Ok(())
+}
+const INSTALL_SCRIPT: &str = r#"on run argv
+do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并自动配置私有网段。日常连接无需再次授权。" with administrator privileges
+end run"#;
+
+#[test]
+fn automatic_private_grants() -> Result<()> {
+    let ip = "10.92.0.2".parse()?;
+    let gw = "10.92.0.1".parse()?;
+    let local = [PushedRoute::cidr("192.168.7.0/24")?];
+    for net in ["10.80.0.0/16", "172.16.0.0/12", "192.168.5.2"] {
+        validate_request(501, ip, gw, &[PushedRoute::cidr(net)?], &local)?;
+    }
+    for net in [
+        "192.168.7.1",
+        "192.168.0.0/16",
+        "10.92.0.0/16",
+        "8.8.8.0/24",
+        "203.0.113.99",
+        "127.0.0.1",
+    ] {
+        assert!(validate_request(499, ip, gw, &[PushedRoute::cidr(net)?], &local).is_err());
+    }
+    for prefix in [0, 33, 255] {
+        assert!(validate_request(501, ip, gw, &[PushedRoute { net: ip, prefix }], &local).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn kernel_peer_identity() -> Result<()> {
+    let path = env::temp_dir().join(format!("rl-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path)?;
+    let _c = UnixStream::connect(&path)?;
+    let (s, _) = listener.accept()?;
+    fs::remove_file(path)?;
+    assert!(same_client(&s)?);
+    Ok(())
+}
+
+#[test]
+fn foreign_process_denied() -> Result<()> {
+    let path = env::temp_dir().join(format!("foreign-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path)?;
+    let mut child = Command::new("/usr/bin/nc")
+        .arg("-U")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let (conn, _) = listener.accept()?;
+    fs::remove_file(&path)?;
+    let identity = same_client(&conn);
+    let _ = child.kill();
+    child.wait()?;
+    assert!(!identity?);
+    Ok(())
+}

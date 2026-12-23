@@ -203,6 +203,9 @@ fn stopped() -> bool {
     STOP.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn supervise(profile: &Profile, probe: bool) -> Result<()> {
+    if !probe && env::args().any(|s| s == "--desktop") {
+        ensure_helper()?;
+    }
     let mut session = Session::default();
     let mut delay = 3;
     while !stopped() {
@@ -479,6 +482,9 @@ fn main() -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "请用普通用户身份运行，网络权限由助手提供"
     );
+    if env::args().nth(1).as_deref() == Some("--install-helper") {
+        return ensure_helper();
+    }
     ctrlc::set_handler(|| STOP.store(true, std::sync::atomic::Ordering::Relaxed))?;
     let a = env::args().nth(1).unwrap_or("all".into());
     let probe = env::args().any(|s| s == "--probe");
@@ -534,3 +540,5 @@ include!("desktop.rs");
 include!("routes.rs");
 
 include!("reconnect.rs");
+
+include!("helper.rs");

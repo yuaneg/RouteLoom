@@ -355,8 +355,41 @@ struct Panel:View{
         panel.isReleasedWhenClosed=false
         panel.setContentSize(panel.contentView!.fittingSize)
         panel.center()
-        if CommandLine.arguments.contains("--restore"){for i in vpn.indices where CommandLine.arguments.contains(vpn.profiles[i].id){vpn.toggle(i)};showPanel()}
-        else { showPanel() }
+        showPanel()
+        // Run setup before starting any restored lines or consuming a TOTP.
+        DispatchQueue.main.async { [weak self] in self?.prepareHelper() }
+    }
+    private var installing:Process?
+    private func prepareHelper() {
+        guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:"dualvpn") else{return}
+        let process=Process()
+        process.executableURL=binary
+        process.arguments=["--install-helper"]
+        installing=process
+        process.terminationHandler={ [weak self] task in
+            DispatchQueue.main.async {
+                guard let self else{return}
+                self.installing=nil
+                guard task.terminationStatus==0 else{
+                    self.showSetupFailure()
+                    return
+                }
+                if CommandLine.arguments.contains("--restore"){
+                    for i in self.vpn.indices where !self.vpn.desired[i] && CommandLine.arguments.contains(self.vpn.profiles[i].id){
+                        self.vpn.toggle(i)
+                    }
+                }
+            }
+        }
+        do{try process.run()}catch{installing=nil;showSetupFailure()}
+    }
+    private func showSetupFailure(){
+        let alert=NSAlert()
+        alert.messageText="网络助手尚未就绪"
+        alert.informativeText="仍可导入和编辑线路。下次连接时可以重新授权。"
+        alert.addButton(withTitle:"稍后")
+        alert.addButton(withTitle:"重新授权")
+        if alert.runModal() == .alertSecondButtonReturn {prepareHelper()}
     }
     func updateLine(_ entry:NSMenuItem,_ i:Int){
         let state=vpn.state[i]

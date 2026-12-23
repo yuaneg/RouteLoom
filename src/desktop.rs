@@ -84,7 +84,7 @@ fn peer(s: &UnixStream) -> Result<u32> {
 fn serve_one(mut s: UnixStream) -> Result<()> {
     use std::io::Read;
     let uid = peer(&s)?;
-    ensure!(uid >= 500, "无权限");
+    ensure!(enrolled(uid) && same_client(&s)?, "未获授权的调用方");
     s.set_read_timeout(Some(Duration::from_secs(4)))?;
     s.set_write_timeout(Some(Duration::from_secs(4)))?;
     let mut addr = [0u8; 12];
@@ -107,9 +107,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     } else {
         routes.push(PushedRoute::host(dst))
     }
-    for r in &routes {
-        ensure!(approved(&grant(uid, ip, gw, *r)?), "线路未获授权")
-    }
+    validate_request(uid, ip, gw, &routes, &local_networks()?)?;
     let (tun, name) = configure(ip, gw, &routes)?;
     transfer(&s, Some(&tun))?;
     s.write_all(format!("{name}\n").as_bytes())?;
@@ -130,58 +128,8 @@ fn service() -> Result<()> {
 }
 fn authorized(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, String)> {
     ensure!(!ips.is_empty() && ips.len() <= 128, "路由数量异常");
-    let uid = unsafe { libc::getuid() };
-    let keys = ips
-        .iter()
-        .map(|r| grant(uid, ip, gw, *r))
-        .collect::<Result<Vec<_>>>()?;
-    let exe = env::current_exe()?;
-    let lock = fs::File::open(&exe)?;
-    checked(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) })?;
-    ensure!(!stopped(), "手动断开");
-    let installed =
-        std::path::Path::new("/Library/LaunchDaemons/local.yuaneg.dualvpn.network.plist").exists();
-    // The original local helper can serve existing routes until its first upgrade.
-    let old = installed && !std::path::Path::new(RULES).exists();
-    if old && ips.len() == 1 && ips[0].prefix == 32 {
-        if let Ok(tun) = request_interface(ip, gw, ips) {
-            return Ok(tun);
-        }
-    }
-    if !installed || keys.iter().any(|k| !approved(k)) {
-        let mut lines = keys
-            .iter()
-            .filter(|k| !approved(k))
-            .cloned()
-            .collect::<Vec<_>>();
-        // Preserve the current user's previously approved host routes during upgrade.
-        if old {
-            let path = std::path::PathBuf::from(env::var("HOME")?)
-                .join("Library/Application Support/DualVPN/legacy-hosts");
-            if let Ok(snapshot) = fs::read_to_string(path) {
-                for l in snapshot.lines() {
-                    let fields = l
-                        .split_whitespace()
-                        .map(|f| f.parse::<Ip>())
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    if let [i, g, d] = fields[..] {
-                        lines.push(rule(uid, i, g, d)?)
-                    }
-                }
-            }
-        }
-        let key = lines.join("\n");
-
-        let installer = exe.parent().unwrap().join("../Resources/install.sh");
-        ensure!(installer.is_file(), "请在桌面应用中授权此目标");
-        println!("等待系统授权");
-        let status = Command::new("/usr/bin/osascript")
-            .args(["-e", INSTALL_SCRIPT, "--"])
-            .arg(installer)
-            .arg(&key)
-            .arg(network_prompt(lines.len()))
-            .status()?;
-        ensure!(status.success(), "授权取消或安装失败");
+    if !env::args().any(|s| s == "--desktop") {
+        ensure_helper()?;
     }
     request_interface(ip, gw, ips)
 }
@@ -248,22 +196,4 @@ fn descriptor() -> Result<()> {
     y.recv(&mut buf)?;
     assert_eq!(&buf, b"ok");
     Ok(())
-}
-
-const INSTALL_SCRIPT: &str = r#"on run argv
-do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt (item 3 of argv) with administrator privileges
-end run"#;
-
-fn network_prompt(count: usize) -> String {
-    format!("RouteLoom 需要管理员授权，以更新网络助手并添加 {count} 条 VPN 分流规则。同一批规则下次连接时无需再次授权。")
-}
-
-#[test]
-fn concise_authorization() {
-    for count in [1, 46, 128] {
-        let message = network_prompt(count);
-        assert!(message.contains(&format!("{count} 条")));
-        assert!(message.chars().count() < 80 && !message.contains('\n'));
-    }
-    assert!(INSTALL_SCRIPT.contains("with prompt (item 3 of argv) with administrator privileges"));
 }
