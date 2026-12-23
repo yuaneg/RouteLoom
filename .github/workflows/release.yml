@@ -35,6 +35,7 @@ jobs:
             export RELEASE_VERSION="${GITHUB_REF_NAME#v}"
           fi
           ./build-app.sh
+          ./build-dmg.sh
           plutil -lint RouteLoom.app/Contents/Info.plist
           ditto -c -k --keepParent RouteLoom.app RouteLoom-macOS-arm64.zip
           tar czf RouteLoom-engine-sources.tar.gz build-engine.sh target/sources/{vpn,openssl-4.0.3,lzo-2.10,v1.10.0}.tar.gz
@@ -44,6 +45,8 @@ jobs:
         with:
           name: RouteLoom-macOS-arm64
           path: |
+            RouteLoom-macOS-arm64.dmg
+            dmg-SHA256SUMS.txt
             RouteLoom-macOS-arm64.zip
             SHA256SUMS.txt
             RouteLoom-engine-sources.tar.gz
@@ -64,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum -c SHA256SUMS.txt engine-SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" RouteLoom-macOS-arm64.zip SHA256SUMS.txt RouteLoom-engine-sources.tar.gz engine-SHA256SUMS.txt \
+          sha256sum -c dmg-SHA256SUMS.txt SHA256SUMS.txt engine-SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" RouteLoom-macOS-arm64.dmg dmg-SHA256SUMS.txt RouteLoom-macOS-arm64.zip SHA256SUMS.txt RouteLoom-engine-sources.tar.gz engine-SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "RouteLoom $GITHUB_REF_NAME" \
-            --notes "macOS 14+ · Apple Silicon · 内置 OpenVPN，免装 Homebrew。请下载 RouteLoom-macOS-arm64.zip。2.0 起不迁移旧版数据，请重新授权并导入线路。应用使用 ad-hoc 签名，未经 Apple 公证。安装与分流说明见 README。" --generate-notes
+            --notes "macOS 14+ · Apple Silicon · 内置 OpenVPN，免装 Homebrew。打开 RouteLoom-macOS-arm64.dmg，将 RouteLoom 拖到右侧的应用程序文件夹。2.0 起不迁移旧版数据，请重新授权并导入线路。应用使用 ad-hoc 签名，未经 Apple 公证。安装与分流说明见 README。" --generate-notes

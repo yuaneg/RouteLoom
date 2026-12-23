@@ -2,7 +2,7 @@
   <img src="assets/RouteLoom.png" alt="RouteLoom 两条交织的线路" width="128">
   <h1>RouteLoom</h1>
   <p>一台 Mac，多个内网。写代码走开发线，跑测试走测试线，听歌还走家里的 Wi-Fi。</p>
-  <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest">📦 下载 macOS 版</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
+  <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-macOS-arm64.dmg">📦 下载 macOS 版（DMG）</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
 </div>
 
 RouteLoom 是一个常驻 macOS 菜单栏的 OpenVPN 客户端。SwiftUI 管理线路和凭据，Rust 负责调度 OpenVPN、处理隧道和计算 IPv4 路由。没有预置账号，无需 Docker。
@@ -64,10 +64,12 @@ RouteLoom 不改系统 DNS，不会自动解析只能由公司 DNS 查询的域�
 > **v2.0 独立安装** 🔐 首次打开时线路列表为空。不会读取或迁移 1.x 的配置、钥匙串、授权和路由记录。请重新导入原始配置并授权。旧版遗留的公网单主机规则不再生效。
 
 1. 准备 Apple Silicon Mac 和 macOS 14 或更高版本。**从 v1.3.0 起，下载应用即可使用，无需安装 Homebrew、OpenVPN 或 Docker。** 内置引擎随应用更新。首次启用网络助手仍需管理员授权。
-2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 ZIP 和 SHA256SUMS.txt，在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt`。解压后将 RouteLoom.app 放入“应用程序”。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
+2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-arm64.dmg**。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
 3. 打开应用，在菜单栏选择“导入线路”。只选一个可信的 `.ovpn` 或 `.conf` 文件。证书和密钥可以内嵌，也可以使用相对路径或绝对路径。外部文件导入时必须可读，单个最大 4 MiB，拒绝符号链接。
 4. 根据配置选择证书、静态密码或 TOTP，点击“导入并连接”。TOTP 使用 Base32 密钥，默认每 30 秒生成六位验证码。需要“固定密码 + 验证码”时填写固定密码。支持加密私钥、PKCS#12 和静态挑战 SCRV1。
 5. 首次打开应用时，按 macOS 提示安装网络助手。每个 Mac 用户首次启用时需管理员确认一次。取消后仍能管理线路，下次连接会再次提示。请只导入可信来源的配置。
+
+如需校验 DMG，将同一版本的 `dmg-SHA256SUMS.txt` 放入下载目录，在该目录执行 `shasum -a 256 -c dmg-SHA256SUMS.txt`。也可以下载 ZIP 版，使用 `SHA256SUMS.txt` 校验。
 
 **高级设置默认折叠。** 只有私钥或 PKCS#12 文件加密时才需要填写解锁密码。选择 TOTP 后，如果服务器要求「固定密码 + 验证码」，展开高级设置填写固定密码。仅用动态码时留空。
 
@@ -185,7 +187,9 @@ cargo test --locked
 open RouteLoom.app
 ```
 
-向 main 推送或提交 Pull Request 时，GitHub Actions 运行单元测试、构建并校验应用。维护者推送形如 `v1.0.0` 的新版本标签时，工作流自动上传 ZIP 和 SHA-256 清单到 GitHub Releases。
+制作安装镜像需要 Python 3 和 venv。构建应用后运行 `./build-dmg.sh`，脚本会在临时虚拟环境中安装 dmgbuild，退出时清理该环境。
+
+向 main 推送或提交 Pull Request 时，GitHub Actions 运行单元测试、构建并校验应用。维护者推送形如 `v1.0.0` 的新版本标签时，工作流自动上传 DMG、ZIP、引擎源码和 SHA-256 清单到 GitHub Releases。
 
 ## 🧪 测过哪些场景？
 

@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [下载应用](https://github.com/yuaneg/RouteLoom/releases/latest)
 
-从 v1.3.0 开始，普通用户只需下载 **RouteLoom-macOS-arm64.zip**。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
+从 v2.0.3 开始，推荐打开 **RouteLoom-macOS-arm64.dmg**，将 RouteLoom 拖到右侧的「应用程序」。ZIP 版包含相同的应用，二选一即可。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
 
 | 包内位置 | 用途 |
 | --- | --- |
