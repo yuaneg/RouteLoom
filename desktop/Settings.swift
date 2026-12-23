@@ -44,7 +44,7 @@ extension Delegate {
             picker.addItem(withTitle:profile.name+"  ·  "+profile.storageSummary)
         }
         if !indices.isEmpty{a.accessoryView=picker}
-        else{a.informativeText="还没有线路。可打开“钥匙串访问”，搜索 local.yuaneg.dualvpn 查看遗留条目。"}
+        else{a.informativeText="还没有线路。可打开“钥匙串访问”，搜索 local.yuaneg.routeloom 查看遗留条目。"}
         a.addButton(withTitle:"完成")
         a.addButton(withTitle:"编辑").isEnabled = !indices.isEmpty
         a.addButton(withTitle:"清除凭据…").isEnabled = !indices.isEmpty
@@ -53,7 +53,7 @@ extension Delegate {
         if result.rawValue==1003 {
             if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.keychainaccess"){
                 NSWorkspace.shared.open(url)
-            }else{message("钥匙串访问","请通过 Spotlight 搜索“钥匙串访问”，再搜索 local.yuaneg.dualvpn。")}
+            }else{message("钥匙串访问","请通过 Spotlight 搜索“钥匙串访问”，再搜索 local.yuaneg.routeloom。")}
             return
         }
         guard result == .alertSecondButtonReturn || result == .alertThirdButtonReturn,

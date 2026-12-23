@@ -19,7 +19,7 @@ struct Editor:View{
                 Label("只使用客户端证书，无需用户名和密码",systemImage:"checkmark.seal.fill").foregroundStyle(.secondary)
                 Button("改用账号登录"){draft.value.certOnly=false}
             }else{
-            TextField(draft.value.source==nil ? "用户名":"用户名（留空沿用原凭据）",text:$draft.value.username)
+            TextField("用户名",text:$draft.value.username)
             Picker("认证方式",selection:$draft.value.dynamic){
                 Text("静态密码").tag(false);Text("动态验证码 TOTP").tag(true)
             }.pickerStyle(.segmented).onChange(of:draft.value.dynamic){_,_ in draft.secret=""}

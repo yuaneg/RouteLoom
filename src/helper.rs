@@ -1,6 +1,6 @@
-const TOOL: &str = "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.network";
-const OWNERS: &str = "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users";
-const PLIST: &str = "/Library/LaunchDaemons/local.yuaneg.dualvpn.network.plist";
+const TOOL: &str = "/Library/PrivilegedHelperTools/local.yuaneg.routeloom.network";
+const OWNERS: &str = "/Library/PrivilegedHelperTools/local.yuaneg.routeloom.users";
+const PLIST: &str = "/Library/LaunchDaemons/local.yuaneg.routeloom.network.plist";
 
 fn trusted_file(path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -64,6 +64,7 @@ fn validate_request(
     routes: &[PushedRoute],
     local: &[PushedRoute],
 ) -> Result<()> {
+    ensure!(uid >= 500 && ip != gw, "用户或隧道端点无效");
     ensure!((1..=128).contains(&routes.len()), "路由数量异常");
     ensure!(
         ip.is_private() && gw.is_private(),
@@ -75,11 +76,8 @@ fn validate_request(
     );
     for &r in routes {
         ensure!((1..=32).contains(&r.prefix), "无效前缀");
-        let key = grant(uid, ip, gw, r)?;
-        ensure!(
-            r.private() || (r.prefix == 32 && trusted_file(RULES) && approved(&key)),
-            "禁止未经批准的公网目标"
-        );
+        ensure!(r.private() && PushedRoute::cidr(&r.to_string())? == r
+            && !r.covers(ip) && !r.covers(gw), "仅允许不覆盖隧道端点的私网路由");
         ensure!(
             !local.iter().any(|l| l.covers(r.net) || r.covers(l.net)),
             "禁止覆盖本地网络"
@@ -137,7 +135,7 @@ fn automatic_private_grants() -> Result<()> {
         "203.0.113.99",
         "127.0.0.1",
     ] {
-        assert!(validate_request(499, ip, gw, &[PushedRoute::cidr(net)?], &local).is_err());
+        assert!(validate_request(501, ip, gw, &[PushedRoute::cidr(net)?], &local).is_err());
     }
     for prefix in [0, 33, 255] {
         assert!(validate_request(501, ip, gw, &[PushedRoute { net: ip, prefix }], &local).is_err());

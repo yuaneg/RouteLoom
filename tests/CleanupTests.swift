@@ -3,24 +3,31 @@ import Security
 
 @main struct CleanupTests {
     static func main()throws{
+        let items=[Profile()]
+        let old=try JSONEncoder().encode(items)
+        precondition((try? Profile.Store.decode(old)) == nil)
+        let store=Profile.Store(format:"RouteLoom/2",profiles:items)
+        let saved=try Profile.Store.decode(JSONEncoder().encode(store))
+        precondition(saved.first?.id==items.first?.id)
+        precondition(Profile.folder.lastPathComponent=="RouteLoom")
         let fm=FileManager.default
         let root=fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:root,withIntermediateDirectories:true)
         defer{try? fm.removeItem(at:root)}
-        let base=root.appendingPathComponent("DualVPN")
+        let base=root.appendingPathComponent("RouteLoom")
         let managed=base.appendingPathComponent(UUID().uuidString)
         let outside=root.appendingPathComponent("outside")
         for dir in [managed,outside,base.appendingPathComponent("Counters"),base.appendingPathComponent("Pushed")]{
             try fm.createDirectory(at:dir,withIntermediateDirectories:true)
             try Data().write(to:dir.appendingPathComponent("client.ovpn"))
         }
-        for name in ["legacy-hosts","profiles.json","unrelated.txt"]{try Data().write(to:base.appendingPathComponent(name))}
+        for name in ["profiles.json","unrelated.txt"]{try Data().write(to:base.appendingPathComponent(name))}
         let link=base.appendingPathComponent(UUID().uuidString)
         try fm.createSymbolicLink(at:link,withDestinationURL:outside)
         func exists(_ url:URL)->Bool{fm.fileExists(atPath:url.path)}
         try Cleanup.cleanFiles(base:base,profiles:false,cache:true)
         precondition(exists(managed) && exists(base.appendingPathComponent("profiles.json")))
-        for name in ["Counters","Pushed","legacy-hosts"]{precondition(!exists(base.appendingPathComponent(name)))}
+        for name in ["Counters","Pushed"]{precondition(!exists(base.appendingPathComponent(name)))}
         try Cleanup.cleanFiles(base:base,profiles:true,cache:false)
         precondition(!exists(managed) && !exists(base.appendingPathComponent("profiles.json")))
         precondition(exists(link) && exists(outside.appendingPathComponent("client.ovpn")) && exists(base.appendingPathComponent("unrelated.txt")))

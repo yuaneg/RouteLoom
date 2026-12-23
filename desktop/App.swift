@@ -47,7 +47,7 @@ import AppKit
             p.certOnly = try !Importer.requiresAccount(p.path)
         }
         let cert=p.certOnly==true
-        let replace=old?.certOnly != p.certOnly || changed || old?.dynamic != p.dynamic || old?.username != p.username || !d.secret.isEmpty || (!cert && p.source==nil && p.credential==nil)
+        let replace=old?.certOnly != p.certOnly || changed || old?.dynamic != p.dynamic || old?.username != p.username || !d.secret.isEmpty || (!cert && p.credential==nil)
         if replace && !cert{
             guard !p.username.isEmpty,!d.secret.isEmpty,!p.username.contains(where:{$0.isNewline}),!d.secret.contains(where:{$0.isNewline}),p.username.utf8.count<=512,d.secret.utf8.count<=512 else{throw Failure("请填写用户名和密码或 TOTP 密钥")}
             if p.dynamic {
@@ -62,7 +62,7 @@ import AppKit
         do{
             if changed {let file=try Importer.copy(p.path,into:Profile.folder);copied=file;p.path=file.path}
             if replace{
-                if !cert{newKey=try Vault.store(d.secret)};p.credential=newKey;p.source=nil;p.otpName=nil;p.otpFile=nil
+                if !cert{newKey=try Vault.store(d.secret)};p.credential=newKey
             }
             if changed || !d.keyPassword.isEmpty {
                 if !d.keyPassword.isEmpty{privateKey=try Vault.store(d.keyPassword)}
@@ -93,7 +93,7 @@ import AppKit
         let alert=NSAlert()
         alert.alertStyle = .warning
         alert.messageText="删除「"+profiles[i].name+"」？"
-        let scope=profiles[i].source == nil ? "将清理应用保存的凭据和导入副本。" : "外部账号文件和验证码密钥会保留。"
+        let scope="将清理应用保存的凭据和导入副本。"
         alert.informativeText=(active ? "将先断开这条线路并停止自动重连。":"")+scope+"原始配置文件和其他线路不会被删除。"
         alert.addButton(withTitle:"取消").keyEquivalent="\r"
         let confirm=alert.addButton(withTitle:active ? "断开并删除":"删除")
@@ -144,7 +144,7 @@ import AppKit
             return
         }
         let p=Process(), output=Pipe(), input=Pipe()
-        p.executableURL=Bundle.main.url(forAuxiliaryExecutable:"dualvpn")
+        p.executableURL=Bundle.main.url(forAuxiliaryExecutable:"routeloom")
         p.arguments=["--profile","--desktop"]
         p.standardInput=input
         p.standardOutput=output
@@ -362,7 +362,7 @@ struct Panel:View{
     }
     var installing:Process?
     func prepareHelper(restore:Bool=false) {
-        guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:"dualvpn") else{return}
+        guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:"routeloom") else{return}
         let process=Process()
         process.executableURL=binary
         process.arguments=["--install-helper"]

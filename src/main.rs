@@ -93,23 +93,6 @@ impl Profile {
                 "该配置要求用户名和密码"
             );
             (String::new(), String::new())
-        } else if let Some(file) = v["source"].as_str() {
-            let auth = fs::read_to_string(file)?;
-            let mut lines = auth.lines();
-            let user = lines.next().context("缺少用户名")?.to_owned();
-            let secret = if dynamic {
-                let list: serde_json::Value = serde_json::from_slice(&fs::read(get("otpFile")?)?)?;
-                list.as_array()
-                    .context("验证码文件无效")?
-                    .iter()
-                    .find(|e| e["name"] == v["otpName"])
-                    .and_then(|e| e["secret"].as_str())
-                    .context("未找到验证码条目")?
-                    .to_owned()
-            } else {
-                lines.next().context("缺少密码")?.to_owned()
-            };
-            (user, secret)
         } else {
             (get("username")?, get("secret")?)
         };
@@ -420,7 +403,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                 };
                 fs::create_dir_all(
                     std::path::PathBuf::from(env::var("HOME")?)
-                        .join("Library/Application Support/DualVPN/Pushed"),
+                        .join("Library/Application Support/RouteLoom/Pushed"),
                 )?;
                 let _ = done.send(());
                 tail = Some(thread::spawn(move || {
@@ -515,14 +498,7 @@ fn main() -> Result<()> {
         });
         vec![parsed]
     } else {
-        let home = env::var("HOME")?;
-        let data: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(format!(
-            "{home}/Library/Application Support/DualVPN/profiles.json"
-        ))?)?;
-        data.iter()
-            .filter(|v| v["source"].is_string() && (a == "all" || v["id"] == a))
-            .map(Profile::read)
-            .collect::<Result<Vec<_>>>()?
+        anyhow::bail!("请从 RouteLoom 应用启动线路")
     };
     ensure!(!profiles.is_empty(), "请从桌面应用连接钥匙串线路");
     let handles: Vec<_> = profiles

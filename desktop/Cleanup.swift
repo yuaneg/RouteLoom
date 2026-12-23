@@ -5,8 +5,6 @@ extension Profile {
     var savedKeys: Set<String> { Set([credential,keyCredential,prefixCredential].compactMap{$0}) }
     var storageSummary: String {
         var items=[String]()
-        if source != nil { items.append("外部账号文件") }
-        if otpFile != nil { items.append("外部 TOTP 文件") }
         if certOnly == true { items.append("客户端证书") }
         if credential != nil { items.append(dynamic ? "TOTP 密钥":"密码") }
         if prefixCredential != nil { items.append("固定密码") }
@@ -42,13 +40,12 @@ extension Vault {
 }
 
 enum Cleanup {
-    static let label="local.yuaneg.dualvpn.network"
+    static let label="local.yuaneg.routeloom.network"
     static let helperPaths=[
         "/Library/LaunchDaemons/\(label).plist",
         "/Library/PrivilegedHelperTools/\(label)",
-        "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.users",
-        "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.routes",
-        "/var/run/local.yuaneg.dualvpn.sock"
+        "/Library/PrivilegedHelperTools/local.yuaneg.routeloom.users",
+        "/var/run/local.yuaneg.routeloom.sock"
     ]
     static var helperExists:Bool {helperPaths.contains{FileManager.default.fileExists(atPath:$0)}}
     static var enrolled:Bool {
@@ -79,7 +76,7 @@ enum Cleanup {
             let name=url.lastPathComponent
             let managed=UUID(uuidString:name) != nil && (try? url.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink)==false && fm.fileExists(atPath:url.appendingPathComponent("client.ovpn").path)
             if (profiles && (name=="profiles.json" || managed)) ||
-                (cache && ["Counters","Pushed","legacy-hosts",".DS_Store"].contains(name)) {
+                (cache && ["Counters","Pushed",".DS_Store"].contains(name)) {
                 try fm.removeItem(at:url)
             }
         }

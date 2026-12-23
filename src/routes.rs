@@ -153,7 +153,7 @@ fn local_networks() -> Result<Vec<PushedRoute>> {
 fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result<Vec<PushedRoute>> {
     ensure!(!profile.id.is_empty(), "线路 ID 无效");
     let dir =
-        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/DualVPN");
+        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom");
     let cache = dir.join("Pushed");
     fs::create_dir_all(&cache)?;
     let private: Vec<_> = push.iter().copied().filter(|r| r.private()).collect();
@@ -170,14 +170,16 @@ fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result
     }
     let mut blocked = local_networks()?;
     blocked.extend([PushedRoute::host(ip), PushedRoute::host(gw)]);
-    let profiles: Vec<serde_json::Value> =
+    let store: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("profiles.json"))?)?;
+    ensure!(store["format"] == "RouteLoom/2", "线路格式不受支持");
+    let profiles = store["profiles"].as_array().context("无效线路列表")?;
     let position = profiles
         .iter()
         .position(|p| p["id"] == profile.id)
         .unwrap_or(usize::MAX);
     let mut rivals = vec![];
-    for (other, p) in profiles.into_iter().enumerate() {
+    for (other, p) in profiles.iter().enumerate() {
         if let Some(id) = p["id"].as_str().filter(|v| safe_id(v) && *v != profile.id) {
             if let Ok(routes) = fs::read_to_string(cache.join(id)) {
                 for line in routes.lines() {
@@ -186,19 +188,7 @@ fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result
             }
         }
     }
-    let mut plan = prioritize(private, &blocked, &rivals);
-    // Preserve only exact, previously authorised public hosts that this
-    // server actually pushed during the current connection.
-    for &r in push {
-        if r.prefix == 32
-            && !r.private()
-            && !blocked.iter().any(|b| b.covers(r.net))
-            && !plan.contains(&r)
-            && grant(unsafe { libc::getuid() }, ip, gw, r).is_ok_and(|key| approved(&key))
-        {
-            plan.push(r);
-        }
-    }
+    let plan = prioritize(private, &blocked, &rivals);
     ensure!(plan.len() <= 128, "分流规则过多");
     Ok(plan)
 }
@@ -302,7 +292,7 @@ fn multiple_vpns_partition_every_address() -> Result<()> {
 // Also detect profile reorder/removal without polling network destinations.
 fn route_stamp() -> Result<(SystemTime, SystemTime)> {
     let dir =
-        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/DualVPN");
+        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom");
     Ok((
         fs::metadata(dir.join("Pushed"))?.modified()?,
         fs::metadata(dir.join("profiles.json"))?.modified()?,

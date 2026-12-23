@@ -16,8 +16,8 @@ if [[ -n "${RELEASE_VERSION:-}" ]]; then
   plutil -replace CFBundleShortVersionString -string "$RELEASE_VERSION" "$app/Info.plist"
   plutil -replace CFBundleVersion -string "$RELEASE_VERSION" "$app/Info.plist"
 fi
-rm -f "$app/MacOS/dualvpn"
-cp -c target/release/dualvpn "$app/MacOS/"
+rm -f "$app/MacOS/routeloom"
+cp -c target/release/routeloom "$app/MacOS/"
 install -m 755 target/engine/openvpn "$app/MacOS/openvpn"
 mkdir -p "$app/Resources/Licenses"
 cp target/engine/licenses/* "$app/Resources/Licenses/"

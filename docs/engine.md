@@ -7,7 +7,7 @@
 | 包内位置 | 用途 |
 | --- | --- |
 | Contents/MacOS/RouteLoomUI | 菜单栏和线路管理 |
-| Contents/MacOS/dualvpn | Rust 调度程序，按自身位置查找同目录的引擎 |
+| Contents/MacOS/routeloom | Rust 调度程序，按自身位置查找同目录的引擎 |
 | Contents/MacOS/openvpn | OpenVPN 2.7.8，静态链接 OpenSSL 4.0.3、LZO 2.10 和 LZ4 1.10.0 |
 | Contents/Resources/Licenses | 引擎及依赖的许可文件 |
 

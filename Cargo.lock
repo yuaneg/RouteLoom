@@ -75,18 +75,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dualvpn"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "ctrlc",
- "libc",
- "ring",
- "serde_json",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -178,6 +166,18 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "routeloom"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "ctrlc",
+ "libc",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

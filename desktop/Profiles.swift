@@ -9,17 +9,26 @@ struct Profile: Codable,Identifiable {
     var dynamic=false
     var certOnly:Bool?
     var keyCredential:String?,prefixCredential:String?
-    var source:String?,otpName:String?,otpFile:String?,credential:String?
-    static let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DualVPN")
+    var credential:String?
+    static let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RouteLoom")
     static let file=folder.appendingPathComponent("profiles.json")
+    struct Store: Codable {
+        let format: String
+        let profiles: [Profile]
+        static func decode(_ data:Data)throws->[Profile] {
+            let store=try JSONDecoder().decode(Self.self,from:data)
+            guard store.format=="RouteLoom/2" else{throw Failure("线路格式不受支持")}
+            return store.profiles
+        }
+    }
     static func load() throws->[Profile] {
         if !FileManager.default.fileExists(atPath:file.path){return []}
-        return try JSONDecoder().decode([Profile].self,from:Data(contentsOf:file))
+        return try Store.decode(Data(contentsOf:file))
     }
     static func save(_ list:[Profile])throws{
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
-        try encoder.encode(list).write(to:file,options:.atomic)
+        try encoder.encode(Store(format:"RouteLoom/2",profiles:list)).write(to:file,options:.atomic)
         try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
     }
     func payload()throws->Data{
@@ -32,7 +41,7 @@ struct Profile: Codable,Identifiable {
 }
 enum Vault {
     static func query(_ id:String)->[String:Any]{
-        [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"local.yuaneg.dualvpn",kSecAttrAccount as String:id]
+        [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"local.yuaneg.routeloom",kSecAttrAccount as String:id]
     }
     static func store(_ value:String)throws->String{
         let key=UUID().uuidString

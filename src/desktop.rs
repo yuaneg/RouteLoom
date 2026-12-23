@@ -44,38 +44,7 @@ fn transfer(stream: &UnixStream, send: Option<&Sock>) -> Result<Option<Sock>> {
         Ok(Some(tun))
     }
 }
-const CONTROL: &str = "/var/run/local.yuaneg.dualvpn.sock";
-const RULES: &str = "/Library/PrivilegedHelperTools/local.yuaneg.dualvpn.routes";
-fn rule(uid: u32, ip: Ip, gw: Ip, dst: Ip) -> Result<String> {
-    for addr in [ip, gw, dst] {
-        ensure!(
-            addr.octets()[0] > 0
-                && addr.octets()[0] < 224
-                && !addr.is_loopback()
-                && !addr.is_link_local(),
-            "不支持该地址"
-        );
-    }
-    ensure!(ip != gw && dst != ip && dst != gw, "目标与接口冲突");
-    let [a, b, c, _] = ip.octets();
-    Ok(format!("{uid} {a}.{b}.{c} {gw} {dst}"))
-}
-fn grant(uid: u32, ip: Ip, gw: Ip, dst: PushedRoute) -> Result<String> {
-    ensure!(dst.prefix == 32 || dst.private(), "禁止非内网网段");
-    ensure!(
-        PushedRoute::cidr(&dst.to_string())? == dst && !dst.covers(ip) && !dst.covers(gw),
-        "无效路由"
-    );
-    let key = rule(uid, ip, gw, dst.net)?;
-    Ok(if dst.prefix == 32 {
-        key
-    } else {
-        format!("{key}/{}", dst.prefix)
-    })
-}
-fn approved(key: &str) -> bool {
-    fs::read_to_string(RULES).is_ok_and(|s| s.lines().any(|l| l == key))
-}
+const CONTROL: &str = "/var/run/local.yuaneg.routeloom.sock";
 fn peer(s: &UnixStream) -> Result<u32> {
     let (mut uid, mut gid) = (0, 0);
     checked(unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) })?;
@@ -166,23 +135,6 @@ fn request_interface(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, Strin
     BufReader::new(&s).read_line(&mut name)?;
     ensure!(name.starts_with("utun"), "助手返回接口异常");
     Ok((tun, name.trim().to_owned()))
-}
-#[test]
-fn routes() {
-    let mk = |dst: &str| {
-        rule(
-            501,
-            "10.3.4.5".parse().unwrap(),
-            "10.3.4.1".parse().unwrap(),
-            dst.parse().unwrap(),
-        )
-    };
-    assert_eq!(
-        mk("192.168.4.4").unwrap(),
-        "501 10.3.4 10.3.4.1 192.168.4.4"
-    );
-    assert!(mk("0.0.0.0").is_err());
-    assert!(mk("127.0.0.1").is_err());
 }
 #[test]
 fn descriptor() -> Result<()> {

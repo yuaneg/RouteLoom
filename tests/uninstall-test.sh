@@ -16,10 +16,10 @@ esac
 INNER
 chmod +x launchctl
 touch running fail
-name=local.yuaneg.dualvpn
-touch "Library/LaunchDaemons/$name.network.plist" Library/PrivilegedHelperTools/$name.{routes,users,network} "var/run/$name.sock" Library/keep
+name=local.yuaneg.routeloom
+touch "Library/LaunchDaemons/$name.network.plist" Library/PrivilegedHelperTools/$name.{users,network} "var/run/$name.sock" Library/keep
 if sh test.sh;then exit 1;fi
-test "$(find Library var -type f | wc -l)" -eq 6
+test "$(find Library var -type f | wc -l)" -eq 5
 rm fail
 sh test.sh
 sh test.sh

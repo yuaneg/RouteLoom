@@ -128,7 +128,7 @@ impl Profile {
         };
         ensure!(safe_id(&self.id), "无效线路 ID");
         let dir = std::path::PathBuf::from(env::var("HOME")?)
-            .join("Library/Application Support/DualVPN/Counters");
+            .join("Library/Application Support/RouteLoom/Counters");
         fs::create_dir_all(&dir)?;
         let lock = fs::File::open(&dir)?;
         checked(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) })?;
