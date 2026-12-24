@@ -36,7 +36,7 @@ struct Editor:View{
                             }.toggleStyle(.switch)
                             if draft.value.proxyBypass != false {
                                 TextField("额外域名（可选），如 corp.example",text:$draft.domains)
-                                Text("自动匹配 ClashX Meta 直连失败的域名，首次失败后可刷新重试。额外域名可留空，手填时包含子域。").font(.caption).foregroundStyle(.secondary)
+                                Text("自动学习 ClashX Meta 直连失败的域名，随线路保留。重连时重新验证，首次失败可刷新重试。额外域名可留空，手填时包含子域。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
                             SecureField(draft.value.keyCredential == nil ? "私钥或 PKCS#12 密码（可选）":"私钥密码（留空保留，换文件需重填）",text:$draft.keyPassword)

@@ -1,4 +1,4 @@
-// Read only local ClashX Meta DIRECT failures. Keep learned names lease-scoped.
+// Read only local ClashX Meta DIRECT failures. Active exceptions remain lease-scoped.
 use super::*;
 use std::net::ToSocketAddrs;
 
@@ -28,18 +28,7 @@ fn verified(host: &str, ip: Ip, routes: &[PushedRoute], name: &str) -> bool {
     if !routes.iter().any(|r| r.covers(ip)) {
         return false;
     }
-    let Ok(mut addrs) = (host, 0).to_socket_addrs() else {
-        return false;
-    };
-    let mut matched = false;
-    for a in &mut addrs {
-        // Don't bypass a proxy for an unrelated address of a multi-address name.
-        if a.ip() != std::net::IpAddr::V4(ip) {
-            return false;
-        }
-        matched = true;
-    }
-    matched && egress(ip).as_deref() == Some(name)
+    resolve(host, routes, name) == Some(ip)
 }
 
 fn connect() -> Option<UnixStream> {
@@ -76,12 +65,47 @@ fn connect() -> Option<UnixStream> {
     None
 }
 
-pub(super) fn start(lease: &ProxyLease, name: String, routes: Vec<PushedRoute>) {
+fn resolve(host: &str, routes: &[PushedRoute], name: &str) -> Option<Ip> {
+    let mut addresses = (host, 0).to_socket_addrs().ok()?;
+    let std::net::IpAddr::V4(ip) = addresses.next()?.ip() else {
+        return None;
+    };
+    if addresses.any(|a| a.ip() != std::net::IpAddr::V4(ip)) || !routes.iter().any(|r| r.covers(ip))
+    {
+        return None;
+    }
+    (egress(ip).as_deref() == Some(name)).then_some(ip)
+}
+
+pub(super) fn start(
+    lease: &ProxyLease,
+    name: String,
+    routes: Vec<PushedRoute>,
+    cached: Vec<String>,
+    notify: std::sync::mpsc::SyncSender<String>,
+) {
     let key = lease.0.clone();
     let _ = thread::Builder::new()
         .name("proxy-discovery".into())
         .spawn(move || {
             let mut learned = BTreeMap::<String, Ip>::new();
+            // DNS work runs outside the packet bridge and the global preference lock.
+            for host in cached {
+                if !PROXY_STATE.lock().unwrap().lines.contains_key(&key) {
+                    return;
+                }
+                let Some(ip) = resolve(&host, &routes, &name) else {
+                    continue;
+                };
+                let mut state = PROXY_STATE.lock().unwrap();
+                let Some(set) = state.lines.get_mut(&key) else {
+                    return;
+                };
+                if set.insert(host.clone()) {
+                    learned.insert(host, ip);
+                    state.sync();
+                }
+            }
             let mut refresh = Instant::now();
             let mut reader = None;
             let mut line = String::new();
@@ -141,8 +165,7 @@ pub(super) fn start(lease: &ProxyLease, name: String, routes: Vec<PushedRoute>) 
                 let event = candidate(&line);
                 line.clear();
                 let Some((host, ip)) = event else { continue };
-                if learned.len() >= 64
-                    || learned.contains_key(&host)
+                if learned.contains_key(&host)
                     || !routes.iter().any(|r| r.covers(ip))
                 {
                     continue;
@@ -163,6 +186,7 @@ pub(super) fn start(lease: &ProxyLease, name: String, routes: Vec<PushedRoute>) 
                     return;
                 };
                 if set.insert(host.clone()) {
+                    let _ = notify.try_send(host.clone());
                     learned.insert(host, ip);
                     state.sync();
                 }
@@ -204,7 +228,14 @@ fn local_probe() -> Result<()> {
         "utun-invalid"
     ));
     let (owner, _) = ProxyLease::acquire(BTreeSet::new());
-    start(&owner, name, vec![PushedRoute::host(ip)]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    start(
+        &owner,
+        name.clone(),
+        vec![PushedRoute::host(ip)],
+        vec![],
+        tx,
+    );
     thread::sleep(Duration::from_millis(400));
     let mut child = Command::new("/usr/bin/curl")
         .args([
@@ -225,7 +256,30 @@ fn local_probe() -> Result<()> {
     let expected = BTreeSet::from([host.as_str()]);
     let matched = PROXY_STATE.lock().unwrap().union() == expected;
     assert!(matched);
+    let received = rx.try_recv()?;
+    assert_eq!(received, host);
+    let id = format!(
+        "probe-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    domain_cache::remember(&id, received)?;
+    let cached = domain_cache::load(&id);
+    fs::remove_file(domain_cache::file(&id)?)?;
+    assert_eq!(cached, vec![host.clone()]);
     drop(owner);
     assert!(PROXY_STATE.lock().unwrap().union().is_empty());
+    let (next, _) = ProxyLease::acquire(BTreeSet::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    start(&next, name, vec![PushedRoute::host(ip)], cached, tx);
+    for _ in 0..50 {
+        if PROXY_STATE.lock().unwrap().union() == expected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let restored = PROXY_STATE.lock().unwrap().union() == expected;
+    assert!(restored && rx.try_recv().is_err());
+    drop(next);
     Ok(())
 }

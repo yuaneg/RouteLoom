@@ -556,3 +556,4 @@ include!("reconnect.rs");
 
 include!("helper.rs");
 mod discovery;
+mod domain_cache;

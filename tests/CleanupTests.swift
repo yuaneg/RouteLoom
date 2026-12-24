@@ -22,7 +22,7 @@ import Security
         let base=root.appendingPathComponent("RouteLoom")
         let managed=base.appendingPathComponent(UUID().uuidString)
         let outside=root.appendingPathComponent("outside")
-        for dir in [managed,outside,base.appendingPathComponent("Counters"),base.appendingPathComponent("Pushed")]{
+        for dir in [managed,outside,base.appendingPathComponent("Counters"),base.appendingPathComponent("Pushed"),base.appendingPathComponent("LearnedDomains")]{
             try fm.createDirectory(at:dir,withIntermediateDirectories:true)
             try Data().write(to:dir.appendingPathComponent("client.ovpn"))
         }
@@ -33,7 +33,9 @@ import Security
         try Cleanup.cleanFiles(base:base,profiles:false,cache:true)
         precondition(exists(managed) && exists(base.appendingPathComponent("profiles.json")))
         for name in ["Counters","Pushed"]{precondition(!exists(base.appendingPathComponent(name)))}
+        precondition(exists(base.appendingPathComponent("LearnedDomains")))
         try Cleanup.cleanFiles(base:base,profiles:true,cache:false)
+        precondition(!exists(base.appendingPathComponent("LearnedDomains")))
         precondition(!exists(managed) && !exists(base.appendingPathComponent("profiles.json")))
         precondition(exists(link) && exists(outside.appendingPathComponent("client.ovpn")) && exists(base.appendingPathComponent("unrelated.txt")))
         try Cleanup.cleanFiles(base:base,profiles:true,cache:true)

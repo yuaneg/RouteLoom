@@ -155,6 +155,7 @@ pub(super) fn monitor(
     ip: Ip,
     gw: Ip,
     routes: &[PushedRoute],
+    learned: std::sync::mpsc::Receiver<String>,
 ) {
     let label = std::ffi::CString::new(name).unwrap();
     let index = || unsafe { libc::if_nametoindex(label.as_ptr()) };
@@ -163,6 +164,13 @@ pub(super) fn monitor(
     let mut cooldown = 0;
     let mut stream = s;
     while own != 0 && active(s, 1000) && index() == own {
+        // 0/1 are route status bytes. Longer frames carry an exact DNS name.
+        for host in learned.try_iter().take(64) {
+            let frame = [&[host.len() as u8][..], host.as_bytes()].concat();
+            if stream.write_all(&frame).is_err() {
+                return;
+            }
+        }
         if routes.is_empty() {
             continue;
         }

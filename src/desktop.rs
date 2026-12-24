@@ -88,13 +88,16 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
         !routes.is_empty() || dns.servers.contains(&gw),
         "无路由或网关 DNS"
     );
-    s.read_exact(&mut size)?;
-    let length = u16::from_be_bytes(size) as usize;
-    ensure!(length <= 13000, "代理例外过长");
+    let mut proxy_size = [0; 4];
+    s.read_exact(&mut proxy_size)?;
+    let length = u32::from_be_bytes(proxy_size) as usize;
+    ensure!(length <= 8 * 1024 * 1024, "代理例外过长");
+    let mut cached = Vec::new();
     let proxy = if length > 0 {
         let mut data = vec![0; length];
         s.read_exact(&mut data)?;
-        let names: Vec<String> = serde_json::from_slice(&data)?;
+        let (names, history): (Vec<String>, Vec<String>) = serde_json::from_slice(&data)?;
+        cached = history.into_iter().filter(|h| valid_suffix(h)).collect();
         Some(bypass_rules(&routes, &names)?)
     } else {
         None
@@ -123,10 +126,11 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
                 1
             };
             if s.write_all(&[status]).is_ok() {
+                let (tx, rx) = std::sync::mpsc::sync_channel(64);
                 if let Some((ref owner, _)) = lease {
-                    discovery::start(owner, name.clone(), routes.clone());
+                    discovery::start(owner, name.clone(), routes.clone(), cached, tx);
                 }
-                guard::monitor(&s, &name, uid, ip, gw, &routes);
+                guard::monitor(&s, &name, uid, ip, gw, &routes, rx);
             }
             drop(lease);
         })?;
@@ -158,6 +162,7 @@ fn authorized(
     ips: &[PushedRoute],
     dns: &Dns,
     proxy: Option<&[String]>,
+    profile_id: &str,
 ) -> Result<(Sock, String, Option<UnixStream>, bool)> {
     ensure!(
         ips.len() <= 128 && (!ips.is_empty() || dns.servers.contains(&gw)),
@@ -166,7 +171,7 @@ fn authorized(
     if !env::args().any(|s| s == "--desktop") {
         ensure_helper()?;
     }
-    request_interface(ip, gw, ips, dns, proxy)
+    request_interface(ip, gw, ips, dns, proxy, profile_id)
 }
 fn request_interface(
     ip: Ip,
@@ -174,6 +179,7 @@ fn request_interface(
     ips: &[PushedRoute],
     dns: &Dns,
     proxy: Option<&[String]>,
+    profile_id: &str,
 ) -> Result<(Sock, String, Option<UnixStream>, bool)> {
     let mut s = (0..50)
         .find_map(|_| {
@@ -205,11 +211,14 @@ fn request_interface(
     s.write_all(&(data.len() as u16).to_be_bytes())?;
     s.write_all(data.as_bytes())?;
     let data = proxy
-        .map(serde_json::to_vec)
+        .map(|domains| serde_json::to_vec(&(domains, domain_cache::load(profile_id))))
         .transpose()?
         .unwrap_or_default();
-    ensure!(data.len() <= 13000, "代理例外过长");
-    s.write_all(&(data.len() as u16).to_be_bytes())?;
+    // Bound one privileged request without expiring or overwriting stored names.
+    let data = if data.len() > 8 * 1024 * 1024 {
+        serde_json::to_vec(&(proxy.unwrap_or_default(), Vec::<String>::new()))?
+    } else { data };
+    s.write_all(&(data.len() as u32).to_be_bytes())?;
     s.write_all(&data)?;
     let tun = transfer(&s, None)?.context("接口无效")?;
     s.write_all(&[1])?;

@@ -125,6 +125,7 @@ import AppKit
         if !remaining.contains(where:{$0.path==removed.path}){Importer.clean(removed.path,base:Profile.folder)}
         if removed.id.range(of:"^[A-Za-z0-9-]{1,64}$",options:.regularExpression) != nil{
             try? FileManager.default.removeItem(at:Profile.folder.appendingPathComponent("Counters").appendingPathComponent(removed.id))
+            try? FileManager.default.removeItem(at:Profile.folder.appendingPathComponent("LearnedDomains").appendingPathComponent(removed.id+".json"))
             try? FileManager.default.removeItem(at:Profile.folder.appendingPathComponent("Pushed").appendingPathComponent(removed.id))
         }
         // Keep the other process callbacks at their original array indices.

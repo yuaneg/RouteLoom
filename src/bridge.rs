@@ -170,7 +170,7 @@ fn bridge(
                 }
                 pair
             } else {
-                let (tun, name, control, ok) = authorized(ip, gw, ips, &dns, proxy.as_deref())?;
+                let (tun, name, control, ok) = authorized(ip, gw, ips, &dns, proxy.as_deref(), &profile.id)?;
                 applied = ok;
                 lease = control;
                 (tun, name)
@@ -220,8 +220,18 @@ fn bridge(
                 use std::io::Read;
                 let mut status = [0];
                 lease.as_ref().context("网络助手已退出")?.read_exact(&mut status)?;
-                let notice = if status[0] == 1 { " · 部分路由冲突" } else { "" };
-                println!("VPN 已连接 · {name} · {} 条路由{notice}{warning}", ips.len());
+                if status[0] > 1 {
+                    let mut bytes = vec![0; status[0] as usize];
+                    lease.as_ref().context("网络助手已退出")?.read_exact(&mut bytes)?;
+                    if let Ok(host) = String::from_utf8(bytes) {
+                        if domain_cache::remember(&profile.id, host).is_err() {
+                            eprintln!("无法保存域名学习记录");
+                        }
+                    }
+                } else {
+                    let notice = if status[0] == 1 { " · 部分路由冲突" } else { "" };
+                    println!("VPN 已连接 · {name} · {} 条路由{notice}{warning}", ips.len());
+                }
             }
             if fds[0].revents & 1 != 0 {
                 let n = from_vpn

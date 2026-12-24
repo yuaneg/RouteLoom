@@ -125,7 +125,7 @@ extension Delegate {
         let a=NSAlert()
         a.messageText="卸载 RouteLoom"
         a.informativeText="请选择要同时清理的内容。应用将移到废纸篓。用户数据清理仅限当前账号，外部原件不会删除。"
-        let choices=["线路配置、导入的证书和私钥副本","钥匙串中的所有 RouteLoom 密码与密钥","路由缓存、TOTP 周期记录和偏好设置","网络助手和授权记录（本机所有用户）"]
+        let choices=["线路配置、学习的域名、证书和私钥副本","钥匙串中的所有 RouteLoom 密码与密钥","路由缓存、TOTP 周期记录和偏好设置","网络助手和授权记录（本机所有用户）"]
         let stack=NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading

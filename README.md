@@ -7,6 +7,10 @@
 
 RouteLoom 是一个常驻 macOS 菜单栏的 OpenVPN 客户端。SwiftUI 管理线路和凭据，Rust 负责调度 OpenVPN、处理隧道和计算 IPv4 路由。没有预置账号，无需 Docker。
 
+## 💾 v2.0.16 · 记住每条线路学过的域名
+
+首次遇到 ClashX Meta 直连失败时，RouteLoom 校验目标并保存域名。重连时优先读取该线路的记录，重新解析并核对出口，通过后自动恢复精确代理例外。记录跟随线路长期保留，清理普通缓存不会删除。新域名或恢复尚未完成时，首次访问仍可能需要刷新。[缓存位置与清理](docs/routing.md#domain-cache)
+
 ## ✨ v2.0.14 有什么新变化？
 
 - 🔄 **检查更新**　点击菜单栏图标 →「检查更新…」，对比当前版本和 GitHub 最新正式版。只在点击时联网，不自动安装。[检查方式与验包](docs/engine.md)
@@ -168,7 +172,7 @@ security find-generic-password -s org.routeloom.app >/dev/null && echo '钥匙�
 ```
 
 - `.users` 是获准使用助手的本机用户编号，`.sock` 是运行时通信接口。检查助手时同时核对服务和文件。
-- 用户数据目录为 `RouteLoom`，其中有 `profiles.json`、按 UUID 命名的导入副本、`Pushed` 路由缓存和 `Counters` 验证码周期记录。不要把这个目录或其中的私钥发到 Issue。
+- 用户数据目录为 `RouteLoom`，其中有 `profiles.json`、按 UUID 命名的导入副本、`Pushed` 路由缓存、`LearnedDomains` 域名缓存和 `Counters` 验证码周期记录。不要把这个目录或其中的私钥发到 Issue。
 - 钥匙串命令只检查第一条匹配记录。遇到权限错误时请到「钥匙串访问」核实，不能据此判断已清空。
 
 ### 🧹 App 已删除，怎样手动清理？

@@ -75,7 +75,7 @@ enum Cleanup {
         for url in try fm.contentsOfDirectory(at:base,includingPropertiesForKeys:nil){
             let name=url.lastPathComponent
             let managed=UUID(uuidString:name) != nil && (try? url.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink)==false && fm.fileExists(atPath:url.appendingPathComponent("client.ovpn").path)
-            if (profiles && (name=="profiles.json" || managed)) ||
+            if (profiles && name=="LearnedDomains") || (profiles && (name=="profiles.json" || managed)) ||
                 (cache && ["Counters","Pushed",".DS_Store"].contains(name)) {
                 try fm.removeItem(at:url)
             }
