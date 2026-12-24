@@ -51,7 +51,11 @@ struct Editor:View{
             }.scrollBounceBehavior(.basedOnSize)
             if !draft.error.isEmpty{Text(draft.error).foregroundStyle(.red).lineLimit(2)}
             HStack{
-                if let i=draft.index{Button("删除线路",role:.destructive){vpn.remove(i)}}
+                if let i=draft.index{
+                    Button(role:.destructive){vpn.remove(i)} label:{
+                        Label("删除线路",systemImage:"trash")
+                    }.foregroundStyle(.red)
+                }
                 Spacer()
                 Button("取消"){vpn.draft=nil}.keyboardShortcut(.cancelAction)
                 Button("保存"){do{try vpn.save(draft)}catch{draft.error=error.localizedDescription}}

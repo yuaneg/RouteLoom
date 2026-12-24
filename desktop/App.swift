@@ -3,7 +3,6 @@ import Combine
 import AppKit
 
 @MainActor final class VPN: ObservableObject {
-    @Published var managing=false
     @Published var deleting=Set<Int>()
     @Published var profiles=[Profile]()
     @Published var draft:Draft?
@@ -32,7 +31,15 @@ import AppKit
     }
     func edit(_ i:Int?=nil){
         guard failure.isEmpty else{return}
-        if let i,desired[i] || jobs[i] != nil{return}
+        if let i,desired[i] || jobs[i] != nil{
+            let alert=NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText="请先断开连接"
+            alert.informativeText="请关闭「\(profiles[i].name)」右侧的开关，待线路断开后再编辑。"
+            alert.addButton(withTitle:"知道了")
+            alert.runModal()
+            return
+        }
         draft=Draft(i.map{profiles[$0]} ?? Profile(),i)
     }
     func save(_ d:Draft,connect:Bool=false)throws{
@@ -86,7 +93,7 @@ import AppKit
         if old?.prefixCredential != p.prefixCredential{Vault.remove(old?.prefixCredential)}
         if changed,let old{Importer.clean(old.path,base:Profile.folder)}
         draft=nil
-        if connect{managing=false;toggle(d.index ?? (profiles.count-1))}
+        if connect{toggle(d.index ?? (profiles.count-1))}
     }
     func remove(_ i:Int){
         guard indices.contains(i),!deleting.contains(i) else{return}
@@ -230,7 +237,6 @@ extension VPN {
 struct LineCard:View{
     @ObservedObject var vpn:VPN
     let i:Int
-    let managing:Bool
     var body:some View{
         let p=vpn.profiles[i]
         let active=vpn.desired[i] || vpn.jobs[i] != nil
@@ -247,13 +253,18 @@ struct LineCard:View{
                     Label(p.certOnly==true ? "客户端证书":p.dynamic ? "动态验证码 · TOTP":"静态密码",systemImage:p.certOnly==true ? "checkmark.seal":p.dynamic ? "timer":"key").foregroundStyle(.secondary).font(.callout)
                 }
                 Spacer()
-                if managing{
-                    if active {Button {vpn.toggle(i)} label:{Label("断开",systemImage:"power")}}
-                    else {Button {vpn.edit(i)} label:{Label("编辑",systemImage:"pencil")}}
-                    Button(role:.destructive){vpn.remove(i)} label:{Label("删除",systemImage:"trash")}.foregroundStyle(.red)
-                }else{
-                    Toggle(p.name,isOn:Binding(get:{vpn.desired[i]},set:{_ in vpn.toggle(i)})).toggleStyle(.switch).labelsHidden().tint(.green)
+                Button {vpn.edit(i)} label:{
+                    Image(systemName:"pencil")
+                        .font(.system(size:14,weight:.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width:30,height:30)
+                        .background(Color.accentColor.opacity(0.1),in:Circle())
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .help(active ? "请先断开线路再编辑" : "编辑线路")
+                .accessibilityLabel("编辑线路 " + p.name)
+                Toggle(p.name,isOn:Binding(get:{vpn.desired[i]},set:{_ in vpn.toggle(i)})).toggleStyle(.switch).labelsHidden().tint(.green)
             }.disabled(vpn.state[i]=="正在断开")
             Divider()
             HStack(spacing:7){
@@ -281,12 +292,11 @@ struct Panel:View{
                     HStack(spacing:10){
                         Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:58,height:58)
                         VStack(alignment:.leading,spacing:4){
-                            Text(vpn.managing ? "管理线路":"RouteLoom").font(.system(size:24,weight:.bold,design:.rounded))
+                            Text("RouteLoom").font(.system(size:24,weight:.bold,design:.rounded))
                             Text("已连接 \(vpn.count) / \(vpn.indices.count) 条线路").foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if vpn.managing{Button("完成"){vpn.managing=false}.keyboardShortcut(.cancelAction).controlSize(.large)}
-                        else if !vpn.indices.isEmpty{
+                        if !vpn.indices.isEmpty{
                             let on=vpn.indices.allSatisfy{vpn.desired[$0]}
                             Button{vpn.all(!on)}label:{Label(on ? "全部断开":"全部连接",systemImage:on ? "power":"bolt.fill")}.controlSize(.large)
                         }
@@ -300,7 +310,7 @@ struct Panel:View{
                     }else{
                         ScrollView{
                             VStack(spacing:12){
-                                ForEach(vpn.indices,id:\.self){i in LineCard(vpn:vpn,i:i,managing:vpn.managing)}
+                                ForEach(vpn.indices,id:\.self){i in LineCard(vpn:vpn,i:i)}
                             }.padding(1)
                         }
                     }
@@ -308,8 +318,6 @@ struct Panel:View{
                     HStack{
                         Button{vpn.edit()}label:{Label("导入线路",systemImage:"plus")}.buttonStyle(.borderedProminent).controlSize(.large)
                         Spacer()
-                        if vpn.managing{Text("删除线路会保留原始配置文件").font(.callout).foregroundStyle(.secondary)}
-                        else{Button{vpn.managing=true}label:{Label("管理线路",systemImage:"slider.horizontal.3")}.controlSize(.large)}
                     }
                 }.padding(.horizontal,22).padding(.bottom,20).padding(.top,30)
             }
@@ -434,7 +442,6 @@ struct Panel:View{
             add("全部断开","power",#selector(disconnect)).isEnabled=vpn.indices.contains{vpn.desired[$0]}
         }
         menu.addItem(.separator())
-        add("管理线路…","slider.horizontal.3",#selector(manage)).isEnabled=vpn.draft==nil
         add("导入线路…","square.and.arrow.down",#selector(importProfile)).isEnabled=vpn.draft==nil
         menu.addItem(.separator())
         let settings=add("设置","gearshape",#selector(credentials))
@@ -471,7 +478,6 @@ struct Panel:View{
     @objc func change(_ sender:NSMenuItem){
         if vpn.state[sender.tag] != "正在断开" { vpn.toggle(sender.tag) }
     }
-    @objc func manage(){showPanel();if vpn.draft==nil{vpn.managing=true}}
     @objc func importProfile(){showPanel();if vpn.draft==nil{vpn.edit()}}
     @objc func connect(){vpn.all(true)}
     @objc func disconnect(){vpn.all(false)}
