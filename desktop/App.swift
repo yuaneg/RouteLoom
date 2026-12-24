@@ -145,7 +145,7 @@ import AppKit
         if !desired[i] && jobs[i]==nil {state[i]="未连接";details[i]="";return}
         launch(i)
     }
-    var count:Int { since.compactMap{$0}.count }
+    var count:Int { indices.filter{state[$0]=="已连接"}.count }
     func launch(_ i:Int) {
         if jobs[i] != nil {
             state[i]="正在断开"
@@ -350,6 +350,13 @@ struct Panel:View{
     private var item:NSStatusItem!
     var panel:NSWindow!
     var cleaning=false
+    static func menuIcon(connected:Bool)->NSImage? {
+        guard let symbol=NSImage(systemSymbolName:"point.3.connected.trianglepath.dotted",accessibilityDescription:"RouteLoom") else{return nil}
+        guard connected else{return symbol}
+        let green=symbol.withSymbolConfiguration(.init(paletteColors:[.systemGreen]))
+        green?.isTemplate=false
+        return green ?? symbol
+    }
     func applicationDidFinishLaunching(_ notification:Notification){
         let main=NSMenu()
         let edit=NSMenu(title:"编辑")
@@ -364,7 +371,7 @@ struct Panel:View{
         item=NSStatusBar.system.statusItem(withLength:24)
         item.autosaveName="RouteLoom"
         item.isVisible=true
-        item.button?.image=NSImage(systemSymbolName:"point.3.connected.trianglepath.dotted",accessibilityDescription:"RouteLoom")
+        item.button?.image=Self.menuIcon(connected:false)
         if item.button?.image == nil {item.button?.title="V"}
         item.button?.toolTip="RouteLoom"
         let menu=NSMenu()
@@ -373,6 +380,7 @@ struct Panel:View{
         menuNeedsUpdate(menu)
         observer=vpn.$state.receive(on:RunLoop.main).sink{[weak self] _ in
             guard let self else{return}
+            self.item.button?.image=Self.menuIcon(connected:self.vpn.count>0)
             self.item.button?.toolTip="RouteLoom · 已连接 \(self.vpn.count) / \(self.vpn.indices.count)"
             for entry in menu.items where entry.action == #selector(Delegate.change(_:)) && self.vpn.indices.contains(entry.tag){
                 self.updateLine(entry,entry.tag)
