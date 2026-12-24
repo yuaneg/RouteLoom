@@ -32,3 +32,38 @@ SCDynamicStoreRef rl_dns_open(const char *name, const char **servers, const char
     return store;
 }
 void rl_dns_close(SCDynamicStoreRef store) { CFRelease(store); }
+
+// A single process-wide subscription. Do not subscribe to proxy preferences:
+// writing our own exceptions must not trigger another validation pass.
+#include <dispatch/dispatch.h>
+extern void rl_network_changed(void);
+static void network_changed(SCDynamicStoreRef store, CFArrayRef keys, void *info) {
+    (void)store; (void)keys; (void)info;
+    rl_network_changed();
+}
+
+SCDynamicStoreRef rl_watch_network(void) {
+    SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("RouteLoom network changes"), network_changed, NULL);
+    if (!store) return NULL;
+    const void *keys[] = {
+        CFSTR("State:/Network/Interface"),
+        CFSTR("State:/Network/Global/IPv4"),
+        CFSTR("State:/Network/Global/DNS")
+    };
+    const void *patterns[] = {
+        CFSTR("State:/Network/Interface/(utun|tun|tap)[0-9]+/(IPv4|IPv6|Link)")
+    };
+    CFArrayRef exact = CFArrayCreate(NULL, keys, 3, &kCFTypeArrayCallBacks);
+    CFArrayRef regex = CFArrayCreate(NULL, patterns, 1, &kCFTypeArrayCallBacks);
+    Boolean ok = SCDynamicStoreSetNotificationKeys(store, exact, regex) &&
+        SCDynamicStoreSetDispatchQueue(store, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+    CFRelease(exact);
+    CFRelease(regex);
+    if (!ok) { CFRelease(store); return NULL; }
+    return store;
+}
+
+void rl_stop_network(SCDynamicStoreRef store) {
+    SCDynamicStoreSetDispatchQueue(store, NULL);
+    CFRelease(store);
+}

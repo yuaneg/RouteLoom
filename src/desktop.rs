@@ -119,6 +119,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
                 };
                 Some(store)
             };
+            network::connected();
             let lease = proxy.map(ProxyLease::acquire);
             let status = if matches!(lease, Some((_, false))) {
                 2
@@ -143,6 +144,7 @@ fn service() -> Result<()> {
     let _ = fs::remove_file(CONTROL);
     let listener = UnixListener::bind(CONTROL)?;
     fs::set_permissions(CONTROL, fs::Permissions::from_mode(0o666))?;
+    let _network_watch = network::start();
     PROXY_STATE.lock().unwrap().sync();
     thread::spawn(|| loop {
         thread::sleep(Duration::from_secs(4));

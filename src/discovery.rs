@@ -77,6 +77,29 @@ fn resolve(host: &str, routes: &[PushedRoute], name: &str) -> Option<Ip> {
     (egress(ip).as_deref() == Some(name)).then_some(ip)
 }
 
+fn revalidate(
+    history: &[String],
+    mut valid: impl FnMut(&str) -> Option<bool>,
+) -> Option<BTreeSet<String>> {
+    let mut next = BTreeSet::new();
+    for host in history {
+        if valid(host)? {
+            next.insert(host.clone());
+        }
+    }
+    Some(next)
+}
+
+#[test]
+fn network_recovery_retries_unreachable_names() {
+    let history = vec!["git.example".into(), "wiki.example".into()];
+    let initial = revalidate(&history, |host| Some(host.starts_with("git"))).unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(revalidate(&history, |_| None).is_none());
+    assert_eq!(revalidate(&history, |_| Some(true)).unwrap().len(), 2);
+    assert!(revalidate(&history, |_| Some(false)).unwrap().is_empty());
+}
+
 pub(super) fn start(
     lease: &ProxyLease,
     name: String,
@@ -88,26 +111,15 @@ pub(super) fn start(
     let _ = thread::Builder::new()
         .name("proxy-discovery".into())
         .spawn(move || {
-            let mut learned = BTreeMap::<String, Ip>::new();
-            // DNS work runs outside the packet bridge and the global preference lock.
-            for host in cached {
-                if !PROXY_STATE.lock().unwrap().lines.contains_key(&key) {
-                    return;
-                }
-                let Some(ip) = resolve(&host, &routes, &name) else {
-                    continue;
-                };
-                let mut state = PROXY_STATE.lock().unwrap();
-                let Some(set) = state.lines.get_mut(&key) else {
-                    return;
-                };
-                if set.insert(host.clone()) {
-                    learned.insert(host, ip);
-                    state.sync();
-                }
-            }
+            // Retain the full per-profile history, including names that failed
+            // during the last transition. Never remove explicit exceptions.
+            let mut history = cached;
+            let mut learned = BTreeSet::new();
+            let mut generation = None;
             let mut refresh = Instant::now();
+            let mut retry = None;
             let mut reader = None;
+            let mut reconnect = Instant::now();
             let mut line = String::new();
             let mut last = Instant::now();
             let mut count = 0;
@@ -115,32 +127,58 @@ pub(super) fn start(
                 if !PROXY_STATE.lock().unwrap().lines.contains_key(&key) {
                     return;
                 }
-                if refresh.elapsed() >= Duration::from_secs(60) {
-                    let mut removed = vec![];
-                    learned.retain(|host, ip| {
-                        if verified(host, *ip, &routes, &name) {
-                            true
-                        } else {
-                            removed.push(host.clone());
-                            false
+                let current = network::generation();
+                let changed = generation != Some(current);
+                if changed
+                    || retry.is_some_and(|t| Instant::now() >= t)
+                    || refresh.elapsed() >= Duration::from_secs(60)
+                {
+                    generation = Some(current);
+                    let Some(next) = revalidate(&history, |host| {
+                        if network::generation() != current
+                            || !PROXY_STATE.lock().unwrap().lines.contains_key(&key)
+                        {
+                            return None;
                         }
-                    });
-                    refresh = Instant::now();
-                    if !removed.is_empty() {
-                        let mut state = PROXY_STATE.lock().unwrap();
-                        let Some(set) = state.lines.get_mut(&key) else {
-                            return;
-                        };
-                        for d in removed {
-                            set.remove(&d);
+                        Some(resolve(host, &routes, &name).is_some())
+                    }) else {
+                        continue;
+                    };
+                    if network::generation() != current {
+                        continue;
+                    }
+                    let mut state = PROXY_STATE.lock().unwrap();
+                    let Some(set) = state.lines.get_mut(&key) else {
+                        return;
+                    };
+                    let before = set.clone();
+                    for d in learned.difference(&next) {
+                        set.remove(d);
+                    }
+                    learned.retain(|d| next.contains(d));
+                    for d in next {
+                        if set.insert(d.clone()) {
+                            learned.insert(d);
                         }
+                    }
+                    if before != *set || changed {
                         state.sync();
                     }
+                    refresh = Instant::now();
+                    retry = if changed && !history.is_empty() {
+                        Some(refresh + Duration::from_secs(3))
+                    } else {
+                        None
+                    };
                 }
                 if reader.is_none() {
+                    if Instant::now() < reconnect {
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
                     reader = connect().map(BufReader::new);
+                    reconnect = Instant::now() + Duration::from_secs(5);
                     if reader.is_none() {
-                        thread::sleep(Duration::from_secs(5));
                         continue;
                     }
                 }
@@ -158,16 +196,14 @@ pub(super) fn start(
                     _ => {
                         reader = None;
                         line.clear();
-                        thread::sleep(Duration::from_secs(5));
+                        reconnect = Instant::now() + Duration::from_secs(5);
                         continue;
                     }
                 }
                 let event = candidate(&line);
                 line.clear();
                 let Some((host, ip)) = event else { continue };
-                if learned.contains_key(&host)
-                    || !routes.iter().any(|r| r.covers(ip))
-                {
+                if learned.contains(&host) || !routes.iter().any(|r| r.covers(ip)) {
                     continue;
                 }
                 if last.elapsed() >= Duration::from_secs(1) {
@@ -187,7 +223,10 @@ pub(super) fn start(
                 };
                 if set.insert(host.clone()) {
                     let _ = notify.try_send(host.clone());
-                    learned.insert(host, ip);
+                    if !history.contains(&host) {
+                        history.push(host.clone());
+                    }
+                    learned.insert(host);
                     state.sync();
                 }
             }
@@ -269,6 +308,17 @@ fn local_probe() -> Result<()> {
     assert_eq!(cached, vec![host.clone()]);
     drop(owner);
     assert!(PROXY_STATE.lock().unwrap().union().is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a reachable VPN host and macOS dynamic store"]
+fn live_network_recovery() -> Result<()> {
+    let host = env::var("RL_PROBE_HOST")?;
+    let ip: Ip = env::var("RL_PROBE_IP")?.parse()?;
+    let name = env::var("RL_PROBE_TUN")?;
+    let expected = BTreeSet::from([host.as_str()]);
+    let cached = vec![host.clone()];
     let (next, _) = ProxyLease::acquire(BTreeSet::new());
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     start(&next, name, vec![PushedRoute::host(ip)], cached, tx);
@@ -280,6 +330,29 @@ fn local_probe() -> Result<()> {
     }
     let restored = PROXY_STATE.lock().unwrap().union() == expected;
     assert!(restored && rx.try_recv().is_err());
+    // Simulate a TUN rebuild without touching the real proxy preferences.
+    let _subscription = network::start().context("network watch")?;
+    PROXY_STATE
+        .lock()
+        .unwrap()
+        .lines
+        .get_mut(&next.0)
+        .unwrap()
+        .remove(&host);
+    let started = Instant::now();
+    network::rl_network_changed();
+    while started.elapsed() < Duration::from_millis(2600) {
+        if PROXY_STATE.lock().unwrap().union() == expected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let recovered = PROXY_STATE.lock().unwrap().union() == expected;
+    assert!(recovered);
+    println!(
+        "Revalidated after simulated network event in {:?}",
+        started.elapsed()
+    );
     drop(next);
     Ok(())
 }

@@ -193,6 +193,8 @@ pub(super) fn monitor(
                 {
                     conflict = true;
                     cooldown = 4;
+                } else {
+                    network::rl_network_changed();
                 }
             }
         }
