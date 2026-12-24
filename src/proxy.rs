@@ -25,8 +25,14 @@ fn valid_suffix(d: &str) -> bool {
 fn proxy_domains(custom: &[String], pushed: &[String]) -> Result<Vec<String>> {
     ensure!(custom.len() <= 32, "最多填写 32 个代理例外域名");
     let mut entries = BTreeSet::new();
+    if custom.is_empty() {
+        entries.insert("*.300.cn".to_owned());
+    }
     for d in custom {
-        ensure!(valid_suffix(d), "无效的代理例外域名");
+        ensure!(
+            valid_suffix(d.strip_prefix("*.").unwrap_or(d)),
+            "无效的代理例外域名"
+        );
         entries.insert(d.to_ascii_lowercase());
     }
     for d in pushed.iter().filter(|s| valid_suffix(s)) {
@@ -39,9 +45,14 @@ fn bypass_rules(routes: &[PushedRoute], domains: &[String]) -> Result<BTreeSet<S
     ensure!(domains.len() <= 48, "代理例外数量异常");
     let mut rules: BTreeSet<_> = routes.iter().map(ToString::to_string).collect();
     for d in domains {
-        ensure!(valid_suffix(d), "无效的代理例外域名");
+        ensure!(
+            valid_suffix(d.strip_prefix("*.").unwrap_or(d)),
+            "无效的代理例外域名"
+        );
         rules.insert(d.to_string());
-        rules.insert(format!("*.{d}"));
+        if !d.starts_with("*.") {
+            rules.insert(format!("*.{d}"));
+        }
     }
     Ok(rules)
 }
@@ -64,7 +75,9 @@ impl ProxyState {
     }
     // Unit tests exercise the real lease lifecycle without changing system preferences.
     #[cfg(test)]
-    fn sync(&mut self) -> bool { true }
+    fn sync(&mut self) -> bool {
+        true
+    }
     #[cfg(not(test))]
     fn sync(&mut self) -> bool {
         let entries: Vec<_> = self
@@ -138,5 +151,26 @@ fn proxy_scope_and_overlap() -> Result<()> {
     );
     state.lines.remove("b");
     assert!(state.union().is_empty());
+    Ok(())
+}
+
+#[test]
+fn default_proxy_suffix_and_override() -> Result<()> {
+    let defaults = proxy_domains(&[], &[])?;
+    let active = proxy_domains(&defaults, &[])?;
+    assert_eq!(
+        bypass_rules(&[], &active)?,
+        BTreeSet::from(["*.300.cn".into()])
+    );
+    let custom = proxy_domains(&["*.other.example".into()], &["corp.example".into()])?;
+    assert_eq!(
+        bypass_rules(&[], &custom)?,
+        BTreeSet::from([
+            "*.other.example".into(),
+            "corp.example".into(),
+            "*.corp.example".into()
+        ])
+    );
+    assert!(proxy_domains(&["*.*.example".into()], &[]).is_err());
     Ok(())
 }

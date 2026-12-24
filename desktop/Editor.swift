@@ -35,8 +35,8 @@ struct Editor:View{
                                 Label("自动绕过系统代理",systemImage:"arrow.triangle.branch")
                             }.toggleStyle(.switch)
                             if draft.value.proxyBypass != false {
-                                TextField("额外域名（可选），如 corp.example",text:$draft.domains)
-                                Text("自动学习 ClashX Meta 直连失败的域名，随线路保留。重连时重新验证，首次失败可刷新重试。额外域名可留空，手填时包含子域。").font(.caption).foregroundStyle(.secondary)
+                                TextField("额外域名（默认 *.300.cn）",text:$draft.domains)
+                                Text("留空使用 *.300.cn。填写后替换默认值，多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
                             SecureField(draft.value.keyCredential == nil ? "私钥或 PKCS#12 密码（可选）":"私钥密码（留空保留，换文件需重填）",text:$draft.keyPassword)

@@ -555,6 +555,4 @@ include!("proxy.rs");
 include!("reconnect.rs");
 
 include!("helper.rs");
-mod discovery;
 mod network;
-mod domain_cache;

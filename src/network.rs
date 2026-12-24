@@ -1,8 +1,5 @@
 use super::*;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    mpsc, OnceLock,
-};
+use std::sync::{mpsc, OnceLock};
 
 extern "C" {
     fn rl_watch_network() -> *mut libc::c_void;
@@ -20,10 +17,6 @@ fn subscribe() -> Option<Watch> {
 }
 
 static SIGNAL: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
-}
 
 #[no_mangle]
 pub extern "C" fn rl_network_changed() {
@@ -46,7 +39,10 @@ pub fn start() -> Option<Watch> {
     SIGNAL.set(tx).ok()?;
     thread::spawn(move || {
         while coalesce(&rx, Duration::from_millis(350), Duration::from_secs(2)) {
-            GENERATION.fetch_add(1, Ordering::Release);
+            let mut state = PROXY_STATE.lock().unwrap();
+            if state.retry || !state.lines.is_empty() {
+                state.sync();
+            }
         }
     });
     subscribe()

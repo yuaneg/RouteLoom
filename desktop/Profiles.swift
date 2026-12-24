@@ -14,7 +14,8 @@ struct Profile: Codable,Identifiable {
         var result=[String]()
         for raw in text.lowercased().split(whereSeparator:{$0.isWhitespace || $0=="," || $0=="，"}) {
             var value=String(raw)
-            if value.hasPrefix("*."){value.removeFirst(2)}
+            let wildcard=value.hasPrefix("*.")
+            if wildcard{value.removeFirst(2)}
             if value.hasSuffix("."){value.removeLast()}
             let labels=value.split(separator:".",omittingEmptySubsequences:false)
             guard value.utf8.count<=253,labels.count>1,
@@ -23,6 +24,7 @@ struct Profile: Codable,Identifiable {
                       (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
                       label.allSatisfy{$0.isASCII && ($0.isLetter || $0.isNumber || $0=="-")}
                   }) else {throw Failure("请填写完整域名，如 corp.example，不要包含网址路径或端口")}
+            if wildcard{value="*."+value}
             if !result.contains(value){result.append(value)}
         }
         guard result.count<=32 else{throw Failure("最多填写 32 个域名")}

@@ -4,7 +4,7 @@ import Security
 @main struct CleanupTests {
     static func main()throws{
         let names=try Profile.parseDomains("*.Corp.example,corp.example.，git.alt.example")
-        precondition(names == ["corp.example","git.alt.example"])
+        precondition(names == ["*.corp.example","corp.example","git.alt.example"])
         for invalid in ["*","*.com","bad..example","https://corp.example","192.168.0.1"]{
             precondition((try? Profile.parseDomains(invalid)) == nil)
         }
