@@ -241,7 +241,8 @@ struct LineCard:View{
         let p=vpn.profiles[i]
         let active=vpn.desired[i] || vpn.jobs[i] != nil
         let color=Color(nsColor:vpn.tint(i))
-        VStack(alignment:.leading,spacing:12){
+        let compact=vpn.details[i].hasPrefix("utun") && vpn.details[i].count <= 24 && vpn.since[i] != nil
+        VStack(alignment:.leading,spacing:13){
             HStack(spacing:12){
                 Image(systemName:p.dynamic ? "shield.lefthalf.filled":"lock.shield.fill")
                     .font(.system(size:23,weight:.medium))
@@ -268,18 +269,23 @@ struct LineCard:View{
             }.disabled(vpn.state[i]=="正在断开")
             Divider()
             HStack(spacing:7){
-                Circle().fill(color).frame(width:9,height:9)
+                Circle().fill(color).frame(width:8,height:8).padding(3).background(color.opacity(0.13),in:Circle())
                 Text(vpn.state[i]).font(.callout.weight(.medium))
                 Spacer()
+                if compact {
+                    Text(vpn.details[i]).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Divider().frame(height:12).padding(.horizontal,3)
+                }
                 if let date=vpn.since[i]{
                     Image(systemName:"clock").foregroundStyle(.secondary)
                     Text(date,style:.timer).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                 }
             }
-            if !vpn.details[i].isEmpty {Text(vpn.details[i]).font(.caption).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)}
-        }.padding(.horizontal,18).padding(.vertical,15)
-         .background(.background,in:RoundedRectangle(cornerRadius:18))
-         .overlay(RoundedRectangle(cornerRadius:18).stroke(.primary.opacity(0.07)))
+            if !vpn.details[i].isEmpty && !compact {Text(vpn.details[i]).font(.caption).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)}
+        }.padding(.horizontal,18).padding(.vertical,17)
+         .background(.background,in:RoundedRectangle(cornerRadius:17))
+         .shadow(color:.black.opacity(0.035),radius:4,y:2)
+         .overlay(RoundedRectangle(cornerRadius:17).strokeBorder(.primary.opacity(0.065)))
     }
 }
 struct Panel:View{
@@ -288,40 +294,54 @@ struct Panel:View{
         Group{
             if let draft=vpn.draft{Editor(vpn:vpn,draft:draft)}
             else{
-                VStack(spacing:16){
+                VStack(spacing:0){
                     HStack(spacing:10){
-                        Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:58,height:58)
+                        Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:56,height:56)
                         VStack(alignment:.leading,spacing:4){
-                            Text("RouteLoom").font(.system(size:24,weight:.bold,design:.rounded))
-                            Text("已连接 \(vpn.count) / \(vpn.indices.count) 条线路").foregroundStyle(.secondary)
+                            Text("RouteLoom").font(.system(size:23,weight:.bold,design:.rounded))
+                            Text(vpn.indices.isEmpty ? "OpenVPN" : "已连接 \(vpn.count) / \(vpn.indices.count) 条线路")
+                                .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                         }
                         Spacer()
                         if !vpn.indices.isEmpty{
                             let on=vpn.indices.allSatisfy{vpn.desired[$0]}
-                            Button{vpn.all(!on)}label:{Label(on ? "全部断开":"全部连接",systemImage:on ? "power":"bolt.fill")}.controlSize(.large)
+                            Button{vpn.all(!on)}label:{
+                                Label(on ? "全部断开":"全部连接",systemImage:on ? "power":"bolt.fill")
+                            }.controlSize(.large).buttonBorderShape(.capsule)
                         }
-                    }
+                    }.padding(.horizontal,22).padding(.bottom,18)
                     if !vpn.failure.isEmpty{Text(vpn.failure).foregroundStyle(.red)}
                     if vpn.indices.isEmpty{
                         Spacer()
-                        Image(systemName:"network").font(.system(size:40)).foregroundStyle(.secondary)
-                        Text("导入 OpenVPN 配置，添加第一条线路").foregroundStyle(.secondary)
+                        VStack(spacing:14){
+                            Image(systemName:"network").font(.system(size:38)).foregroundStyle(.blue)
+                            Text("导入 OpenVPN 配置，添加第一条线路").foregroundStyle(.secondary)
+                            Button{vpn.edit()}label:{Label("导入线路",systemImage:"plus")}
+                                .buttonStyle(.borderedProminent).controlSize(.large)
+                        }.disabled(!vpn.failure.isEmpty)
                         Spacer()
                     }else{
+                        HStack{
+                            Text("我的线路").font(.headline)
+                            Spacer()
+                            Button{vpn.edit()}label:{
+                                Label("导入线路",systemImage:"plus").font(.callout.weight(.semibold))
+                                    .padding(.horizontal,12).padding(.vertical,6)
+                                    .foregroundStyle(Color.accentColor)
+                                    .background(Color.accentColor.opacity(0.09),in:Capsule())
+                            }.buttonStyle(.plain)
+                        }.padding(.horizontal,24).padding(.bottom,6)
                         ScrollView{
-                            VStack(spacing:12){
+                            VStack(spacing:14){
                                 ForEach(vpn.indices,id:\.self){i in LineCard(vpn:vpn,i:i)}
-                            }.padding(1)
-                        }
+                            }.padding(.horizontal,22).padding(.top,6).padding(.bottom,18)
+                        }.scrollBounceBehavior(.basedOnSize)
                     }
-                    Divider()
-                    HStack{
-                        Button{vpn.edit()}label:{Label("导入线路",systemImage:"plus")}.buttonStyle(.borderedProminent).controlSize(.large)
-                        Spacer()
-                    }
-                }.padding(.horizontal,22).padding(.bottom,20).padding(.top,30)
+                }.padding(.top,13)
+                .background(LinearGradient(colors:[Color.accentColor.opacity(0.065),.clear],startPoint:.topLeading,endPoint:.center)
+                    .background(Color(nsColor:.windowBackgroundColor)).ignoresSafeArea())
             }
-        }.frame(width:500,height:500)
+        }.frame(width:500,height:vpn.draft != nil || vpn.indices.count > 2 ? 500 : (vpn.indices.count == 2 ? 415 : 320))
     }
 }
 @MainActor final class Delegate:NSObject,NSApplicationDelegate, NSMenuDelegate {
@@ -358,7 +378,9 @@ struct Panel:View{
                 self.updateLine(entry,entry.tag)
             }
         }
-        panel=NSWindow(contentViewController:NSHostingController(rootView:Panel(vpn:vpn)))
+        let host=NSHostingController(rootView:Panel(vpn:vpn))
+        host.sizingOptions=[.minSize,.maxSize,.preferredContentSize]
+        panel=NSWindow(contentViewController:host)
         panel.title="RouteLoom"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent=true
@@ -429,9 +451,9 @@ struct Panel:View{
             }
             return entry
         }
-        add("打开 RouteLoom","macwindow",#selector(showPanel))
+        menu.minimumWidth=240
         if !vpn.indices.isEmpty{
-            menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title:"我的线路"))
             for i in vpn.indices {
                 let entry=add("","",#selector(change(_:)))
                 entry.tag=i
@@ -441,9 +463,9 @@ struct Panel:View{
             add("全部连接","bolt.fill",#selector(connect)).isEnabled=vpn.indices.contains{!vpn.desired[$0]}
             add("全部断开","power",#selector(disconnect)).isEnabled=vpn.indices.contains{vpn.desired[$0]}
         }
-        menu.addItem(.separator())
-        add("导入线路…","square.and.arrow.down",#selector(importProfile)).isEnabled=vpn.draft==nil
-        menu.addItem(.separator())
+        if !vpn.indices.isEmpty {menu.addItem(.separator())}
+        add("打开 RouteLoom","macwindow",#selector(showPanel))
+        add("导入线路…","plus.circle",#selector(importProfile)).isEnabled=vpn.draft==nil
         let settings=add("设置","gearshape",#selector(credentials))
         add(checkingRelease ? "正在检查更新…" : "检查更新…","arrow.triangle.2.circlepath",#selector(checkRelease)).isEnabled = !checkingRelease
         settings.submenu=settingsMenu()
