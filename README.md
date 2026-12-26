@@ -1,11 +1,42 @@
 <div align="center">
   <img src="assets/RouteLoom.png" alt="RouteLoom 两条交织的线路" width="128">
-  <h1>RouteLoom</h1>
-  <p>一台 Mac，多个内网。写代码走开发线，跑测试走测试线，听歌还走家里的 Wi-Fi。</p>
+  <h1>RouteLoom · 免费开源的 macOS OpenVPN 客户端</h1>
+  <p>导入 .ovpn 文件，在 Mac 菜单栏一键连接。支持 TOTP 动态口令、自动重连和多条 VPN 同时在线。</p>
+  <p><a href="LICENSE">MIT 开源协议</a> · Apple Silicon · macOS 14 及以上</p>
   <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-macOS-arm64.dmg">📦 下载 macOS 版（DMG）</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
 </div>
 
-RouteLoom 是一个常驻 macOS 菜单栏的 OpenVPN 客户端。SwiftUI 管理线路和凭据，Rust 负责调度 OpenVPN、处理隧道和计算 IPv4 路由。没有预置账号，无需 Docker。
+RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` profile, connect from the menu bar, and automatically generate TOTP codes for two-factor authentication (2FA).
+
+## 用 RouteLoom 连接 OpenVPN
+
+- **导入即可连接**。应用已内置 OpenVPN，无需安装 Homebrew 或 Docker。请自备 VPN 配置和登录凭据，RouteLoom 不提供 VPN 服务。
+- **自动生成 TOTP 动态验证码**。支持单独使用动态码，也支持「固定密码 + 动态码」。掉线重连时，如果当前验证码已用过，客户端会等到下一轮再提交。
+- **同时访问多个内网**。开发和测试 VPN 可以一起连。RouteLoom 按目标 IPv4 网段分流，未匹配的流量继续走原来的网络。
+
+## 安装与导入
+
+> **v2.0 独立安装** 🔐 首次打开时线路列表为空。不会读取或迁移 1.x 的配置、钥匙串、授权和路由记录。请重新导入原始配置并授权。旧版遗留的公网单主机规则不再生效。
+
+1. 准备 Apple Silicon Mac 和 macOS 14 或更高版本。首次启用网络助手仍需管理员授权。
+2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-arm64.dmg**。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
+3. 首次打开应用时，按 macOS 提示安装网络助手。每个 Mac 用户首次启用时需管理员确认一次。取消后仍能管理线路，下次连接会再次提示。请只导入可信来源的配置。
+4. 在菜单栏选择“导入线路”。只选一个可信的 `.ovpn` 或 `.conf` 文件。证书和密钥可以内嵌，也可以使用相对路径或绝对路径。外部文件导入时必须可读，单个最大 4 MiB，拒绝符号链接。
+5. 根据配置选择证书、静态密码或 TOTP，点击“导入并连接”。支持加密私钥、PKCS#12 和静态挑战 SCRV1。
+
+如需校验 DMG，将同一版本的 `dmg-SHA256SUMS.txt` 放入下载目录，在该目录执行 `shasum -a 256 -c dmg-SHA256SUMS.txt`。也可以下载 ZIP 版，使用 `SHA256SUMS.txt` 校验。
+
+### 如何设置 OpenVPN 的 TOTP 双因素认证？
+
+选择 TOTP，填写用户名和 **Base32 密钥**。这里需要的是生成验证码的密钥，不能直接填写手机上显示的六位验证码。密钥保存在本机钥匙串，客户端默认每 30 秒生成一个六位验证码。
+
+请遵守组织的 MFA 政策。将固定密码和 TOTP 密钥放在同一设备上会降低因素隔离性。
+
+**高级设置默认折叠。** 只有私钥或 PKCS#12 文件加密时才需要填写解锁密码。选择 TOTP 后，如果服务器要求「固定密码 + 验证码」，展开高级设置填写固定密码。仅用动态码时留空。
+
+### 管理线路
+
+点击菜单栏图标可单独开关线路或全部断开。关闭窗口后仍会运行。修改账号时，先断开对应线路，再点击开关旁的铅笔图标。仅编辑页可删除线路，确认删除后会清理应用保存的副本和对应凭据，保留原始文件。
 
 ## 🌐 v2.0.22 · 智能 DNS（默认开启）
 
@@ -98,22 +129,6 @@ flowchart TD
 | [Tunnelblick](https://tunnelblick.net/cPreferences.html) | 支持并发连接、DNS/WINS 和网络监控。需要手动调整这些选项时可优先考虑。RouteLoom 统一采用本地优先和按前缀分流的策略。 |
 
 RouteLoom 不提供全局 VPN、IPv6 分流或断网保护。断开后 macOS 按剩余路由转发流量。
-
-## 安装与导入
-
-> **v2.0 独立安装** 🔐 首次打开时线路列表为空。不会读取或迁移 1.x 的配置、钥匙串、授权和路由记录。请重新导入原始配置并授权。旧版遗留的公网单主机规则不再生效。
-
-1. 准备 Apple Silicon Mac 和 macOS 14 或更高版本。**从 v1.3.0 起，下载应用即可使用，无需安装 Homebrew、OpenVPN 或 Docker。** 内置引擎随应用更新。首次启用网络助手仍需管理员授权。
-2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-arm64.dmg**。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
-3. 打开应用，在菜单栏选择“导入线路”。只选一个可信的 `.ovpn` 或 `.conf` 文件。证书和密钥可以内嵌，也可以使用相对路径或绝对路径。外部文件导入时必须可读，单个最大 4 MiB，拒绝符号链接。
-4. 根据配置选择证书、静态密码或 TOTP，点击“导入并连接”。TOTP 使用 Base32 密钥，默认每 30 秒生成六位验证码。需要“固定密码 + 验证码”时填写固定密码。支持加密私钥、PKCS#12 和静态挑战 SCRV1。
-5. 首次打开应用时，按 macOS 提示安装网络助手。每个 Mac 用户首次启用时需管理员确认一次。取消后仍能管理线路，下次连接会再次提示。请只导入可信来源的配置。
-
-如需校验 DMG，将同一版本的 `dmg-SHA256SUMS.txt` 放入下载目录，在该目录执行 `shasum -a 256 -c dmg-SHA256SUMS.txt`。也可以下载 ZIP 版，使用 `SHA256SUMS.txt` 校验。
-
-**高级设置默认折叠。** 只有私钥或 PKCS#12 文件加密时才需要填写解锁密码。选择 TOTP 后，如果服务器要求「固定密码 + 验证码」，展开高级设置填写固定密码。仅用动态码时留空。
-
-点击菜单栏图标可单独开关线路或全部断开。关闭窗口后仍会运行。修改账号时，先断开对应线路，再点击开关旁的铅笔图标。仅编辑页可删除线路，确认删除后会清理应用保存的副本和对应凭据，保留原始文件。
 
 ## 🔄 掉线后，谁来重新拨号？
 
@@ -253,3 +268,7 @@ open RouteLoom.app
   <h2>🤖 用来献祭伟大的 ai 大人</h2>
   <img src="assets/wechat-pay.jpg" width="250" alt="微信收款码">
 </div>
+
+## 开源许可
+
+RouteLoom 自有代码采用 [MIT 许可证](LICENSE)。内置的 OpenVPN 引擎及第三方依赖沿用各自的许可证，详见应用包内的 `Contents/Resources/Licenses`。
