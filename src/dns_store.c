@@ -1,7 +1,7 @@
 #include <SystemConfiguration/SystemConfiguration.h>
 
 // A temporary value belongs to this configd session, including on process death.
-SCDynamicStoreRef rl_dns_open(const char *name, const char **servers, const char **domains) {
+SCDynamicStoreRef rl_dns_open(const char *name, const char **servers, const char **domains, int port) {
     SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("RouteLoom"), NULL, NULL);
     if (!store) return NULL;
     CFStringRef key = CFStringCreateWithFormat(NULL, NULL,
@@ -21,7 +21,12 @@ SCDynamicStoreRef rl_dns_open(const char *name, const char **servers, const char
         CFDictionarySetValue(dict, fields[i], a);
         CFRelease(a);
     }
-    int order = 10000;
+    if (port) {
+        CFNumberRef value = CFNumberCreate(NULL, kCFNumberIntType, &port);
+        CFDictionarySetValue(dict, kSCPropNetDNSServerPort, value);
+        CFRelease(value);
+    }
+    int order = port ? 9000 : 10000;
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &order);
     CFDictionarySetValue(dict, kSCPropNetDNSSearchOrder, n);
     Boolean ok = SCDynamicStoreAddTemporaryValue(store, key, dict);
@@ -66,4 +71,35 @@ SCDynamicStoreRef rl_watch_network(void) {
 void rl_stop_network(SCDynamicStoreRef store) {
     SCDynamicStoreSetDispatchQueue(store, NULL);
     CFRelease(store);
+}
+
+// Read the primary service, never the merged resolver list (which includes us).
+#include <net/if.h>
+#include <arpa/inet.h>
+unsigned rl_primary_dns(unsigned char *out) {
+    unsigned index = 0;
+    CFDictionaryRef global = SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/IPv4"));
+    if (!global) return 0;
+    CFStringRef service = CFDictionaryGetValue(global,kSCDynamicStorePropNetPrimaryService);
+    CFStringRef device = CFDictionaryGetValue(global,kSCDynamicStorePropNetPrimaryInterface);
+    char name[IF_NAMESIZE];
+    if (service && device && CFStringGetCString(device,name,sizeof(name),kCFStringEncodingUTF8)) {
+        CFStringRef key = SCDynamicStoreKeyCreateNetworkServiceEntity(NULL,kSCDynamicStoreDomainState,service,kSCEntNetDNS);
+        CFDictionaryRef dns = SCDynamicStoreCopyValue(NULL,key);
+        CFRelease(key);
+        if (dns) {
+            CFArrayRef servers = CFDictionaryGetValue(dns,kSCPropNetDNSServerAddresses);
+            int n = 0;
+            for (CFIndex i=0; servers && i<CFArrayGetCount(servers) && n<3; i++) {
+                char addr[INET_ADDRSTRLEN];
+                CFStringRef s = CFArrayGetValueAtIndex(servers,i);
+                if (CFStringGetCString(s,addr,sizeof(addr),kCFStringEncodingUTF8)
+                    && inet_pton(AF_INET,addr,out+4*n)==1) n++;
+            }
+            if (n) index = if_nametoindex(name);
+            CFRelease(dns);
+        }
+    }
+    CFRelease(global);
+    return index;
 }

@@ -109,7 +109,8 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
         // The control stream is the lease. Never retain the utun in this thread.
         s.set_read_timeout(None)?;
         thread::Builder::new().spawn(move || {
-            let _store = if dns.servers.is_empty() {
+            let _forward = dns.smart.then(|| forward::Lease::new(&name,uid,ip,gw,&routes,&dns));
+            let _store = if dns.smart || dns.servers.is_empty() {
                 None
             } else {
                 let Ok(store) = dns.install(&name) else {
@@ -139,6 +140,7 @@ fn service() -> Result<()> {
     let listener = UnixListener::bind(CONTROL)?;
     fs::set_permissions(CONTROL, fs::Permissions::from_mode(0o666))?;
     let _network_watch = network::start();
+    thread::Builder::new().spawn(forward::supervise)?;
     PROXY_STATE.lock().unwrap().sync();
     thread::spawn(|| loop {
         thread::sleep(Duration::from_secs(4));

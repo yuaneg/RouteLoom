@@ -3,7 +3,7 @@ use super::*;
 use std::mem::size_of;
 type Entry = (PushedRoute, u32);
 
-fn snapshot() -> Result<Vec<Entry>> {
+pub(super) fn snapshot() -> Result<Vec<Entry>> {
     let mut mib = [
         libc::CTL_NET,
         libc::PF_ROUTE,
@@ -109,7 +109,7 @@ fn repairs(
     add
 }
 
-fn is_tun(index: u32) -> bool {
+pub(super) fn is_tun(index: u32) -> bool {
     let mut name = [0; libc::IF_NAMESIZE];
     unsafe {
         !libc::if_indextoname(index, name.as_mut_ptr()).is_null()

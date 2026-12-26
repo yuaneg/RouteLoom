@@ -8,6 +8,8 @@ struct Profile: Codable,Identifiable {
     var name="",path="",username=""
     var dynamic=false
     var certOnly:Bool?
+    var smartDNS:Bool?
+    var smartDNSEnabled:Bool { smartDNS ?? true }
     var proxyBypass:Bool?
     var proxyDomains:[String]?
     static func parseDomains(_ text:String)throws->[String] {
@@ -55,6 +57,7 @@ struct Profile: Codable,Identifiable {
     }
     func payload()throws->Data{
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]
+        fields["smartDNS"]=smartDNSEnabled
         if let credential {fields["secret"]=try Vault.read(credential)}
         if let keyCredential {fields["keyPassword"]=try Vault.read(keyCredential)}
         if dynamic,let prefixCredential {fields["otpPrefix"]=try Vault.read(prefixCredential)}

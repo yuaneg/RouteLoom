@@ -52,6 +52,7 @@ fn vector() {
     );
 }
 struct Profile {
+    smart_dns: bool,
     proxy_domains: Option<Vec<String>>,
     id: String,
     config: std::path::PathBuf,
@@ -128,6 +129,7 @@ impl Profile {
             None
         };
         Ok(Self {
+            smart_dns: v["smartDNS"].as_bool().unwrap_or(true),
             proxy_domains,
             challenge,
             answers: None,
@@ -548,6 +550,7 @@ include!("bridge.rs");
 include!("desktop.rs");
 include!("routes.rs");
 mod guard;
+mod forward;
 include!("transport.rs");
 include!("dns.rs");
 include!("proxy.rs");

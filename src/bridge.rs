@@ -130,7 +130,8 @@ fn bridge(
             stamp = current;
             Ok(route_plan(profile, pushed, ip, gw)? != plan)
         };
-        let dns = pushed_dns.reachable(ips, gw);
+        let mut dns = pushed_dns.reachable(ips, gw);
+        dns.smart = profile.smart_dns;
         if ips.is_empty() && dns.servers.is_empty() {
             session.interface = None;
             session.healthy = true;
@@ -149,7 +150,7 @@ fn bridge(
         let mut applied = true;
         let mut lease = None;
         let mut _local_dns = None;
-        if proxy.is_some()
+        if dns.smart || proxy.is_some()
             || !dns.servers.is_empty()
             || !session
                 .interface

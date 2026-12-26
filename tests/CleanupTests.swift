@@ -8,12 +8,23 @@ import Security
         for invalid in ["*","*.com","bad..example","https://corp.example","192.168.0.1"]{
             precondition((try? Profile.parseDomains(invalid)) == nil)
         }
-        let items=[Profile()]
+        var smart=Profile()
+        smart.smartDNS=true
+        let fields=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
+        precondition(fields["smartDNS"] as? Bool == true)
+        var disabled=Profile()
+        disabled.smartDNS=false
+        let items=[Profile(),disabled,smart]
         let old=try JSONEncoder().encode(items)
         precondition((try? Profile.Store.decode(old)) == nil)
         let store=Profile.Store(format:"RouteLoom/2",profiles:items)
         let saved=try Profile.Store.decode(JSONEncoder().encode(store))
         precondition(saved.first?.id==items.first?.id)
+        precondition(saved.first?.smartDNS==nil && saved.last?.smartDNS==true)
+        for (profile,expected) in zip(saved,[true,false,true]){
+            let payload=try JSONSerialization.jsonObject(with:profile.payload()) as! [String:Any]
+            precondition(profile.smartDNSEnabled==expected && payload["smartDNS"] as? Bool == expected)
+        }
         precondition(Profile.folder.lastPathComponent=="RouteLoom")
         let fm=FileManager.default
         let root=fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)

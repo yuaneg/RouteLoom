@@ -39,6 +39,11 @@ struct Editor:View{
                                 Text("留空使用 *.300.cn。填写后替换默认值，多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
+                            Toggle(isOn:Binding(get:{draft.value.smartDNSEnabled},set:{draft.value.smartDNS=$0})) {
+                                Label("智能 DNS",systemImage:"network")
+                            }.toggleStyle(.switch)
+                            Text("启用后共用本地 DNS。按下发域名分流，其余查询使用主网络 DNS，可能绕过代理。下发 full 时其余查询也交给该 VPN。").font(.caption).foregroundStyle(.secondary)
+                            Divider()
                             SecureField(draft.value.keyCredential == nil ? "私钥或 PKCS#12 密码（可选）":"私钥密码（留空保留，换文件需重填）",text:$draft.keyPassword)
                             if draft.value.certOnly != true && draft.value.dynamic {
                                 SecureField(draft.value.prefixCredential == nil ? "验证码前的固定密码（可选）":"固定密码（留空保留）",text:$draft.prefix)

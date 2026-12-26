@@ -4,6 +4,7 @@ extern "C" {
         name: *const c_char,
         servers: *const *const c_char,
         domains: *const *const c_char,
+        port: i32,
     ) -> *mut c_void;
     fn rl_dns_close(store: *mut c_void);
 }
@@ -17,6 +18,7 @@ impl Drop for DnsStore {
 
 #[derive(Default, Debug, PartialEq, Clone)]
 struct Dns {
+    smart: bool,
     // RouteLoom never installs a default IP route. Automatic therefore uses
     // split DNS unless the server explicitly requests full DNS.
     full: bool,
@@ -95,9 +97,14 @@ impl Dns {
         dns
     }
     fn encode(&self) -> String {
-        self.servers
-            .iter()
-            .map(|a| format!("dhcp-option DNS {a}\n"))
+        self.smart
+            .then_some("local-forward\n".to_owned())
+            .into_iter()
+            .chain(
+                self.servers
+                    .iter()
+                    .map(|a| format!("dhcp-option DNS {a}\n")),
+            )
             .chain(self.full.then(|| "dhcp-option DNSMODE full\n".to_owned()))
             .chain(
                 self.domains
@@ -111,10 +118,13 @@ impl Dns {
         for opt in data.lines() {
             dns.parse(opt);
         }
+        let smart = data.starts_with("local-forward\n");
         ensure!(
-            dns.encode() == data && dns.reachable(routes, gw) == dns,
+            dns.encode() == data.strip_prefix("local-forward\n").unwrap_or(data)
+                && dns.reachable(routes, gw) == dns,
             "无效 DNS 请求"
         );
+        dns.smart = smart;
         Ok(dns)
     }
     fn install(&self, name: &str) -> Result<DnsStore> {
@@ -122,6 +132,9 @@ impl Dns {
             !self.servers.is_empty() && self.selected() == *self,
             "DNS 模式或地址无效"
         );
+        self.register(name, 0)
+    }
+    fn register(&self, name: &str, port: u16) -> Result<DnsStore> {
         let name = CString::new(name)?;
         let servers: Vec<_> = self
             .servers
@@ -144,6 +157,7 @@ impl Dns {
                 name.as_ptr(),
                 ptrs(&servers).as_ptr(),
                 ptrs(&domains).as_ptr(),
+                port.into(),
             )
         };
         ensure!(!store.is_null(), "无法注册 macOS 系统 DNS");

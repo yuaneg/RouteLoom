@@ -1,0 +1,843 @@
+// One loopback listener for all opted-in tunnels. No DNS names are persisted.
+use super::*;
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, ResponseCode},
+    rr::{DNSClass, RData},
+};
+use socket2::{Domain, Socket, Type};
+use std::io::Read;
+use std::{
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar,
+    },
+    time::Instant,
+};
+
+struct Line {
+    name: String,
+    index: u32,
+    uid: u32,
+    ip: Ip,
+    gw: Ip,
+    routes: Vec<PushedRoute>,
+    dns: Dns,
+    repairs: Mutex<BTreeSet<Ip>>,
+}
+type Lines = Vec<Arc<Line>>;
+static LINES: Mutex<Lines> = Mutex::new(Vec::new());
+static CHANGE: Condvar = Condvar::new();
+fn index(name: &str) -> u32 {
+    let c = CString::new(name).unwrap();
+    unsafe { libc::if_nametoindex(c.as_ptr()) }
+}
+pub(super) struct Lease(Arc<Line>);
+impl Lease {
+    pub(super) fn new(
+        name: &str,
+        uid: u32,
+        ip: Ip,
+        gw: Ip,
+        routes: &[PushedRoute],
+        dns: &Dns,
+    ) -> Self {
+        let l = Arc::new(Line {
+            name: name.into(),
+            index: index(name),
+            uid,
+            ip,
+            gw,
+            routes: routes.to_vec(),
+            repairs: Mutex::default(),
+            dns: dns.clone(),
+        });
+        LINES.lock().unwrap().push(l.clone());
+        CHANGE.notify_one();
+        Self(l)
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        LINES.lock().unwrap().retain(|l| !Arc::ptr_eq(&self.0, l));
+        CHANGE.notify_one();
+    }
+}
+fn choose<'a>(lines: &'a Lines, host: &str) -> Option<&'a Line> {
+    // Longest suffix first. For ties keep the first active connection.
+    lines
+        .iter()
+        .filter_map(|l| {
+            let score = l
+                .dns
+                .domains
+                .iter()
+                .filter(|d| {
+                    host == d.as_str()
+                        || host
+                            .strip_suffix(d.as_str())
+                            .is_some_and(|s| s.ends_with('.'))
+                })
+                .map(String::len)
+                .max()
+                .or_else(|| l.dns.full.then_some(0))?;
+            Some((score, l.as_ref()))
+        })
+        .rev()
+        .max_by_key(|x| x.0)
+        .map(|x| x.1)
+}
+fn owner(lines: &Lines, ip: Ip) -> Option<&Line> {
+    lines
+        .iter()
+        .rev()
+        .filter_map(|l| {
+            Some((
+                l.routes
+                    .iter()
+                    .filter(|r| r.covers(ip))
+                    .map(|r| r.prefix)
+                    .max()?,
+                l.as_ref(),
+            ))
+        })
+        .max_by_key(|x| x.0)
+        .map(|x| x.1)
+}
+#[derive(Clone, PartialEq, Default)]
+struct Upstream {
+    #[cfg(test)]
+    port: Option<u16>,
+    index: u32,
+    servers: Vec<Ip>,
+}
+fn primary() -> Upstream {
+    extern "C" {
+        fn rl_primary_dns(out: *mut u8) -> u32;
+    }
+    let mut bytes = [[0u8; 4]; 3];
+    let index = unsafe { rl_primary_dns(bytes.as_mut_ptr().cast()) };
+    if index == 0 || guard::is_tun(index) {
+        return Upstream::default();
+    }
+    let servers = bytes
+        .into_iter()
+        .map(Ip::from)
+        .filter(|ip| {
+            !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+        })
+        .collect();
+    Upstream {
+        index,
+        servers,
+        ..Default::default()
+    }
+}
+const LIMIT: Duration = Duration::from_millis(1400);
+fn socket(kind: Type, interface: u32) -> Result<Socket> {
+    let s = Socket::new(Domain::IPV4, kind, None)?;
+    ensure!(interface != 0, "missing interface");
+    unsafe {
+        checked(libc::setsockopt(
+            s.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&interface as *const u32).cast(),
+            4,
+        ))?;
+    }
+    s.set_read_timeout(Some(LIMIT))?;
+    s.set_write_timeout(Some(LIMIT))?;
+    Ok(s)
+}
+fn read_frame(s: &mut TcpStream) -> Result<Vec<u8>> {
+    let start = Instant::now();
+    let mut size = [0; 2];
+    s.read_exact(&mut size)?;
+    let mut data = vec![0; u16::from_be_bytes(size) as usize];
+    let mut left = &mut data[..];
+    while !left.is_empty() {
+        s.set_read_timeout(Some(
+            LIMIT
+                .checked_sub(start.elapsed())
+                .context("DNS timeout")?
+                .max(Duration::from_millis(1)),
+        ))?;
+        let n = s.read(left)?;
+        ensure!(n != 0, "EOF");
+        left = &mut left[n..];
+    }
+    Ok(data)
+}
+fn write_frame(s: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+    s.write_all(&u16::try_from(bytes.len())?.to_be_bytes())?;
+    s.write_all(bytes)?;
+    Ok(())
+}
+fn exchange(
+    addr: SocketAddr,
+    interface: u32,
+    raw: &[u8],
+    q: &Message,
+    tcp: bool,
+) -> Result<(Vec<u8>, Message)> {
+    let mut request = raw.to_vec();
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut request[..2])
+        .map_err(|_| anyhow::anyhow!("random ID"))?;
+    let mut data = if tcp {
+        let sock = socket(Type::STREAM, interface)?;
+        sock.connect_timeout(&addr.into(), LIMIT)?;
+        let mut s = TcpStream::from(sock);
+        write_frame(&mut s, &request)?;
+        read_frame(&mut s)?
+    } else {
+        let s = UdpSocket::from(socket(Type::DGRAM, interface)?);
+        s.connect(addr)?;
+        s.send(&request)?;
+        let mut buf = vec![0; 65535];
+        let n = s.recv(&mut buf)?;
+        buf.truncate(n);
+        buf
+    };
+    let m = Message::from_vec(&data)?;
+    ensure!(
+        data[..2] == request[..2]
+            && m.metadata.message_type == MessageType::Response
+            && m.metadata.op_code == OpCode::Query
+            && m.queries == q.queries,
+        "DNS response mismatch"
+    );
+    data[..2].copy_from_slice(&raw[..2]);
+    Ok((data, m))
+}
+fn protect(lines: &Lines, m: &Message) -> Result<()> {
+    let mut targets = BTreeSet::new();
+    for answer in &m.answers {
+        if let RData::A(a) = &answer.data {
+            if owner(lines, a.0).is_some() {
+                targets.insert(a.0);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let rows = guard::snapshot()?;
+    for dst in targets.into_iter().take(16) {
+        let line = owner(lines, dst).unwrap();
+        let Some(&(block, via)) = rows
+            .iter()
+            .filter(|(r, _)| r.covers(dst))
+            .max_by_key(|(r, _)| r.prefix)
+        else {
+            continue;
+        };
+        // Already routed correctly, or not a competing TUN. Never replace an existing host route.
+        if via == line.index
+            || !guard::is_tun(via)
+            || block.prefix == 32
+            || lines.iter().any(|l| l.index == via)
+        {
+            continue;
+        }
+        let route = PushedRoute::host(dst);
+        validate_request(line.uid, line.ip, line.gw, &[route], &local_networks()?)?;
+        if index(&line.name) == line.index
+            && LINES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| std::ptr::eq(l.as_ref(), line))
+        {
+            // Bound route growth for the lifetime of a tunnel; never delete foreign routes.
+            let mut repaired = line.repairs.lock().unwrap();
+            if repaired.len() < 128
+                && !repaired.contains(&dst)
+                && add_business_route(&route, &line.name).is_ok()
+            {
+                repaired.insert(dst);
+            }
+        }
+    }
+    Ok(())
+}
+#[derive(Default)]
+struct Health {
+    failures: std::sync::atomic::AtomicUsize,
+}
+impl Health {
+    fn record(&self, success: bool) {
+        if success {
+            self.failures.store(0, Ordering::Release);
+        } else {
+            self.failures.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    fn degraded(&self) -> bool {
+        self.failures.load(Ordering::Acquire) >= 3
+    }
+}
+fn resolve(raw: &[u8], tcp: bool, base: &Upstream, health: &Health) -> Result<Vec<u8>> {
+    let q = Message::from_vec(raw)?;
+    ensure!(
+        q.metadata.message_type == MessageType::Query
+            && q.metadata.op_code == OpCode::Query
+            && q.queries.len() == 1
+            && q.queries[0].query_class() == DNSClass::IN
+            && q.signature.is_none(),
+        "invalid DNS request"
+    );
+    let host = q.queries[0]
+        .name()
+        .to_ascii()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let lines = LINES.lock().unwrap().clone();
+    let fail = || {
+        let mut m = Message::error_msg(q.metadata.id, OpCode::Query, ResponseCode::ServFail);
+        m.queries = q.queries.clone();
+        m.metadata.recursion_desired = q.metadata.recursion_desired;
+        m.metadata.recursion_available = true;
+        m.to_vec().map_err(anyhow::Error::from)
+    };
+    if lines.is_empty() {
+        return fail();
+    }
+    let selected = choose(&lines, &host);
+    let (servers, iface) = match selected {
+        Some(l) if index(&l.name) == l.index => (&l.dns.servers, l.index),
+        Some(_) => return fail(),
+        None => (&base.servers, base.index),
+    };
+    #[cfg(test)]
+    let port = base.port.unwrap_or(53);
+    #[cfg(not(test))]
+    let port = 53;
+    for &ip in servers {
+        if let Ok((bytes, m)) = exchange((ip, port).into(), iface, raw, &q, tcp) {
+            if m.metadata.response_code == ResponseCode::ServFail {
+                continue;
+            }
+            if selected.is_none() {
+                health.record(true);
+            }
+            if !same(&lines, &LINES.lock().unwrap()) {
+                return fail();
+            }
+            if !m.metadata.truncation && protect(&lines, &m).is_err() {
+                return fail();
+            }
+            return Ok(bytes);
+        }
+    }
+    if selected.is_none() {
+        health.record(false);
+    }
+    fail()
+}
+fn same(a: &Lines, b: &Lines) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+struct Server {
+    udp: Arc<UdpSocket>,
+    tcp: TcpListener,
+    alive: Arc<AtomicBool>,
+    health: Arc<Health>,
+    base: Upstream,
+}
+impl Server {
+    fn bind(base: Upstream) -> Result<Self> {
+        let udp = UdpSocket::bind((Ip::LOCALHOST, 0))?;
+        let tcp = TcpListener::bind(udp.local_addr()?)?;
+        tcp.set_nonblocking(true)?;
+        Ok(Self {
+            udp: Arc::new(udp),
+            tcp,
+            base,
+            health: Arc::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+        })
+    }
+    fn run(self, beat: Arc<Mutex<Instant>>) -> Result<()> {
+        let mut fds = [self.udp.as_raw_fd(), self.tcp.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let slots = Arc::new(());
+        while self.alive.load(Ordering::Acquire) {
+            *beat.lock().unwrap() = Instant::now();
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            for (i, fd) in fds.iter().enumerate() {
+                if fd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let health = self.health.clone();
+                let task: Box<dyn FnOnce() -> Result<()> + Send> = if i == 0 {
+                    let mut buf = vec![0; 8192];
+                    let (n, peer) = self.udp.recv_from(&mut buf)?;
+                    if n == buf.len() || !peer.ip().is_loopback() {
+                        continue;
+                    }
+                    buf.truncate(n);
+                    let udp = self.udp.clone();
+                    let base = self.base.clone();
+                    Box::new(move || {
+                        let reply = resolve(&buf, false, &base, &health)?;
+                        udp.send_to(&reply, peer)?;
+                        Ok(())
+                    })
+                } else {
+                    let (mut stream, peer) = match self.tcp.accept() {
+                        Ok(v) => v,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
+                    let base = self.base.clone();
+                    Box::new(move || {
+                        stream.set_read_timeout(Some(LIMIT))?;
+                        stream.set_write_timeout(Some(LIMIT))?;
+                        let reply = resolve(&read_frame(&mut stream)?, true, &base, &health)?;
+                        write_frame(&mut stream, &reply)
+                    })
+                };
+                if Arc::strong_count(&slots) > 32 {
+                    continue;
+                }
+                let slot = slots.clone();
+                thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    let _ = task();
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+struct Running {
+    _store: DnsStore,
+    alive: Arc<AtomicBool>,
+    health: Arc<Health>,
+    beat: Arc<Mutex<Instant>>,
+    worker: thread::JoinHandle<Result<()>>,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release)
+    }
+}
+fn stalled(beat: Instant) -> bool {
+    beat.elapsed() > Duration::from_secs(3)
+}
+fn registration(lines: &Lines, base: &Upstream) -> Option<Dns> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut domains: BTreeSet<_> = lines
+        .iter()
+        .flat_map(|l| l.dns.domains.iter().cloned())
+        .collect();
+    let full = !base.servers.is_empty() || lines.iter().any(|l| l.dns.full);
+    if full {
+        domains.insert(String::new());
+    }
+    if domains.is_empty() {
+        return None;
+    }
+    Some(Dns {
+        servers: vec![Ip::LOCALHOST],
+        domains: domains.into_iter().collect(),
+        ..Dns::default()
+    })
+}
+fn start(config: Dns, base: Upstream) -> Result<Running> {
+    let server = Server::bind(base)?;
+    let port = server.udp.local_addr()?.port();
+    let alive = server.alive.clone();
+    let health = server.health.clone();
+    let beat = Arc::new(Mutex::new(Instant::now()));
+    let clock = beat.clone();
+    let worker = thread::Builder::new().spawn(move || server.run(clock))?;
+    match config.register("forward", port) {
+        Ok(store) => Ok(Running {
+            _store: store,
+            health,
+            alive,
+            beat,
+            worker,
+        }),
+        Err(e) => {
+            alive.store(false, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+pub(super) fn supervise() {
+    let mut running: Option<Running> = None;
+    let mut prev = None;
+    let mut fallback = Vec::new();
+    let mut retry_at = Instant::now();
+    loop {
+        let mut lines = LINES.lock().unwrap();
+        while lines.is_empty() {
+            if running.take().is_some() {
+                network::rl_network_changed();
+            }
+            fallback.clear();
+            retry_at = Instant::now();
+            prev = None;
+            lines = CHANGE.wait(lines).unwrap();
+        }
+        let snapshot = lines.clone();
+        drop(lines);
+        if running.as_ref().is_some_and(|r| r.health.degraded()) {
+            retry_at = Instant::now() + Duration::from_secs(30);
+            drop(running.take());
+        }
+        let base = if Instant::now() < retry_at {
+            Upstream::default()
+        } else {
+            primary()
+        };
+        let desired = registration(&snapshot, &base).map(|cfg| (cfg, base));
+        if desired != prev
+            || desired.is_some()
+                && running
+                    .as_ref()
+                    .is_none_or(|r| r.worker.is_finished() || stalled(*r.beat.lock().unwrap()))
+        {
+            drop(running.take());
+            fallback.clear();
+            prev = desired.clone();
+            if let Some((config, base)) = desired {
+                running = start(config, base)
+                    .inspect_err(|e| eprintln!("智能 DNS 未启用：{e}"))
+                    .ok();
+                if running.is_none() {
+                    for l in &snapshot {
+                        if !l.dns.servers.is_empty() {
+                            if let Ok(store) = l.dns.install(&l.name) {
+                                fallback.push(store);
+                            }
+                        }
+                    }
+                }
+            }
+            network::rl_network_changed();
+        }
+        let lines = LINES.lock().unwrap();
+        if same(&snapshot, &lines) {
+            drop(CHANGE.wait_timeout(lines, Duration::from_secs(1)).unwrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn line(domain: &str, net: &str, full: bool) -> Arc<Line> {
+        Arc::new(Line {
+            name: "lo0".into(),
+            ip: Ip::LOCALHOST,
+            gw: Ip::LOCALHOST,
+            index: index("lo0"),
+            uid: 501,
+            routes: vec![PushedRoute::cidr(net).unwrap()],
+            repairs: Mutex::default(),
+            dns: Dns {
+                smart: true,
+                full,
+                domains: if full { vec![] } else { vec![domain.into()] },
+                servers: vec![Ip::LOCALHOST],
+            },
+        })
+    }
+    #[test]
+    fn multi_line() {
+        let a = line("corp.test", "10.0.0.0/8", false);
+        let b = line("dev.corp.test", "10.24.0.0/16", false);
+        let c = line("", "172.16.0.0/12", true);
+        let mut lines = vec![a.clone(), b.clone()];
+        let pick =
+            |v: &Lines, h: &str, l: &Arc<Line>| std::ptr::eq(choose(v, h).unwrap(), l.as_ref());
+        assert!(pick(&lines, "dev.corp.test", &b));
+        assert!(pick(&lines, "x.dev.corp.test", &b));
+        assert!(pick(&lines, "dev2.corp.test", &a));
+        assert!(choose(&lines, "notcorp.test").is_none());
+        assert!(std::ptr::eq(
+            owner(&lines, "10.24.2.3".parse().unwrap()).unwrap(),
+            b.as_ref()
+        ));
+        assert!(owner(&lines, "1.1.1.1".parse().unwrap()).is_none());
+        assert_eq!(
+            registration(&lines, &Upstream::default())
+                .unwrap()
+                .domains
+                .len(),
+            2
+        );
+        lines.insert(0, c.clone());
+        assert!(pick(&lines, "other.test", &c));
+        assert!(pick(&lines, "dev.corp.test", &b));
+        lines.pop();
+        assert!(pick(&lines, "x.dev.corp.test", &a));
+        lines.push(line("corp.test", "10.23.0.0/16", false));
+        assert!(pick(&lines, "corp.test", &a));
+        assert!(registration(&lines, &Upstream::default())
+            .unwrap()
+            .domains
+            .contains(&String::new()));
+    }
+    #[test]
+    fn wire_policy() -> Result<()> {
+        let mut d = Dns {
+            smart: true,
+            ..Dns::default()
+        };
+        let gw = "10.20.0.1".parse()?;
+        assert_eq!(Dns::decode(&d.encode(), &[], gw)?, d);
+        d.servers.push(gw);
+        d.domains.push("corp.test".into());
+        assert_eq!(Dns::decode(&d.encode(), &[], gw)?, d);
+        assert!(Dns::decode("local-forward\nlocal-forward\n", &[], gw).is_err());
+        assert!(Dns::decode(
+            "local-forward\ndhcp-option DNS 127.0.0.1\ndhcp-option DOMAIN corp.test\n",
+            &[],
+            gw
+        )
+        .is_err());
+        Ok(())
+    }
+    fn reply(raw: &[u8]) -> Vec<u8> {
+        let mut out = raw.to_vec();
+        out[2] = 0x81;
+        out[3] = 0x80;
+        out[7] = 1;
+        out.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 15, 0, 4, 192, 0, 2, 42]);
+        out
+    }
+    #[test]
+    fn loopback_forward_and_stop() -> Result<()> {
+        let udp = UdpSocket::bind((Ip::LOCALHOST, 0))?;
+        let port = udp.local_addr()?.port();
+        let tcp = TcpListener::bind(udp.local_addr()?)?;
+        let up = Upstream {
+            index: index("lo0"),
+            servers: vec![Ip::LOCALHOST],
+            port: Some(port),
+        };
+        let srv = Server::bind(up)?;
+        let addr = srv.udp.local_addr()?;
+        let alive = srv.alive.clone();
+        let worker = thread::spawn(move || srv.run(Arc::new(Mutex::new(Instant::now()))));
+        let l = line("corp.test", "10.0.0.0/8", false);
+        let lease = Lease::new("lo0", 501, l.ip, l.gw, &l.routes, &l.dns);
+        let mock = thread::spawn(move || -> Result<()> {
+            let mut buf = [0; 1024];
+            let (n, peer) = udp.recv_from(&mut buf)?;
+            udp.send_to(&reply(&buf[..n]), peer)?;
+            let (mut conn, _) = tcp.accept()?;
+            let req = read_frame(&mut conn)?;
+            write_frame(&mut conn, &reply(&req))
+        });
+        let raw=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03git\x04corp\x04test\x00\x00\x01\x00\x01";
+        let client = UdpSocket::bind((Ip::LOCALHOST, 0))?;
+        client.set_read_timeout(Some(Duration::from_secs(4)))?;
+        client.connect(addr)?;
+        client.send(raw)?;
+        let mut buf = [0; 1024];
+        let n = client.recv(&mut buf)?;
+        assert_eq!(&buf[..n], reply(raw));
+        let mut conn = TcpStream::connect(addr)?;
+        conn.set_read_timeout(Some(Duration::from_secs(4)))?;
+        write_frame(&mut conn, raw)?;
+        assert_eq!(read_frame(&mut conn)?, reply(raw));
+        mock.join().unwrap()?;
+        let bad = Lease::new(
+            "missing0",
+            501,
+            l.ip,
+            l.gw,
+            &[],
+            &Dns {
+                domains: vec!["git.corp.test".into()],
+                servers: vec![Ip::LOCALHOST],
+                ..Dns::default()
+            },
+        );
+        client.send(raw)?;
+        let n = client.recv(&mut buf)?;
+        assert_eq!(
+            Message::from_vec(&buf[..n])?.metadata.response_code,
+            ResponseCode::ServFail
+        );
+        drop(bad);
+        drop(lease);
+        client.send(raw)?;
+        let n = client.recv(&mut buf)?;
+        assert_eq!(
+            Message::from_vec(&buf[..n])?.metadata.response_code,
+            ResponseCode::ServFail
+        );
+        alive.store(false, Ordering::Release);
+        worker.join().unwrap()?;
+        Ok(())
+    }
+    #[test]
+    fn registration_and_health() {
+        let up = Upstream {
+            servers: vec![Ip::LOCALHOST],
+            index: index("lo0"),
+            ..Default::default()
+        };
+        assert!(registration(&vec![], &up).is_none());
+        let lines = vec![line("corp.test", "10.24.0.0/16", false)];
+        assert_eq!(
+            registration(&lines, &up).unwrap().domains,
+            ["", "corp.test"]
+        );
+        let h = Health::default();
+        for _ in 0..2 {
+            h.record(false);
+        }
+        assert!(!h.degraded());
+        h.record(false);
+        assert!(h.degraded());
+        h.record(true);
+        assert!(!h.degraded());
+        assert!(!stalled(Instant::now()));
+        assert!(stalled(Instant::now() - Duration::from_secs(4)));
+    }
+    #[test]
+    fn wrong_id_rejected() -> Result<()> {
+        let s = UdpSocket::bind((Ip::LOCALHOST, 0))?;
+        let addr = s.local_addr()?;
+        let mock = thread::spawn(move || -> Result<()> {
+            let mut buf = [0; 512];
+            let (n, peer) = s.recv_from(&mut buf)?;
+            let mut out = reply(&buf[..n]);
+            out[0] ^= 1;
+            s.send_to(&out, peer)?;
+            Ok(())
+        });
+        let raw=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03git\x04corp\x04test\x00\x00\x01\x00\x01";
+        assert!(exchange(addr, index("lo0"), raw, &Message::from_vec(raw)?, false).is_err());
+        mock.join().unwrap()?;
+        Ok(())
+    }
+    #[test]
+    fn primary_probe() {
+        let cfg = primary();
+        assert!(cfg.servers.iter().all(|ip| !ip.is_loopback()));
+        eprintln!(
+            "primary interface {} servers {}",
+            cfg.index,
+            cfg.servers.len()
+        );
+    }
+}
+
+// This test never registers a default resolver. Only the child owns the store.
+#[test]
+#[ignore = "requires administrator; temporarily registers only a unique .test resolver"]
+fn resolver_crash_cleanup() -> Result<()> {
+    let flag = "ROUTELOOM_SCOPED_CHILD";
+    if std::env::var_os(flag).is_some() {
+        let domain = format!("rl-{}.test", std::process::id());
+        let config = Dns {
+            domains: vec![domain],
+            servers: vec![Ip::LOCALHOST],
+            ..Dns::default()
+        };
+        let mock = UdpSocket::bind((Ip::LOCALHOST, 0))?;
+        let up = Upstream {
+            index: index("lo0"),
+            servers: vec![Ip::LOCALHOST],
+            port: Some(mock.local_addr()?.port()),
+        };
+        let _lease = Lease::new(
+            "lo0",
+            501,
+            Ip::LOCALHOST,
+            Ip::LOCALHOST,
+            &[],
+            &Dns::default(),
+        );
+        thread::spawn(move || -> Result<()> {
+            let mut buf = [0; 4096];
+            loop {
+                let (n, peer) = mock.recv_from(&mut buf)?;
+                let q = Message::from_vec(&buf[..n])?;
+                let mut m = Message::response(q.metadata.id, OpCode::Query);
+                m.metadata.recursion_available = true;
+                m.queries = q.queries;
+                if m.queries[0].query_type() == hickory_proto::rr::RecordType::A {
+                    m.add_answer(hickory_proto::rr::Record::from_rdata(
+                        m.queries[0].name().clone(),
+                        1,
+                        RData::A(hickory_proto::rr::rdata::A::new(192, 0, 2, 42)),
+                    ));
+                }
+                mock.send_to(&m.to_vec()?, peer)?;
+            }
+        });
+        let _active = start(config, up)?;
+        thread::sleep(Duration::from_secs(15));
+        return Ok(());
+    }
+    ensure!(unsafe { libc::geteuid() } == 0, "requires administrator");
+    let mut child = Command::new(env::current_exe()?)
+        .args(["--ignored", "--exact", "forward::resolver_crash_cleanup"])
+        .env(flag, "1")
+        .spawn()?;
+    let suffix = format!("rl-{}.test", child.id());
+    let wait = |present: bool| -> Result<()> {
+        for _ in 0..50 {
+            let out = Command::new("/usr/sbin/scutil").arg("--dns").output()?;
+            ensure!(out.status.success(), "scutil failed");
+            let text = String::from_utf8(out.stdout)?;
+            let block = text.split("resolver #").find(|s| {
+                s.lines().any(|l| {
+                    l.split_once(':')
+                        .is_some_and(|(k, v)| k.trim() == "domain" && v.trim() == suffix)
+                })
+            });
+            if block.is_some() == present {
+                if let Some(b) = block {
+                    ensure!(b.contains("127.0.0.1"), "missing loopback: {b}");
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        anyhow::bail!("resolver visibility did not become {present}")
+    };
+    let registered = wait(true).and_then(|_| -> Result<()> {
+        let out = Command::new("/usr/bin/dscacheutil")
+            .args(["-q", "host", "-a", "name", &format!("probe.{suffix}")])
+            .output()?;
+        ensure!(
+            String::from_utf8_lossy(&out.stdout).contains("192.0.2.42"),
+            "system query failed"
+        );
+        Ok(())
+    });
+    let killed = child.kill();
+    let _ = child.wait()?;
+    wait(false)?;
+    registered?;
+    killed?;
+    Ok(())
+}
