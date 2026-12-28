@@ -1,12 +1,12 @@
 <div align="center">
   <img src="assets/RouteLoom.png" alt="RouteLoom 两条交织的线路" width="128">
   <h1>RouteLoom · 免费开源的 macOS OpenVPN 客户端</h1>
-  <p>导入 .ovpn 文件，在 Mac 菜单栏一键连接。支持 TOTP 动态口令、自动重连和多条 VPN 同时在线。</p>
-  <p><a href="LICENSE">MIT 开源协议</a> · Apple Silicon · macOS 14 及以上</p>
-  <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-macOS-arm64.dmg">📦 下载 macOS 版（DMG）</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
+  <p>导入 .ovpn 文件，在 Mac 菜单栏一键连接。支持 TOTP 动态口令、多线路并发和智能 DNS 动态路由修复。</p>
+  <p><a href="LICENSE">MIT 开源协议</a> · Intel / Apple Silicon · macOS 14 及以上</p>
+  <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest">📦 下载 macOS 版（DMG）</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
 </div>
 
-RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` profile, connect from the menu bar, and automatically generate TOTP codes for two-factor authentication (2FA).
+RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` profile, connect from the menu bar, and automatically generate TOTP codes for two-factor authentication (2FA). Smart DNS checks IPv4 routes after resolving a hostname and can repair conflicts with other VPN tunnels.
 
 ## 用 RouteLoom 连接 OpenVPN
 
@@ -14,12 +14,26 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 - **自动生成 TOTP 动态验证码**。支持单独使用动态码，也支持「固定密码 + 动态码」。掉线重连时，如果当前验证码已用过，客户端会等到下一轮再提交。
 - **同时访问多个内网**。开发和测试 VPN 可以一起连。RouteLoom 按目标 IPv4 网段分流，未匹配的流量继续走原来的网络。
 
+## 智能 DNS 如何动态维护路由表？
+
+**连上另一个代理后，内网域名还能解析，网页却打不开？** 代理开启 TUN 模式后，可能把发往内网的流量引到了自己的虚拟网卡。RouteLoom 默认开启智能 DNS，在解析域名时检查返回的 IPv4 地址实际会走哪条线路。
+
+以开发 VPN 下发的 `10.80.0.0/16` 为例，访问 `git.corp.example` 时，智能 DNS 根据域名后缀选择 DNS 服务器，得到 `10.80.5.20`。接下来会发生什么，取决于 macOS 路由表。
+
+| 当前情况 | RouteLoom 的处理 |
+| --- | --- |
+| 目标 IP 已走开发 VPN | 沿用现有路由 |
+| 其他应用的 TUN 用更具体的网段抢走流量 | 尝试添加 `10.80.5.20/32`，只把这个 IP 指回开发 VPN |
+| 域名换了 IP，新地址在所有已授权网段之外 | 保留系统选路，不为它添加 VPN 路由 |
+
+浏览器拿到 IP 后，macOS 仍按路由表选择出口。修复只针对已授权的业务网段，不覆盖已有的单 IP 路由，也不抢占其他 RouteLoom 线路。每条隧道在一次连接期间最多补充 128 条 DNS 修复路由。[查看分流规则和排查示例](docs/routing.md#smart-dns)
+
 ## 安装与导入
 
 > **v2.0 独立安装** 🔐 首次打开时线路列表为空。不会读取或迁移 1.x 的配置、钥匙串、授权和路由记录。请重新导入原始配置并授权。旧版遗留的公网单主机规则不再生效。
 
-1. 准备 Apple Silicon Mac 和 macOS 14 或更高版本。首次启用网络助手仍需管理员授权。
-2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-arm64.dmg**。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
+1. 准备运行 macOS 14 或更高版本的 Intel 或 Apple Silicon Mac。首次启用网络助手仍需管理员授权。
+2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-universal.dmg**，两种芯片共用同一个安装包。若发布页只有 `arm64` 版，该版本仅适用于 Apple Silicon，Intel 用户可先[从源码构建](#从源码构建)。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
 3. 首次打开应用时，按 macOS 提示安装网络助手。每个 Mac 用户首次启用时需管理员确认一次。取消后仍能管理线路，下次连接会再次提示。请只导入可信来源的配置。
 4. 在菜单栏选择“导入线路”。只选一个可信的 `.ovpn` 或 `.conf` 文件。证书和密钥可以内嵌，也可以使用相对路径或绝对路径。外部文件导入时必须可读，单个最大 4 MiB，拒绝符号链接。
 5. 根据配置选择证书、静态密码或 TOTP，点击“导入并连接”。支持加密私钥、PKCS#12 和静态挑战 SCRV1。
@@ -237,11 +251,12 @@ END_ROUTELOOM
 
 ## 从源码构建
 
-安装 Xcode 命令行工具和当前稳定版 Rust。首次构建会下载并校验 OpenVPN、OpenSSL、LZO 和 LZ4 源码，编译需要几分钟。开发者可执行 `./build-engine.sh` 强制重建引擎。使用 Apple Silicon Mac 执行以下命令。
+安装 Xcode 命令行工具和当前稳定版 Rust。首次构建会下载并校验 OpenVPN、OpenSSL、LZO 和 LZ4 源码，编译需要几分钟。开发者可执行 `./build-engine.sh` 强制重建引擎。通用版会分别编译 Intel 和 Apple Silicon 的应用界面、网络助手和 OpenVPN 引擎，再用 `lipo` 合并。
 
 ```sh
 git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
 ./build-app.sh
 open RouteLoom.app

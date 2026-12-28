@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [下载应用](https://github.com/yuaneg/RouteLoom/releases/latest)
 
-从 v2.0.3 开始，推荐打开 **RouteLoom-macOS-arm64.dmg**，将 RouteLoom 拖到右侧的「应用程序」。ZIP 版包含相同的应用，二选一即可。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
+Intel 和 Apple Silicon Mac 均可打开 **RouteLoom-macOS-universal.dmg**，将 RouteLoom 拖到右侧的「应用程序」。ZIP 版包含相同的应用，二选一即可。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
 
 | 包内位置 | 用途 |
 | --- | --- |
@@ -34,7 +34,7 @@ otool -L "$app/Contents/MacOS/openvpn"
 
 ## 复现引擎构建
 
-可在 Release 附件或发布说明中的链接获取引擎源码。相同引擎版本可能共用一份源码包和对应的校验文件。`RouteLoom-engine-sources.tar.gz` 供开发者使用。当前构建使用上游引擎源码，无需网卡绑定补丁。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust。
+可在 Release 附件或发布说明中的链接获取引擎源码。相同引擎版本可能共用一份源码包和对应的校验文件。`RouteLoom-engine-sources.tar.gz` 供开发者使用。当前构建使用上游引擎源码，无需网卡绑定补丁。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust 的 aarch64-apple-darwin 和 x86_64-apple-darwin 两个目标。
 
 查看 [引擎构建脚本](../build-engine.sh)、[打包脚本](../build-app.sh) 和 [依赖检查](../tests/bundle-test.sh)。
 
