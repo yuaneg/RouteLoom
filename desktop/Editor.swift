@@ -56,6 +56,11 @@ struct Editor:View{
                                 : "仅为线路下发的域名启用智能 DNS，不接管普通查询。其他线路的全局设置仍可能生效。")
                                 .font(.caption).foregroundStyle(.secondary)
                             Divider()
+                            TextField("内网服务检测（可选，如 10.0.0.8:443）",text:Binding(
+                                get:{draft.value.healthTarget ?? ""},set:{draft.value.healthTarget=$0}))
+                            Text("留空仍会检测隧道。填写后每 10 秒通过本线路尝试一次 TCP 连接。服务连续失败只提示异常。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Divider()
                             SecureField(draft.value.keyCredential == nil ? "私钥或 PKCS#12 密码（可选）":"私钥密码（留空保留，换文件需重填）",text:$draft.keyPassword)
                             if draft.value.certOnly != true && draft.value.dynamic {
                                 SecureField(draft.value.prefixCredential == nil ? "验证码前的固定密码（可选）":"固定密码（留空保留）",text:$draft.prefix)

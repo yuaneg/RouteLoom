@@ -2,6 +2,7 @@
 // lifetime, the granted prefixes bound every repair. Never hold a utun here.
 use super::*;
 use guard::{active, host_conflict, repairs, Entry};
+use network::index;
 use std::sync::LazyLock;
 
 static MANAGER: LazyLock<Mutex<Manager>> = LazyLock::new(Mutex::default);
@@ -36,11 +37,6 @@ impl Grant {
         ensure!(self.live(), "线路已断开");
         add_business_route(&dst, &self.name)
     }
-}
-
-fn index(name: &str) -> u32 {
-    let label = CString::new(name).unwrap();
-    unsafe { libc::if_nametoindex(label.as_ptr()) }
 }
 
 // A token, not an interface number: macOS may reuse a utun name immediately.

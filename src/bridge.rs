@@ -104,6 +104,7 @@ struct Tunnel {
     gw: Ip,
     routes: Vec<PushedRoute>,
     dns: Dns,
+    stats: std::sync::mpsc::Receiver<u64>,
     path: Option<PathWatch>,
 }
 fn bridge(
@@ -119,6 +120,7 @@ fn bridge(
         gw,
         routes: pushed,
         dns: pushed_dns,
+        stats,
         mut path,
     } = tunnel;
     loop {
@@ -167,9 +169,9 @@ fn bridge(
             stamp = current;
             Ok(next.routes != plan)
         };
-        session.healthy = true;
+        session.established = true;
         let Some(network) = network else {
-            event("online", "无匹配路由");
+            event("noRoutes", "无匹配路由");
             while !stopped() && !changed()? {
                 ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
                 thread::sleep(Duration::from_millis(300))
@@ -182,8 +184,23 @@ fn bridge(
             control: lease,
             status,
         } = &network;
-        let report = |flags: u8| {
+        use health::Status;
+        let mut monitor = health::Monitor::new(name, ip, gw, profile.health_target, ips);
+        let report = |flags: u8, health: Status| {
             let mut message = format!("{name} · {} 条路由", ips.len());
+            let (kind, label, detail) = match health {
+                _ if ips.is_empty() => ("noRoutes", "无可用路由", "无匹配路由"),
+                Status::Checking(reason) => ("checking", "检测中", reason),
+                Status::Degraded(reason) | Status::Lost(reason) => ("degraded", "网络异常", reason),
+                Status::Online if flags & CONFLICT != 0 || flags & DNS_MASK == DNS_FAILED => {
+                    ("degraded", "网络异常", "")
+                }
+                Status::Online => ("online", "已连接", ""),
+            };
+            if !detail.is_empty() {
+                message.push_str(" · ");
+                message.push_str(detail);
+            }
             if flags & CONFLICT != 0 {
                 message.push_str(" · 部分路由冲突");
             }
@@ -199,15 +216,17 @@ fn bridge(
             if env::args().any(|a| a == "--events") {
                 println!(
                     "{}",
-                    serde_json::json!({"kind":"online","message":message,
+                    serde_json::json!({"kind":kind,"message":message,
                     "network":{"interface":name,"routes":ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     "servers":dns.servers,"domains":dns.domains,"full":dns.full}})
                 );
             } else {
-                println!("VPN 已连接 · {message}");
+                println!("VPN {label} · {message}");
             }
         };
-        report(*status);
+        let mut flags = *status;
+        let mut health = Status::Online;
+        report(flags, health);
         let mut fds = [s.as_raw_fd(), tun.as_raw_fd(), lease.as_raw_fd()].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -235,27 +254,33 @@ fn bridge(
                 use std::io::Read;
                 let mut status = [0];
                 (&*lease).read_exact(&mut status)?;
-                report(status[0]);
+                flags = status[0];
+                report(flags, health);
             }
             if fds[0].revents & 1 != 0 {
                 let n = from_vpn
                     .attempt(|| s.recv(&mut b))
                     .context("读取 OpenVPN 失败")?
                     .unwrap_or(0);
-                if n > 0 {
+                let mut record = |packet: &[u8]| {
+                    let now = Instant::now();
+                    monitor.received(packet, now);
                     if let Some(watch) = &mut path {
-                        watch.last_rx = Instant::now();
+                        watch.last_rx = now;
                     }
-                }
+                };
                 if profile.tun {
                     if n >= 20 && n <= b.len() - 4 && b[0] >> 4 == 4 && b[16..20] == ip.octets() {
+                        record(&b[..n]);
                         b.copy_within(..n, 4);
                         b[..4].copy_from_slice(&[0, 0, 0, 2]);
                         to_tun.write(tun, &b[..n + 4]).context("写入 utun 失败")?;
                     }
                 } else {
                     answer(s, ip, &b[..n])?;
-                    if n >= 34 && b[12..14] == [8, 0] && b[30..34] == ip.octets() {
+                    if n >= 34 && b[12..14] == [8, 0] && b[14] >> 4 == 4 && b[30..34] == ip.octets()
+                    {
+                        record(&b[14..n]);
                         b[10..14].copy_from_slice(&[0, 0, 0, 2]);
                         to_tun.write(tun, &b[10..n]).context("写入 utun 失败")?;
                     }
@@ -270,16 +295,35 @@ fn bridge(
                     .attempt(|| tun.recv(&mut b))
                     .context("读取 utun 失败")?
                     .unwrap_or(0);
-                if n >= 24 && b[..4] == [0, 0, 0, 2] && {
+                if n >= 24 && b[..4] == [0, 0, 0, 2] {
                     let dst = Ip::new(b[20], b[21], b[22], b[23]);
-                    ips.iter().any(|r| r.covers(dst)) || (dst == gw && dns.servers.contains(&gw))
-                } {
-                    if profile.tun {
-                        to_vpn.write(s, &b[4..n]).context("写入 OpenVPN 失败")?;
+                    let allowed = if dst == gw {
+                        monitor.echo_request(&b[4..n]) || dns.servers.contains(&gw)
                     } else {
-                        let frame = [&mac[..], &local(ip), &[8, 0], &b[4..n]].concat();
-                        to_vpn.write(s, &frame).context("写入 OpenVPN 失败")?;
+                        ips.iter().any(|r| r.covers(dst))
+                    };
+                    if allowed {
+                        if dst != gw {
+                            monitor.sent(Instant::now());
+                        }
+                        if profile.tun {
+                            to_vpn.write(s, &b[4..n]).context("写入 OpenVPN 失败")?;
+                        } else {
+                            let frame = [&mac[..], &local(ip), &[8, 0], &b[4..n]].concat();
+                            to_vpn.write(s, &frame).context("写入 OpenVPN 失败")?;
+                        }
                     }
+                }
+            }
+            if let Some(next) =
+                monitor.poll(child.id(), &stats, path.as_ref().is_some_and(|p| p.missing))
+            {
+                if let Status::Lost(reason) = next {
+                    anyhow::bail!("{reason}");
+                }
+                if next != health {
+                    health = next;
+                    report(flags, health);
                 }
             }
         }

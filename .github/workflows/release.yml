@@ -41,6 +41,7 @@ jobs:
           fi
           ./build-app.sh
           python3 tests/runtime-events.py
+          python3 tests/engine-health.py
           ./build-dmg.sh
           plutil -lint RouteLoom.app/Contents/Info.plist
           ditto -c -k --keepParent RouteLoom.app RouteLoom-macOS-universal.zip

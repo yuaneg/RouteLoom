@@ -215,6 +215,17 @@ fn select_remote(config: &str, attempt: usize) -> Result<String> {
             result.push('\n')
         }
     }
+    // OpenVPN pings are one-way. Keep NAT state alive, but don't let the
+    // implicit UDP receive timer disconnect a silent peer every 120 seconds.
+    // Explicit timers and subsequent server pushes retain precedence.
+    if option("keepalive").is_none() {
+        if option("ping").is_none() {
+            result.push_str("ping 10\n");
+        }
+        if option("ping-restart").is_none() && option("ping-exit").is_none() {
+            result.push_str("ping-restart 0\n");
+        }
+    }
     Ok(result)
 }
 #[test]
@@ -225,5 +236,19 @@ fn rotate_endpoints() -> Result<()> {
         assert_eq!(s.matches("remote ").count(), 1);
         assert!(s.contains(&format!("remote {host} ")));
     }
+    Ok(())
+}
+
+#[test]
+fn heartbeat_defaults_preserve_explicit_timers() -> Result<()> {
+    let select = |timers: &str| select_remote(&format!("client\nremote vpn.example\n{timers}"), 0);
+    assert!(select("")?.ends_with("ping 10\nping-restart 0\n"));
+    assert!(select("keepalive 15 90")?.ends_with("keepalive 15 90\n"));
+    assert!(select("ping 20\nping-restart 75")?.ends_with("ping 20\nping-restart 75\n"));
+    assert!(select("ping-restart 180")?.ends_with("ping-restart 180\nping 10\n"));
+    assert!(select("ping 0")?.ends_with("ping 0\nping-restart 0\n"));
+    assert!(
+        select("<ca>\nping 99\n</ca>\n# keepalive 10 60")?.ends_with("ping 10\nping-restart 0\n")
+    );
     Ok(())
 }

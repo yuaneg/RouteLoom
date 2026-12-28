@@ -9,6 +9,14 @@ import Security
             precondition((try? Profile.parseDomains(invalid)) == nil)
         }
         var shared=Profile()
+        let healthy = try Profile.parseHealthTarget(" 172.31.2.3:0443 ")
+        precondition(healthy == "172.31.2.3:443")
+        for invalid in ["172.32.0.1:443", "192.169.0.1:443", "10.2.4.6:0", "host:443", "10.1.2.3", "10.1.2.3:65536", "127.0.0.1:53"] {
+            precondition((try? Profile.parseHealthTarget(invalid)) == nil)
+        }
+        shared.healthTarget=healthy
+        let decoded = try JSONDecoder().decode(Profile.self, from:shared.payload())
+        precondition(decoded.healthTarget == healthy)
         shared.keyCredential="shared"
         precondition(Vault.retired(["shared","unused"], keeping:[shared]) == ["unused"])
         let eventJSON = #"{"kind":"online","message":"utun8","network":{"interface":"utun8","routes":["10.135.0.0/16","10.135.7.1"],"servers":["10.135.0.53"],"domains":["corp.test"],"full":false}}"#
@@ -19,6 +27,14 @@ import Security
         precondition(line.network?.match("10.135.7.1") == "10.135.7.1")
         precondition(line.network?.match("10.135.8.1") == "10.135.0.0/16")
         precondition(line.network?.match("10.136.8.1") == nil)
+        let since=line.since
+        for (kind, title) in [(EngineEvent.Kind.checking,"检测中"),(.degraded,"网络异常"),(.online,"已连接")] {
+            line.receive(EngineEvent(kind:kind,message:"detail",network:event.network))
+            precondition(line.state == title && line.since == since && line.network?.interface == "utun8")
+            precondition(line.details == "detail")
+        }
+        line.receive(EngineEvent(kind:.noRoutes,message:"无匹配路由",network:nil))
+        precondition(line.state == "无可用路由" && line.network == nil)
         line.receive(EngineEvent(kind:.retry, message:"retrying", network:nil))
         precondition(line.state == "等待重连" && line.network == nil && line.since == nil)
         let loopback = try NetworkDiagnosis.lookup("127.0.0.1")

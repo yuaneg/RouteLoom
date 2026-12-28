@@ -1,5 +1,26 @@
 use super::*;
+use socket2::{Domain, Socket, Type};
 use std::sync::{mpsc, OnceLock};
+
+pub(super) fn index(name: &str) -> u32 {
+    let c = CString::new(name).unwrap();
+    unsafe { libc::if_nametoindex(c.as_ptr()) }
+}
+
+pub(super) fn bound_socket(kind: Type, interface: u32) -> Result<Socket> {
+    let s = Socket::new(Domain::IPV4, kind, None)?;
+    ensure!(interface != 0, "missing interface");
+    unsafe {
+        checked(libc::setsockopt(
+            s.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&interface as *const u32).cast(),
+            4,
+        ))?;
+    }
+    Ok(s)
+}
 
 extern "C" {
     fn rl_watch_network() -> *mut libc::c_void;

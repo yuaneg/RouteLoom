@@ -28,7 +28,7 @@ struct LineNetwork: Decodable {
 
 struct EngineEvent: Decodable {
     enum Kind: String, Decodable {
-        case dial, otp, challenge, authorization, authenticated, online, retry, error
+        case dial, otp, challenge, authorization, authenticated, online, checking, degraded, noRoutes, retry, error
     }
     let kind: Kind
     let message: String
@@ -47,7 +47,9 @@ struct LineRuntime {
     mutating func receive(_ event: EngineEvent) {
         network = event.network
         details = ""
-        if event.kind != .online { since = nil }
+        let established = [.online, .checking, .degraded, .noRoutes].contains(event.kind)
+        since = established ? (since ?? Date()) : nil
+        if established { details = event.message }
         switch event.kind {
         case .dial: state = "正在连接"
         case .otp: state = "等待新验证码"
@@ -55,10 +57,10 @@ struct LineRuntime {
         case .authorization: state = "等待授权"
         case .authenticated: state = "配置网络"
         case .retry: state = "等待重连"; details = event.message
-        case .online:
-            state = "已连接"
-            since = since ?? Date()
-            details = event.message
+        case .online: state = "已连接"
+        case .checking: state = "检测中"
+        case .degraded: state = "网络异常"
+        case .noRoutes: state = "无可用路由"
         case .error:
             state = "连接中断"
             details = event.message

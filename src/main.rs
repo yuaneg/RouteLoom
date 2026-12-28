@@ -52,6 +52,7 @@ fn vector() {
     );
 }
 struct Profile {
+    health_target: Option<std::net::SocketAddrV4>,
     smart_dns: bool,
     inspect_all_dns: bool,
     proxy_domains: Option<Vec<String>>,
@@ -130,6 +131,7 @@ impl Profile {
             None
         };
         Ok(Self {
+            health_target: health::target(v["healthTarget"].as_str().unwrap_or_default())?,
             inspect_all_dns: v["inspectAllDNS"].as_bool().unwrap_or(false),
             smart_dns: v["smartDNS"].as_bool().unwrap_or(true),
             proxy_domains,
@@ -191,7 +193,7 @@ impl Profile {
 }
 #[derive(Default)]
 struct Session {
-    healthy: bool,
+    established: bool,
     path_lost: bool,
     previous: Option<(u64, String)>,
     cause: Cause,
@@ -202,31 +204,30 @@ fn stopped() -> bool {
     STOP.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn supervise(profile: &Profile, probe: bool) -> Result<()> {
-    if !probe && env::args().any(|s| s == "--desktop") {
+    let reconnect = !probe && env::args().any(|s| s == "--desktop");
+    if reconnect {
         ensure_helper()?;
     }
+    retry_loop(reconnect, |session| run(profile, probe, session))
+}
+fn retry_loop(reconnect: bool, mut attempt: impl FnMut(&mut Session) -> Result<()>) -> Result<()> {
     let mut session = Session::default();
     let mut delay = 3;
     while !stopped() {
         WAKE.store(false, std::sync::atomic::Ordering::Relaxed);
-        session.healthy = false;
+        session.established = false;
         session.path_lost = false;
         session.cause = Cause::Unknown;
-        match run(profile, probe, &mut session) {
+        match attempt(&mut session) {
             Ok(()) => return Ok(()),
-            Err(e)
-                if probe
-                    || !env::args().any(|s| s == "--desktop")
-                    || !session.cause.retry(session.healthy)
-                    || stopped() =>
-            {
+            Err(e) if !reconnect || !session.cause.retry(session.established) || stopped() => {
                 return Err(e)
             }
             Err(e) => {
                 if stopped() {
                     break;
                 }
-                if session.healthy {
+                if session.established {
                     delay = 3
                 }
                 if session.path_lost {
@@ -436,9 +437,13 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                         .join("Library/Application Support/RouteLoom/Pushed"),
                 )?;
                 let _ = done.send(());
+                let (stats_tx, stats) = std::sync::mpsc::channel();
                 tail = Some(thread::spawn(move || {
                     let mut cause = Cause::Unknown;
                     for line in logs.map_while(Result::ok) {
+                        if let Some(bytes) = health::authenticated_bytes(&line) {
+                            let _ = stats_tx.send(bytes);
+                        }
                         cause.observe(&line)
                     }
                     cause
@@ -452,6 +457,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                         gw: gw.context("未下发网关")?,
                         routes: pushed,
                         dns,
+                        stats,
                         path: remote.and_then(PathWatch::new),
                     },
                     &tap,
@@ -563,6 +569,7 @@ include!("desktop.rs");
 include!("routes.rs");
 mod forward;
 mod guard;
+mod health;
 mod manager;
 include!("transport.rs");
 include!("dns.rs");

@@ -15,7 +15,7 @@ import AppKit
         wakeObserver=NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)
             .receive(on:RunLoop.main).sink{[weak self] _ in
                 guard let self else{return}
-                for i in self.indices where self.lines[i].desired && self.lines[i].state=="等待重连" {
+                for i in self.indices where self.lines[i].desired && self.lines[i].state != "正在断开" {
                     try? self.lines[i].pipe?.fileHandleForWriting.write(contentsOf:Data("wake\n".utf8))
                 }
             }
@@ -39,6 +39,7 @@ import AppKit
     }
     func save(_ d:Draft,connect:Bool=false)throws{
         var p=d.value
+        p.healthTarget=try Profile.parseHealthTarget(p.healthTarget)
         if p.proxyBypass != false { p.proxyDomains=try Profile.parseDomains(d.domains) }
         let old=d.index.map{profiles[$0]}
         p.name=p.name.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -227,6 +228,8 @@ import AppKit
 extension VPN {
     func tint(_ i:Int)->NSColor {
         if lines[i].state=="已连接" { return .systemGreen }
+        if lines[i].state=="检测中" { return .systemYellow }
+        if lines[i].state=="等待重连" { return .systemBlue }
         return lines[i].desired ? .systemOrange : .systemGray
     }
 }
@@ -261,7 +264,7 @@ struct LineCard:View{
                 .buttonStyle(.plain)
                 .help(active ? "请先断开线路再编辑" : "编辑线路")
                 .accessibilityLabel("编辑线路 " + p.name)
-                Toggle(p.name,isOn:Binding(get:{vpn.lines[i].desired},set:{_ in vpn.toggle(i)})).toggleStyle(.switch).labelsHidden().tint(.green)
+                Toggle(p.name,isOn:Binding(get:{vpn.lines[i].desired},set:{_ in vpn.toggle(i)})).toggleStyle(.switch).labelsHidden().tint(color)
             }.disabled(vpn.lines[i].state=="正在断开")
             Divider()
             HStack(spacing:7){

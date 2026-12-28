@@ -45,6 +45,6 @@ with tempfile.TemporaryDirectory() as folder:
     # No routes and no DNS. No helper, physical interface, or actual tunnel required.
     check(root, ["PUSH_REPLY,ifconfig 10.219.218.7 10.219.218.1",
                  "Initialization Sequence Completed"],
-          ["dial", "authenticated", "online"], True, probe=False)
+          ["dial", "authenticated", "noRoutes"], True, probe=False)
     assert (cache / "sample").read_text() == ""
     print("Engine auth failure / probe / zero-route connection / shutdown PASS")

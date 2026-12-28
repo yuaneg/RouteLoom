@@ -4,7 +4,8 @@ use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, RData},
 };
-use socket2::{Domain, Socket, Type};
+use network::index;
+use socket2::{Socket, Type};
 use std::io::Read;
 use std::{
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
@@ -26,10 +27,6 @@ struct Line {
 type Lines = Vec<Arc<Line>>;
 static LINES: Mutex<Lines> = Mutex::new(Vec::new());
 static CHANGE: Condvar = Condvar::new();
-fn index(name: &str) -> u32 {
-    let c = CString::new(name).unwrap();
-    unsafe { libc::if_nametoindex(c.as_ptr()) }
-}
 pub(super) struct Lease(Arc<Line>);
 impl Lease {
     pub(super) fn status(&self) -> u8 {
@@ -128,17 +125,7 @@ fn primary() -> Upstream {
 }
 const LIMIT: Duration = Duration::from_millis(1400);
 fn socket(kind: Type, interface: u32) -> Result<Socket> {
-    let s = Socket::new(Domain::IPV4, kind, None)?;
-    ensure!(interface != 0, "missing interface");
-    unsafe {
-        checked(libc::setsockopt(
-            s.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_BOUND_IF,
-            (&interface as *const u32).cast(),
-            4,
-        ))?;
-    }
+    let s = network::bound_socket(kind, interface)?;
     s.set_read_timeout(Some(LIMIT))?;
     s.set_write_timeout(Some(LIMIT))?;
     Ok(s)

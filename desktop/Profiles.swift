@@ -9,6 +9,23 @@ struct Profile: Codable,Identifiable {
     var dynamic=false
     var certOnly:Bool?
     var smartDNS:Bool?
+    var healthTarget:String?
+    static func parseHealthTarget(_ value:String?) throws -> String? {
+        let text=(value ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        if text.isEmpty { return nil }
+        let parts=text.split(separator:":",omittingEmptySubsequences:false)
+        var addr=in_addr()
+        guard parts.count == 2, !text.contains("\0"), inet_pton(AF_INET,String(parts[0]),&addr) == 1,
+              parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+              let port=UInt16(parts[1]),port>0 else {
+            throw Failure("请填写内网 IPv4 和端口，如 10.0.0.8:443")
+        }
+        let ip=UInt32(bigEndian:addr.s_addr)
+        guard ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 else {
+            throw Failure("健康检测仅支持私有 IPv4 地址")
+        }
+        return "\(parts[0]):\(port)"
+    }
     // A missing field in an existing store denotes the original all-query policy.
     var inspectAllDNS:Bool? = false
     var smartDNSEnabled:Bool { smartDNS ?? true }
