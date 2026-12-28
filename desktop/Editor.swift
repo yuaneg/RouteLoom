@@ -36,7 +36,7 @@ struct Editor:View{
                             }.toggleStyle(.switch)
                             if draft.value.proxyBypass != false {
                                 TextField("额外域名（可选）",text:$draft.domains)
-                                Text("留空只使用线路下发的域名和生效路由。多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
+                                Text("留空默认使用 \(Profile.defaultProxyDomain)。填写其他域名将替换默认值，多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
                             Toggle(isOn:Binding(get:{draft.value.multiVPNEnabled},set:{ enabled in

@@ -47,6 +47,7 @@ import Security
         let fields=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
         precondition(fields["smartDNS"] as? Bool == true)
         precondition(fields["inspectAllDNS"] as? Bool == true && smart.proxyDomains == nil)
+        precondition(fields["proxyDomains"] as? [String] == ["*.300.cn"])
         precondition(fields["multiVPNDNS"] as? Bool == true)
         let auto=try JSONSerialization.jsonObject(with:smart.payload(preferMihomo:true)) as! [String:Any]
         let native=try JSONSerialization.jsonObject(with:smart.payload(preferMihomo:false)) as! [String:Any]
@@ -77,6 +78,26 @@ import Security
         migrated[0].proxyDomains=[]
         let again=try Profile.Store.decode(JSONEncoder().encode(Profile.Store(format:"RouteLoom/2",profiles:migrated)))
         precondition(again[0].proxyDomains == [])
+        func sentDomains(_ p:Profile)throws->[String]? {
+            let fields=try JSONSerialization.jsonObject(with:p.payload()) as! [String:Any]
+            return fields["proxyDomains"] as? [String]
+        }
+        let cleared=try sentDomains(again[0])
+        let customOnly=try sentDomains(again[1])
+        precondition(cleared == ["*.300.cn"] && customOnly == ["corp.example"])
+        var bypass=Profile()
+        bypass.proxyDomains=try Profile.parseDomains("  , ， ")
+        let blank=try sentDomains(bypass)
+        precondition(blank == ["*.300.cn"] && bypass.proxyDomains == [])
+        bypass.proxyBypass=false
+        let disabledBlank=try sentDomains(bypass)
+        bypass.proxyDomains=["corp.example"]
+        let disabledCustom=try sentDomains(bypass)
+        precondition(disabledBlank == nil && disabledCustom == nil)
+        bypass.proxyBypass=true
+        let restored=try sentDomains(bypass)
+        precondition(restored == ["corp.example"])
+        print("Proxy bypass default, clear, custom override and disable PASS")
         var disabled=Profile()
         disabled.smartDNS=false
         let items=[Profile(),disabled,smart]

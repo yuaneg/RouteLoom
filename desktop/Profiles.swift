@@ -40,8 +40,14 @@ struct Profile: Codable,Identifiable {
         }
         return domains
     }
+    static let defaultProxyDomain = "*.300.cn"
     var proxyBypass:Bool?
     var proxyDomains:[String]?
+    var effectiveProxyDomains:[String]? {
+        guard proxyBypass != false else { return nil }
+        guard let proxyDomains, !proxyDomains.isEmpty else { return [Self.defaultProxyDomain] }
+        return proxyDomains
+    }
     static func parseDomains(_ text:String)throws->[String] {
         var result=[String]()
         for raw in text.lowercased().split(whereSeparator:{$0.isWhitespace || $0=="," || $0=="，"}) {
@@ -77,9 +83,7 @@ struct Profile: Codable,Identifiable {
                 p.multiVPNDNS = p.multiVPNEnabled
                 if p.inspectAllDNS == nil {
                     p.inspectAllDNS = true
-                    if p.proxyBypass != false && (p.proxyDomains ?? []).isEmpty {
-                        p.proxyDomains = ["*.300.cn"]
-                    }
+                    if p.proxyBypass != false { p.proxyDomains = p.effectiveProxyDomains }
                 }
                 return p
             }
@@ -106,6 +110,7 @@ struct Profile: Codable,Identifiable {
     }
     func payload(preferMihomo:Bool=Profile.preferMihomoDNS)throws->Data{
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]
+        fields["proxyDomains"]=effectiveProxyDomains
         fields["smartDNS"]=smartDNSEnabled
         fields["multiVPNDNS"]=multiVPNEnabled
         fields["mihomoDNS"]=multiVPNEnabled && preferMihomo
