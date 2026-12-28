@@ -13,7 +13,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 - **导入即可连接**。应用已内置 OpenVPN，无需安装 Homebrew 或 Docker。请自备 VPN 配置和登录凭据，RouteLoom 不提供 VPN 服务。
 - **自动生成 TOTP 动态验证码**。支持单独使用动态码，也支持「固定密码 + 动态码」。掉线重连时，如果当前验证码已用过，客户端会等到下一轮再提交。
 - **检测隧道健康并自动重连**。空闲时仍会检查 OpenVPN 心跳和隧道网关。确认失联后只重拨受影响的线路，也可以单独监测常用内网服务。[检测和重连条件](#health)
-- **多 VPN 智能解析默认开启**。优先匹配 VPN 业务路由，包括 VPN 指定的公网 IP。其他地址按 macOS 路由匹配 DNS，支持与 Mihomo TUN 同时使用。[解析规则与专用域名](docs/routing.md#smart-dns)
+- **多 VPN 智能解析默认开启**。优先匹配 VPN 业务路由，包括 VPN 指定的公网 IP。识别到 Mihomo TUN 和 DNS 时，外网优先采用 Mihomo 的回答。[解析规则与专用域名](docs/routing.md#smart-dns)
 - **同时访问多个内网**。开发和测试 VPN 可以一起连。RouteLoom 按目标 IPv4 网段分流，未匹配的流量继续走原来的网络。
 
 ## 智能 DNS 如何动态维护路由表？
@@ -68,7 +68,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 **公司的 Git 域名解析出公网 IP，能走 VPN 吗？** 能。只要该地址命中 VPN 下发并生效的单主机路由，RouteLoom 就优先选择命中它的答案。地址看起来像公网 IP，也可以属于公司线路。
 
-**同时开着 Mihomo TUN 时会怎样？** 多 VPN 智能解析会把未指定归属的 IPv4 查询并行发给主网络和符合条件的虚拟网卡 DNS。若没有命中 VPN 业务路由，且目标走 Mihomo TUN，优先采用 Mihomo 自己解析的答案，让它能按域名选择直连或代理。关闭 Mihomo 后，RouteLoom 自动重新识别可用上游。[识别条件和共享 IP 限制](docs/routing.md#和-mihomo-tun-一起用)
+**同时开着 Mihomo TUN 时会怎样？** 识别到 Mihomo DNS 后，未指定归属的 IPv4 查询会并行发给参与解析的 VPN 和 Mihomo。命中 VPN 业务路由的答案优先，否则采用 Mihomo 的完整回答。Mihomo 超时或服务失败时才查询主网络 DNS。如果公司网站的真实 IP 只有主网络 DNS 知道，可能无法命中 VPN 路由。关闭 Mihomo 后自动恢复原有选路策略。[识别条件和共享 IP 限制](docs/routing.md#和-mihomo-tun-一起用)
 
 **哪些 DNS 能看到域名？** 未指定归属的域名可能同时发给主网络、VPN 和其他已识别的虚拟网卡 DNS。对敏感域名，在对应线路的「仅本线路解析」中填写 `corp.example`，其子域名也生效。该线路在线且共享转发器正常时，查询失败也不会转给其他线路或本机。代理例外列表和专用 DNS 域名分别设置。
 
