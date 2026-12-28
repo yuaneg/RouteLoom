@@ -68,7 +68,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 **公司的 Git 域名解析出公网 IP，能走 VPN 吗？** 能。只要该地址命中 VPN 下发并生效的单主机路由，RouteLoom 就优先选择命中它的答案。地址看起来像公网 IP，也可以属于公司线路。
 
-**同时开着 Mihomo TUN 时会怎样？** 菜单栏 →「设置」→「匹配虚拟网卡 DNS（含 Mihomo）」默认勾选。多 VPN 智能解析会把未指定归属的 IPv4 查询并行发给主网络和符合条件的虚拟网卡 DNS。若没有命中 VPN 业务路由，且目标走 Mihomo TUN，优先采用 Mihomo 自己解析的答案，让它能按域名选择直连或代理。关闭 Mihomo 后，RouteLoom 自动重新识别可用上游。手动更改菜单开关后，请重新连接所有使用多 VPN 智能解析的线路。[识别条件和共享 IP 限制](docs/routing.md#和-mihomo-tun-一起用)
+**同时开着 Mihomo TUN 时会怎样？** 多 VPN 智能解析会把未指定归属的 IPv4 查询并行发给主网络和符合条件的虚拟网卡 DNS。若没有命中 VPN 业务路由，且目标走 Mihomo TUN，优先采用 Mihomo 自己解析的答案，让它能按域名选择直连或代理。关闭 Mihomo 后，RouteLoom 自动重新识别可用上游。[识别条件和共享 IP 限制](docs/routing.md#和-mihomo-tun-一起用)
 
 **哪些 DNS 能看到域名？** 未指定归属的域名可能同时发给主网络、VPN 和其他已识别的虚拟网卡 DNS。对敏感域名，在对应线路的「仅本线路解析」中填写 `corp.example`，其子域名也生效。该线路在线且共享转发器正常时，查询失败也不会转给其他线路或本机。代理例外列表和专用 DNS 域名分别设置。
 

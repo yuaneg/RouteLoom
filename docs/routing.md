@@ -134,7 +134,7 @@ route -n get 192.0.2.10
 
 ## 和 Mihomo TUN 一起用
 
-菜单栏 →「设置」→「匹配虚拟网卡 DNS（含 Mihomo）」默认勾选。它作用于多 VPN 智能解析，手动更改后需重新连接所有相关线路。关闭后仍会比较主网络和参与的 RouteLoom 线路。
+开启多 VPN 智能解析的线路会自动匹配可用的虚拟网卡 DNS（含 Mihomo）。旧版中保存的关闭设置不再生效。
 
 - [虚拟网卡识别](../src/forward/interfaces.rs)约每 5 秒检查一次 `scutil --dns`。要求解析器明确绑定当前 utun、使用常规 IPv4 DNS 的 53 端口，并且没有限定域名。跳过回环地址、过期接口和已由 RouteLoom 管理的线路，不猜测虚拟网卡的 DNS 地址。
 - [Mihomo 识别](../src/forward/mihomo.rs)核对内核进程名称、运行用户、持有的 utun 和本机 DNS 监听端口。支持以 root 运行的已知 Mihomo、ClashX Meta 及部分 Verge 内核。要求同一进程持有活动隧道，并且在 53、1053、7874 中仅有一个端口同时提供 IPv4 UDP 和 TCP 监听。无法确认时跳过专门的回环入口。不会读取代理订阅、控制器密钥或修改 Mihomo 设置。

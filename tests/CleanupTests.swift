@@ -49,9 +49,7 @@ import Security
         precondition(fields["inspectAllDNS"] as? Bool == true && smart.proxyDomains == nil)
         precondition(fields["proxyDomains"] as? [String] == ["*.300.cn"])
         precondition(fields["multiVPNDNS"] as? Bool == true)
-        let auto=try JSONSerialization.jsonObject(with:smart.payload(preferMihomo:true)) as! [String:Any]
-        let native=try JSONSerialization.jsonObject(with:smart.payload(preferMihomo:false)) as! [String:Any]
-        precondition(auto["mihomoDNS"] as? Bool == true && native["mihomoDNS"] as? Bool == false)
+        precondition(fields["mihomoDNS"] as? Bool == true)
         precondition(fields["dnsOnlyDomains"] as? [String] == ["corp.example","internal.example"])
         precondition((try? Profile.parseDNSDomains("*.corp.example")) == nil)
         smart.multiVPNDNS=false
