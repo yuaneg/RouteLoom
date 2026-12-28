@@ -226,9 +226,12 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
         .map(|l| Target::Vpn(l.clone()))
         .collect();
     let base = query.base;
-    sources.extend(base.extra.tunnels.keys().copied().map(Target::Tunnel));
-    if !base.servers.is_empty() {
-        sources.push(Target::Native);
+    let proxy_mode = base.extra.mihomo.is_some();
+    if !proxy_mode {
+        sources.extend(base.extra.tunnels.keys().copied().map(Target::Tunnel));
+        if !base.servers.is_empty() {
+            sources.push(Target::Native);
+        }
     }
     if let Some(proxy) = base.extra.mihomo {
         sources.push(Target::Mihomo(proxy));
@@ -277,7 +280,9 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
                 }
                 return Some(answer);
             }
-            best = Some((score, source, answer));
+            if !proxy_mode || score.prefix > 0 {
+                best = Some((score, source, answer));
+            }
         } else {
             complete = false;
         }
@@ -292,6 +297,11 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
             return;
         };
         let score = rank(lines, source, &answer.1, &paths);
+        // In proxy mode only a routed VPN answer may replace Mihomo,
+        // including when Mihomo returns NXDOMAIN or an empty answer.
+        if proxy_mode && matches!(source, Source::Vpn(_)) && score.prefix == 0 {
+            return;
+        }
         if best
             .as_ref()
             .is_none_or(|(previous, _, _)| score > *previous)
@@ -339,6 +349,13 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
                 }
             }
         }
+    }
+    // Defer the native query until both the VPN and proxy paths fail.
+    // Never learn the fallback as a preference over a recovered proxy.
+    if proxy_mode && best.is_none() && !base.servers.is_empty() {
+        let answer = Target::Native.ask(query);
+        query.health.record(answer.is_some());
+        return answer;
     }
     if let Some(ok) = external {
         query.health.record(ok);
