@@ -16,10 +16,20 @@ impl Drop for DnsStore {
     }
 }
 
+fn valid_dns_domains(domains: &[String]) -> bool {
+    domains.len() <= 16
+        && domains
+            .iter()
+            .all(|d| valid_suffix(d) && d.to_ascii_lowercase() == *d)
+        && domains.iter().collect::<BTreeSet<_>>().len() == domains.len()
+}
+
 #[derive(Default, Debug, PartialEq, Clone)]
 struct Dns {
     smart: bool,
     enhanced: bool,
+    multi: bool,
+    only: Vec<String>,
     // RouteLoom never installs a default IP route. Automatic therefore uses
     // split DNS unless the server explicitly requests full DNS.
     full: bool,
@@ -77,11 +87,22 @@ impl Dns {
         }
     }
     fn selected(&self) -> Self {
-        if self.servers.is_empty() || (!self.full && self.domains.is_empty()) {
+        if self.multi && self.servers.is_empty() {
+            return Dns {
+                smart: self.smart,
+                enhanced: self.enhanced,
+                multi: true,
+                only: self.only.clone(),
+                ..Dns::default()
+            };
+        }
+        if self.servers.is_empty()
+            || (!self.full && self.domains.is_empty() && self.only.is_empty())
+        {
             return Self::default();
         }
         let mut dns = self.clone();
-        if dns.full {
+        if dns.full && !dns.multi {
             dns.domains.clear();
         }
         dns
@@ -98,14 +119,16 @@ impl Dns {
         dns.servers
             .retain(|&a| a == gw || routes.iter().any(|r| r.covers(a)));
         if dns.servers.is_empty() {
-            return Self::default();
+            return dns.selected();
         }
         dns
     }
     fn encode(&self) -> String {
         self.smart
             .then(|| {
-                if self.enhanced {
+                if self.multi {
+                    "local-forward-multi\n"
+                } else if self.enhanced {
                     "local-forward-all\n"
                 } else {
                     "local-forward\n"
@@ -113,6 +136,7 @@ impl Dns {
                 .to_owned()
             })
             .into_iter()
+            .chain(self.only.iter().map(|d| format!("local-domain {d}\n")))
             .chain(
                 self.servers
                     .iter()
@@ -127,19 +151,30 @@ impl Dns {
             .collect()
     }
     fn decode(data: &str, routes: &[PushedRoute], gw: Ip) -> Result<Self> {
-        let mut dns = Self::default();
-        for opt in data.lines() {
-            dns.parse(opt);
-        }
-        let enhanced = data.starts_with("local-forward-all\n");
-        let marker = if enhanced {
+        let mut dns = Self {
+            multi: data.starts_with("local-forward-multi\n"),
+            ..Self::default()
+        };
+        let enhanced = dns.multi || data.starts_with("local-forward-all\n");
+        let marker = if dns.multi {
+            "local-forward-multi\n"
+        } else if enhanced {
             "local-forward-all\n"
         } else {
             "local-forward\n"
         };
         let smart = data.starts_with(marker);
+        for opt in data.lines() {
+            if let Some(domain) = opt.strip_prefix("local-domain ") {
+                dns.only.push(domain.to_owned());
+            } else {
+                dns.parse(opt);
+            }
+        }
         ensure!(
             !(smart && !enhanced && dns.full)
+                && (dns.only.is_empty() || dns.multi)
+                && valid_dns_domains(&dns.only)
                 && dns.encode() == data.strip_prefix(marker).unwrap_or(data)
                 && dns.reachable(routes, gw) == dns,
             "无效 DNS 请求"
@@ -149,6 +184,17 @@ impl Dns {
         Ok(dns)
     }
     fn install(&self, name: &str) -> Result<DnsStore> {
+        if self.multi {
+            // If the shared listener fails, never register multiple competing
+            // default resolvers. Only explicit suffixes can safely fall back.
+            let mut scoped = self.clone();
+            scoped.domains.extend(self.only.iter().cloned());
+            ensure!(
+                !scoped.domains.is_empty() && !scoped.servers.is_empty(),
+                "无可独立注册的 DNS 域名"
+            );
+            return scoped.register(name, 0);
+        }
         ensure!(
             !self.servers.is_empty() && self.selected() == *self,
             "DNS 模式或地址无效"
@@ -306,5 +352,37 @@ fn smart_scope_and_full_dns_round_trip() -> Result<()> {
     assert_eq!(Dns::decode(&pushed.encode(), &[], gw)?, pushed);
     pushed.enhanced = false;
     assert!(Dns::decode(&pushed.encode(), &[], gw).is_err());
+    Ok(())
+}
+
+#[test]
+fn multi_dns_wire_scope_and_validation() -> Result<()> {
+    let gw = "10.92.0.1".parse()?;
+    let mut dns = Dns {
+        smart: true,
+        multi: true,
+        enhanced: true,
+        only: vec!["private.example".into()],
+        ..Dns::default()
+    };
+    dns.parse("dhcp-option DNS 10.92.0.1");
+    dns.parse("dhcp-option DOMAIN svc.example");
+    dns.parse("dhcp-option DNSMODE full");
+    assert_eq!(dns.reachable(&[], gw), dns);
+    assert_eq!(Dns::decode(&dns.encode(), &[], gw)?, dns);
+    for bad in [
+        "local-forward-multi\nlocal-domain *.corp.test\n",
+        "local-forward-multi\nlocal-domain bad..test\n",
+        "local-forward-multi\nlocal-domain corp.test\nlocal-domain corp.test\n",
+        "local-forward-all\nlocal-domain corp.test\n",
+        "local-forward-multi\ndhcp-option DNS 10.92.0.8\ndhcp-option DNSMODE full\n",
+    ] {
+        assert!(Dns::decode(bad, &[], gw).is_err());
+    }
+    dns.servers.clear();
+    let restricted = dns.reachable(&[], gw);
+    assert_eq!(restricted.only, ["private.example"]);
+    assert!(!restricted.full);
+    assert!(Dns::decode(&restricted.encode(), &[], gw).is_ok());
     Ok(())
 }

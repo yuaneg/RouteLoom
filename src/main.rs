@@ -55,6 +55,8 @@ struct Profile {
     health_target: Option<std::net::SocketAddrV4>,
     smart_dns: bool,
     inspect_all_dns: bool,
+    multi_dns: bool,
+    dns_only: Vec<String>,
     proxy_domains: Option<Vec<String>>,
     id: String,
     config: std::path::PathBuf,
@@ -130,10 +132,21 @@ impl Profile {
         } else {
             None
         };
+        let smart_dns = v["smartDNS"].as_bool().unwrap_or(true);
+        let inspect = v["inspectAllDNS"].as_bool();
+        let multi_dns = smart_dns && v["multiVPNDNS"].as_bool().unwrap_or(inspect != Some(false));
+        let dns_only: Vec<String> = if multi_dns && !v["dnsOnlyDomains"].is_null() {
+            serde_json::from_value(v["dnsOnlyDomains"].clone())?
+        } else {
+            vec![]
+        };
+        ensure!(valid_dns_domains(&dns_only), "专用 DNS 域名无效");
         Ok(Self {
+            multi_dns,
+            dns_only,
             health_target: health::target(v["healthTarget"].as_str().unwrap_or_default())?,
-            inspect_all_dns: v["inspectAllDNS"].as_bool().unwrap_or(false),
-            smart_dns: v["smartDNS"].as_bool().unwrap_or(true),
+            inspect_all_dns: multi_dns || inspect.unwrap_or(false),
+            smart_dns,
             proxy_domains,
             challenge,
             answers: None,
@@ -449,6 +462,8 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                     cause
                 }));
                 dns.apply_scope(profile.smart_dns, profile.inspect_all_dns);
+                dns.multi = profile.multi_dns;
+                dns.only.clone_from(&profile.dns_only);
                 dns.extend_routes(&mut pushed, ip.context("无 IP")?, gw.context("无网关")?);
                 bridge(
                     Tunnel {

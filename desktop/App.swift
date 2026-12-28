@@ -39,6 +39,7 @@ import AppKit
     }
     func save(_ d:Draft,connect:Bool=false)throws{
         var p=d.value
+        if p.multiVPNEnabled { p.dnsOnlyDomains=try Profile.parseDNSDomains(d.dnsDomains) }
         p.healthTarget=try Profile.parseHealthTarget(p.healthTarget)
         if p.proxyBypass != false { p.proxyDomains=try Profile.parseDomains(d.domains) }
         let old=d.index.map{profiles[$0]}

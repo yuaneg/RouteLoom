@@ -136,6 +136,7 @@ fn bridge(
         let mut dns = pushed_dns.reachable(&candidate.routes, gw);
         dns.smart = profile.smart_dns;
         dns.enhanced = profile.smart_dns && profile.inspect_all_dns;
+        dns.multi = profile.multi_dns;
         let (plan, network) = candidate.activate(|ips| {
             ensure!(!stopped(), "已停止");
             let network = if ips.is_empty() && dns.servers.is_empty() {
@@ -218,7 +219,7 @@ fn bridge(
                     "{}",
                     serde_json::json!({"kind":kind,"message":message,
                     "network":{"interface":name,"routes":ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    "servers":dns.servers,"domains":dns.domains,"full":dns.full}})
+                    "servers":dns.servers,"domains":dns.domains.iter().chain(&dns.only).collect::<Vec<_>>(),"full":dns.full}})
                 );
             } else {
                 println!("VPN {label} · {message}");

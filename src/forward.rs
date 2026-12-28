@@ -16,7 +16,12 @@ use std::{
     time::Instant,
 };
 
+mod multi;
+
 struct Line {
+    #[cfg(test)]
+    port: Option<u16>,
+    active: AtomicBool,
     name: String,
     index: u32,
     grant: u64,
@@ -34,6 +39,9 @@ impl Lease {
     }
     pub(super) fn new(name: &str, grant: u64, routes: &[PushedRoute], dns: &Dns) -> Self {
         let l = Arc::new(Line {
+            #[cfg(test)]
+            port: None,
+            active: true.into(),
             name: name.into(),
             index: index(name),
             grant,
@@ -48,50 +56,58 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        self.0.active.store(false, Ordering::Release);
         LINES.lock().unwrap().retain(|l| !Arc::ptr_eq(&self.0, l));
         CHANGE.notify_one();
     }
 }
+fn scope(line: &Line, host: &str) -> Option<(bool, usize)> {
+    // User restrictions precede server-supplied suffixes, even a more
+    // specific one from another tunnel. Match whole labels only.
+    let longest = |domains: &[String]| {
+        domains
+            .iter()
+            .filter(|d| {
+                host == d.as_str()
+                    || host
+                        .strip_suffix(d.as_str())
+                        .is_some_and(|s| s.ends_with('.'))
+            })
+            .map(String::len)
+            .max()
+    };
+    longest(&line.dns.only)
+        .map(|n| (true, n))
+        .or_else(|| longest(&line.dns.domains).map(|n| (false, n)))
+}
+
 fn choose<'a>(lines: &'a Lines, host: &str) -> Option<&'a Line> {
-    // Longest suffix first. For ties keep the first active connection.
     lines
         .iter()
-        .filter_map(|l| {
-            let score = l
-                .dns
-                .domains
-                .iter()
-                .filter(|d| {
-                    host == d.as_str()
-                        || host
-                            .strip_suffix(d.as_str())
-                            .is_some_and(|s| s.ends_with('.'))
-                })
-                .map(String::len)
-                .max()
-                .or_else(|| l.dns.full.then_some(0))?;
-            Some((score, l.as_ref()))
-        })
         .rev()
-        .max_by_key(|x| x.0)
-        .map(|x| x.1)
+        .filter_map(|l| scope(l, host).map(|s| (s, l.as_ref())))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, line)| line)
+        .or_else(|| lines.iter().find(|l| l.dns.full).map(AsRef::as_ref))
+}
+
+fn route(lines: &Lines, ip: Ip) -> Option<(u32, &Line)> {
+    lines
+        .iter()
+        .rev()
+        .filter_map(|l| {
+            let prefix = l
+                .routes
+                .iter()
+                .filter(|r| r.covers(ip))
+                .map(|r| r.prefix)
+                .max()?;
+            Some((prefix, l.as_ref()))
+        })
+        .max_by_key(|(prefix, _)| *prefix)
 }
 fn owner(lines: &Lines, ip: Ip) -> Option<&Line> {
-    lines
-        .iter()
-        .rev()
-        .filter_map(|l| {
-            Some((
-                l.routes
-                    .iter()
-                    .filter(|r| r.covers(ip))
-                    .map(|r| r.prefix)
-                    .max()?,
-                l.as_ref(),
-            ))
-        })
-        .max_by_key(|x| x.0)
-        .map(|x| x.1)
+    route(lines, ip).map(|(_, line)| line)
 }
 #[derive(Clone, PartialEq, Default)]
 struct Upstream {
@@ -124,10 +140,10 @@ fn primary() -> Upstream {
     }
 }
 const LIMIT: Duration = Duration::from_millis(1400);
-fn socket(kind: Type, interface: u32) -> Result<Socket> {
+fn socket(kind: Type, interface: u32, timeout: Duration) -> Result<Socket> {
     let s = network::bound_socket(kind, interface)?;
-    s.set_read_timeout(Some(LIMIT))?;
-    s.set_write_timeout(Some(LIMIT))?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
     Ok(s)
 }
 fn read_frame(s: &mut TcpStream) -> Result<Vec<u8>> {
@@ -160,18 +176,19 @@ fn exchange(
     raw: &[u8],
     q: &Message,
     tcp: bool,
+    timeout: Duration,
 ) -> Result<(Vec<u8>, Message)> {
     let mut request = raw.to_vec();
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut request[..2])
         .map_err(|_| anyhow::anyhow!("random ID"))?;
     let mut data = if tcp {
-        let sock = socket(Type::STREAM, interface)?;
-        sock.connect_timeout(&addr.into(), LIMIT)?;
+        let sock = socket(Type::STREAM, interface, timeout)?;
+        sock.connect_timeout(&addr.into(), timeout)?;
         let mut s = TcpStream::from(sock);
         write_frame(&mut s, &request)?;
         read_frame(&mut s)?
     } else {
-        let s = UdpSocket::from(socket(Type::DGRAM, interface)?);
+        let s = UdpSocket::from(socket(Type::DGRAM, interface, timeout)?);
         s.connect(addr)?;
         s.send(&request)?;
         let mut buf = vec![0; 65535];
@@ -191,26 +208,20 @@ fn exchange(
     Ok((data, m))
 }
 fn protect(lines: &Lines, m: &Message) -> Result<()> {
-    let mut targets = BTreeSet::new();
-    for answer in &m.answers {
-        if let RData::A(a) = &answer.data {
-            if owner(lines, a.0).is_some() {
-                targets.insert(a.0);
-            }
-        }
-    }
-    if targets.is_empty() {
+    if m.metadata.response_code != ResponseCode::NoError {
         return Ok(());
     }
+    let targets: BTreeSet<_> = multi::addresses(m).collect();
     let requests: Vec<_> = targets
         .into_iter()
-        .take(16)
         .filter_map(|ip| owner(lines, ip).map(|line| (line.grant, ip)))
+        .take(16)
         .collect();
     manager::protect(&requests)
 }
 #[derive(Default)]
 struct Health {
+    preferences: Mutex<multi::Preferences>,
     failures: std::sync::atomic::AtomicUsize,
 }
 impl Health {
@@ -225,7 +236,7 @@ impl Health {
         self.failures.load(Ordering::Acquire) >= 3
     }
 }
-fn resolve(raw: &[u8], tcp: bool, base: &Upstream, health: &Health) -> Result<Vec<u8>> {
+fn resolve(raw: &[u8], tcp: bool, base: &Upstream, health: &Arc<Health>) -> Result<Vec<u8>> {
     let q = Message::from_vec(raw)?;
     ensure!(
         q.metadata.message_type == MessageType::Query
@@ -251,45 +262,103 @@ fn resolve(raw: &[u8], tcp: bool, base: &Upstream, health: &Health) -> Result<Ve
     if lines.is_empty() {
         return fail();
     }
-    let selected = choose(&lines, &host);
-    let (servers, iface) = match selected {
-        Some(l) if index(&l.name) == l.index => (&l.dns.servers, l.index),
-        Some(_) => return fail(),
-        None => (&base.servers, base.index),
+    let query = Query {
+        raw,
+        tcp,
+        message: &q,
+        base,
+        health,
     };
-    #[cfg(test)]
-    let port = base.port.unwrap_or(53);
-    #[cfg(not(test))]
-    let port = 53;
-    for &ip in servers {
-        if let Ok((bytes, m)) = exchange((ip, port).into(), iface, raw, &q, tcp) {
-            if m.metadata.response_code == ResponseCode::ServFail {
-                continue;
-            }
-            if selected.is_none() {
-                health.record(true);
-            }
-            if !same(&lines, &LINES.lock().unwrap()) {
-                return fail();
-            }
-            if !m.metadata.truncation && protect(&lines, &m).is_err() {
-                return fail();
-            }
-            return Ok(bytes);
+    let Some((bytes, m)) = query.answer(&lines, &host) else {
+        return fail();
+    };
+    if !same(&lines, &LINES.lock().unwrap())
+        || (!m.metadata.truncation && protect(&lines, &m).is_err())
+    {
+        return fail();
+    }
+    Ok(bytes)
+}
+
+type Answer = (Vec<u8>, Message);
+
+struct Query<'a> {
+    raw: &'a [u8],
+    tcp: bool,
+    message: &'a Message,
+    base: &'a Upstream,
+    health: &'a Arc<Health>,
+}
+impl Query<'_> {
+    fn answer(&self, lines: &Lines, host: &str) -> Option<Answer> {
+        let selected = choose(lines, host);
+        if selected.is_some_and(|l| scope(l, host).is_none())
+            && lines.iter().any(|l| l.dns.multi && l.dns.full)
+        {
+            multi::resolve(self, lines, host)
+        } else {
+            self.lookup(selected, false)
         }
     }
-    if selected.is_none() {
-        health.record(false);
+
+    fn lookup(&self, line: Option<&Line>, compare: bool) -> Option<Answer> {
+        let (servers, iface) = match line {
+            Some(l) if index(&l.name) == l.index => (&l.dns.servers, l.index),
+            Some(_) => return None,
+            None => (&self.base.servers, self.base.index),
+        };
+        #[cfg(test)]
+        let port = line.and_then(|l| l.port).or(self.base.port).unwrap_or(53);
+        #[cfg(not(test))]
+        let port = 53;
+        if servers.is_empty() {
+            return None;
+        }
+        let timeout = if compare {
+            LIMIT / servers.len() as u32
+        } else {
+            LIMIT
+        };
+        for &ip in servers {
+            if line.is_some_and(|l| !l.active.load(Ordering::Acquire)) {
+                return None;
+            }
+            if let Ok((bytes, m)) = exchange(
+                (ip, port).into(),
+                iface,
+                self.raw,
+                self.message,
+                self.tcp,
+                timeout,
+            ) {
+                if m.metadata.response_code == ResponseCode::ServFail
+                    || (compare
+                        && !matches!(
+                            m.metadata.response_code,
+                            ResponseCode::NoError | ResponseCode::NXDomain
+                        ))
+                {
+                    continue;
+                }
+                if line.is_none() {
+                    self.health.record(true);
+                }
+                return Some((bytes, m));
+            }
+        }
+        if line.is_none() {
+            self.health.record(false);
+        }
+        None
     }
-    fail()
 }
 fn same(a: &Lines, b: &Lines) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 type Job = Box<dyn FnOnce() -> Result<()> + Send>;
 #[derive(Default)]
-struct Workers(Vec<std::sync::mpsc::SyncSender<Job>>);
-impl Workers {
+struct Workers<const MAX: usize>(Vec<std::sync::mpsc::SyncSender<Job>>);
+impl<const MAX: usize> Workers<MAX> {
     // Zero queue: no stale queries waiting behind a failed upstream. Reuse
     // idle workers and retire them after an idle period or listener shutdown.
     fn dispatch(&mut self, mut job: Job) -> Result<()> {
@@ -308,7 +377,7 @@ impl Workers {
                 }
             }
         }
-        if self.0.len() < 32 {
+        if self.0.len() < MAX {
             let (tx, rx) = sync_channel::<Job>(0);
             thread::Builder::new().spawn(move || {
                 let _ = job();
@@ -347,7 +416,7 @@ impl Server {
             events: libc::POLLIN,
             revents: 0,
         });
-        let mut workers = Workers::default();
+        let mut workers = Workers::<32>::default();
         while self.alive.load(Ordering::Acquire) {
             *beat.lock().unwrap() = Instant::now();
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
@@ -426,7 +495,7 @@ fn registration(lines: &Lines, base: &Upstream) -> Option<Dns> {
     }
     let mut domains: BTreeSet<_> = lines
         .iter()
-        .flat_map(|l| l.dns.domains.iter().cloned())
+        .flat_map(|l| l.dns.domains.iter().chain(&l.dns.only).cloned())
         .collect();
     let full = lines
         .iter()
@@ -523,7 +592,9 @@ pub(super) fn supervise() {
             }
         }
         for line in &snapshot {
-            let state = if running.is_some()
+            let state = if !line.dns.only.is_empty() && line.dns.servers.is_empty() {
+                DNS_FAILED
+            } else if running.is_some()
                 && (!line.dns.servers.is_empty()
                     || (line.dns.enhanced
                         && prev
@@ -550,8 +621,10 @@ pub(super) fn supervise() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn line(domain: &str, net: &str, full: bool) -> Arc<Line> {
+    pub(super) fn line(domain: &str, net: &str, full: bool) -> Arc<Line> {
         Arc::new(Line {
+            port: None,
+            active: true.into(),
             name: "lo0".into(),
             index: index("lo0"),
             grant: 1,
@@ -563,6 +636,7 @@ mod tests {
                 full,
                 domains: if full { vec![] } else { vec![domain.into()] },
                 servers: vec![Ip::LOCALHOST],
+                ..Dns::default()
             },
         })
     }
@@ -622,7 +696,7 @@ mod tests {
         .is_err());
         Ok(())
     }
-    fn reply(raw: &[u8]) -> Vec<u8> {
+    pub(super) fn reply(raw: &[u8]) -> Vec<u8> {
         let mut out = raw.to_vec();
         out[2] = 0x81;
         out[3] = 0x80;
@@ -749,7 +823,15 @@ mod tests {
             Ok(())
         });
         let raw=b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03git\x04corp\x04test\x00\x00\x01\x00\x01";
-        assert!(exchange(addr, index("lo0"), raw, &Message::from_vec(raw)?, false).is_err());
+        assert!(exchange(
+            addr,
+            index("lo0"),
+            raw,
+            &Message::from_vec(raw)?,
+            false,
+            LIMIT
+        )
+        .is_err());
         mock.join().unwrap()?;
         Ok(())
     }

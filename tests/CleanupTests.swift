@@ -43,17 +43,33 @@ import Security
         print("Network status / CIDR matching / loopback diagnosis PASS")
         var smart=Profile()
         smart.smartDNS=true
+        smart.dnsOnlyDomains=try Profile.parseDNSDomains("Corp.Example, internal.example.")
         let fields=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
         precondition(fields["smartDNS"] as? Bool == true)
-        precondition(fields["inspectAllDNS"] as? Bool == false && smart.proxyDomains == nil)
+        precondition(fields["inspectAllDNS"] as? Bool == true && smart.proxyDomains == nil)
+        precondition(fields["multiVPNDNS"] as? Bool == true)
+        precondition(fields["dnsOnlyDomains"] as? [String] == ["corp.example","internal.example"])
+        precondition((try? Profile.parseDNSDomains("*.corp.example")) == nil)
+        smart.multiVPNDNS=false
+        let off=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
+        precondition(off["multiVPNDNS"] as? Bool == false && off["dnsOnlyDomains"] == nil)
+        precondition(off["inspectAllDNS"] as? Bool == false)
         var legacy=Profile()
         legacy.inspectAllDNS=nil
+        legacy.multiVPNDNS=nil
         legacy.proxyDomains=[]
         var custom=legacy
         custom.proxyDomains=["corp.example"]
         let legacyData=try JSONEncoder().encode(Profile.Store(format:"RouteLoom/2", profiles:[legacy,custom]))
         var migrated=try Profile.Store.decode(legacyData)
         precondition(migrated[0].inspectAllDNS == true && migrated[0].proxyDomains == ["*.300.cn"])
+        precondition(migrated[0].multiVPNEnabled && migrated[1].multiVPNEnabled)
+        var split=legacy,system=legacy
+        split.inspectAllDNS=false
+        system.smartDNS=false
+        let previous=try Profile.Store.decode(JSONEncoder().encode(Profile.Store(format:"RouteLoom/2",profiles:[split,system,smart])))
+        precondition(previous.allSatisfy{ !$0.multiVPNEnabled })
+        print("Multi-VPN DNS default, restricted domains and saved preferences PASS")
         precondition(migrated[1].proxyDomains == ["corp.example"])
         migrated[0].proxyDomains=[]
         let again=try Profile.Store.decode(JSONEncoder().encode(Profile.Store(format:"RouteLoom/2",profiles:migrated)))

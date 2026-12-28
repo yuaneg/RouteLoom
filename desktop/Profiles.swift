@@ -29,6 +29,17 @@ struct Profile: Codable,Identifiable {
     // A missing field in an existing store denotes the original all-query policy.
     var inspectAllDNS:Bool? = false
     var smartDNSEnabled:Bool { smartDNS ?? true }
+    var multiVPNDNS:Bool? = true
+    var dnsOnlyDomains:[String]?
+    // Existing system and explicitly split profiles keep their narrower scope.
+    var multiVPNEnabled:Bool { smartDNSEnabled && (multiVPNDNS ?? (inspectAllDNS != false)) }
+    static func parseDNSDomains(_ text:String)throws->[String] {
+        let domains=try parseDomains(text)
+        guard domains.count<=16,!domains.contains(where:{$0.hasPrefix("*.")}) else {
+            throw Failure("最多填写 16 个专用域名，包含子域名，无需添加 *.")
+        }
+        return domains
+    }
     var proxyBypass:Bool?
     var proxyDomains:[String]?
     static func parseDomains(_ text:String)throws->[String] {
@@ -63,6 +74,7 @@ struct Profile: Codable,Identifiable {
             guard store.format=="RouteLoom/2" else{throw Failure("线路格式不受支持")}
             return store.profiles.map { saved in
                 var p = saved
+                p.multiVPNDNS = p.multiVPNEnabled
                 if p.inspectAllDNS == nil {
                     p.inspectAllDNS = true
                     if p.proxyBypass != false && (p.proxyDomains ?? []).isEmpty {
@@ -91,6 +103,9 @@ struct Profile: Codable,Identifiable {
     func payload()throws->Data{
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]
         fields["smartDNS"]=smartDNSEnabled
+        fields["multiVPNDNS"]=multiVPNEnabled
+        fields["inspectAllDNS"]=multiVPNEnabled || inspectAllDNS == true
+        if !multiVPNEnabled { fields.removeValue(forKey:"dnsOnlyDomains") }
         if let credential {fields["secret"]=try Vault.read(credential)}
         if let keyCredential {fields["keyPassword"]=try Vault.read(keyCredential)}
         if dynamic,let prefixCredential {fields["otpPrefix"]=try Vault.read(prefixCredential)}
@@ -122,10 +137,15 @@ enum Vault {
     @Published var keyPassword=""
     @Published var prefix=""
     @Published var domains:String
+    @Published var dnsDomains:String
     @Published var showAdvanced=false
     @Published var error=""
     let index:Int?
-    init(_ p:Profile,_ i:Int?){value=p;index=i;domains=p.proxyDomains?.joined(separator:", ") ?? ""}
+    init(_ p:Profile,_ i:Int?){
+        value=p;index=i
+        domains=p.proxyDomains?.joined(separator:", ") ?? ""
+        dnsDomains=p.dnsOnlyDomains?.joined(separator:", ") ?? ""
+    }
     func detectLogin(){
         guard let required=try? Importer.requiresAccount(value.path) else{return}
         value.certOnly = !required

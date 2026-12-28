@@ -88,7 +88,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     let mut size = [0; 2];
     s.read_exact(&mut size)?;
     let len = u16::from_be_bytes(size) as usize;
-    ensure!(len <= 5000, "DNS 配置过长");
+    ensure!(len <= 10000, "DNS 配置过长");
     let mut data = vec![0; len];
     s.read_exact(&mut data)?;
     let dns = Dns::decode(std::str::from_utf8(&data)?, &routes, gw)?;

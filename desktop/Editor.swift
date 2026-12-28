@@ -39,22 +39,36 @@ struct Editor:View{
                                 Text("留空只使用线路下发的域名和生效路由。多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
-                            Picker("DNS 处理方式", selection: Binding(get: {
-                                !draft.value.smartDNSEnabled ? 0 : (draft.value.inspectAllDNS == true ? 2 : 1)
-                            }, set: { mode in
-                                draft.value.smartDNS = mode != 0
-                                draft.value.inspectAllDNS = mode == 2
+                            Toggle(isOn:Binding(get:{draft.value.multiVPNEnabled},set:{ enabled in
+                                draft.value.multiVPNDNS=enabled
+                                if enabled { draft.value.smartDNS=true }
                             })) {
-                                Text("系统").tag(0)
-                                Text("智能分域").tag(1)
-                                Text("智能增强").tag(2)
-                            }.pickerStyle(.segmented)
-                            Text(!draft.value.smartDNSEnabled
-                                ? "使用 macOS 独立解析器，遵循线路下发的分域或全局 DNS 设置。"
-                                : draft.value.inspectAllDNS == true
-                                ? "普通查询也可能通过共享转发器，绕过代理或交给下发 full 的 VPN。"
-                                : "仅为线路下发的域名启用智能 DNS，不接管普通查询。其他线路的全局设置仍可能生效。")
-                                .font(.caption).foregroundStyle(.secondary)
+                                Label("多 VPN 智能解析",systemImage:"point.3.connected.trianglepath.dotted")
+                            }.toggleStyle(.switch)
+                            if draft.value.multiVPNEnabled {
+                                Text("按解析出的 IPv4 和线路路由选择结果，公网优先使用本机 DNS。首次查询未知域名时，本机和参与的 VPN 都可能收到该域名。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                TextField("仅本线路解析（可选，如 corp.example）",text:$draft.dnsDomains)
+                                Text("包含子域名，多个域名用逗号分隔。线路在线时生效。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Picker("DNS 处理方式", selection: Binding(get: {
+                                    !draft.value.smartDNSEnabled ? 0 : (draft.value.inspectAllDNS == true ? 2 : 1)
+                                }, set: { mode in
+                                    draft.value.smartDNS = mode != 0
+                                    draft.value.inspectAllDNS = mode == 2
+                                })) {
+                                    Text("系统").tag(0)
+                                    Text("智能分域").tag(1)
+                                    Text("智能增强").tag(2)
+                                }.pickerStyle(.segmented)
+                                Text(!draft.value.smartDNSEnabled
+                                    ? "使用 macOS 独立解析器，遵循线路下发的分域或全局 DNS 设置。"
+                                    : draft.value.inspectAllDNS == true
+                                    ? "普通查询也可能通过共享转发器，绕过代理或交给下发 full 的 VPN。"
+                                    : "仅为线路下发的域名启用智能 DNS，不接管普通查询。其他线路的全局设置仍可能生效。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                             Divider()
                             TextField("内网服务检测（可选，如 10.0.0.8:443）",text:Binding(
                                 get:{draft.value.healthTarget ?? ""},set:{draft.value.healthTarget=$0}))
