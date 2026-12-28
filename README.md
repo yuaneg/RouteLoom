@@ -295,6 +295,14 @@ END_ROUTELOOM
 
 ## 从源码构建
 
+### 自定义应用名称
+
+修改仓库根目录的 [config.json](config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
+
+应用标识、线路目录、钥匙串、网络助手和更新地址保持不变，改名后的应用共用原有配置。DMG 和 ZIP 下载文件名保持不变，方便沿用下载链接。
+
+### 构建步骤
+
 安装 Xcode 命令行工具和当前稳定版 Rust。首次构建会下载并校验 OpenVPN、OpenSSL、LZO 和 LZ4 源码，编译需要几分钟。开发者可执行 `./build-engine.sh` 强制重建引擎。通用版会分别编译 Intel 和 Apple Silicon 的应用界面、网络助手和 OpenVPN 引擎，再用 `lipo` 合并。
 
 ```sh
@@ -303,7 +311,7 @@ cd RouteLoom
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
 ./build-app.sh
-open RouteLoom.app
+open "$(python3 packaging/app_name.py).app"
 ```
 
 制作安装镜像需要 Python 3 和 venv。构建应用后运行 `./build-dmg.sh`，脚本会在临时虚拟环境中安装 dmgbuild，退出时清理该环境。

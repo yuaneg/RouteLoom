@@ -3,6 +3,11 @@ import SwiftUI
 import Security
 import UniformTypeIdentifiers
 
+enum AppIdentity {
+    static let name = Bundle.main.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String
+        ?? ProcessInfo.processInfo.processName
+}
+
 struct Profile: Codable,Identifiable {
     var id=UUID().uuidString
     var name="",path="",username=""

@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 bin="$1/Contents/MacOS"
+name=$(python3 "$(dirname "$0")/../packaging/app_name.py")
+test "$(basename "$1")" = "$name.app"
+for key in CFBundleName CFBundleDisplayName; do
+  test "$(plutil -extract "$key" raw "$1/Contents/Info.plist")" = "$name"
+done
 for exe in "$bin"/{RouteLoomUI,routeloom,openvpn}; do
   test -x "$exe"
 

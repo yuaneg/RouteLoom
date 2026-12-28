@@ -12,8 +12,10 @@ import subprocess
 import tempfile
 import time
 
+APP = Path(subprocess.check_output(["python3", "packaging/app_name.py"], text=True).strip() + ".app")
 
-ENGINE = Path("RouteLoom.app/Contents/MacOS/openvpn").resolve()
+
+ENGINE = (APP / "Contents/MacOS/openvpn").resolve()
 
 
 def identity(root, name):

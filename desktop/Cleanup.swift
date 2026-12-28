@@ -75,9 +75,9 @@ enum Cleanup {
         task.executableURL=URL(fileURLWithPath:"/usr/bin/osascript")
         task.arguments=["-e","""
         on run argv
-        do shell script "/bin/sh " & quoted form of (item 1 of argv) with prompt "移除本机所有用户共用的 RouteLoom 网络助手和授权记录。" with administrator privileges
+        do shell script "/bin/sh " & quoted form of (item 1 of argv) with prompt (item 2 of argv) with administrator privileges
         end run
-        ""","--",script.path]
+        ""","--",script.path,"移除本机所有用户共用的 \(AppIdentity.name) 网络助手和授权记录。"]
         try task.run()
         task.waitUntilExit()
         guard task.terminationStatus==0,!helperExists else{throw Failure("已取消或网络助手未完全移除，请检查系统服务。")}

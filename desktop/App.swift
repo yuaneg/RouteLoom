@@ -298,7 +298,7 @@ struct Panel:View{
                     HStack(spacing:10){
                         Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:56,height:56)
                         VStack(alignment:.leading,spacing:4){
-                            Text("RouteLoom").font(.system(size:23,weight:.bold,design:.rounded))
+                            Text(AppIdentity.name).lineLimit(1).minimumScaleFactor(0.65).font(.system(size:23,weight:.bold,design:.rounded))
                             Text(vpn.indices.isEmpty ? "OpenVPN" : "已连接 \(vpn.count) / \(vpn.indices.count) 条线路")
                                 .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                         }
@@ -351,7 +351,7 @@ struct Panel:View{
     var panel:NSWindow!
     var cleaning=false
     static func menuIcon(connected:Bool)->NSImage? {
-        guard let symbol=NSImage(systemSymbolName:"point.3.connected.trianglepath.dotted",accessibilityDescription:"RouteLoom") else{return nil}
+        guard let symbol=NSImage(systemSymbolName:"point.3.connected.trianglepath.dotted",accessibilityDescription:AppIdentity.name) else{return nil}
         guard connected else{return symbol}
         let green=symbol.withSymbolConfiguration(.init(paletteColors:[.systemGreen]))
         green?.isTemplate=false
@@ -373,7 +373,7 @@ struct Panel:View{
         item.isVisible=true
         item.button?.image=Self.menuIcon(connected:false)
         if item.button?.image == nil {item.button?.title="V"}
-        item.button?.toolTip="RouteLoom"
+        item.button?.toolTip=AppIdentity.name
         let menu=NSMenu()
         menu.delegate=self
         item.menu=menu
@@ -381,7 +381,7 @@ struct Panel:View{
         observer=vpn.$lines.receive(on:RunLoop.main).sink{[weak self] _ in
             guard let self else{return}
             self.item.button?.image=Self.menuIcon(connected:self.vpn.count>0)
-            self.item.button?.toolTip="RouteLoom · 已连接 \(self.vpn.count) / \(self.vpn.indices.count)"
+            self.item.button?.toolTip="\(AppIdentity.name) · 已连接 \(self.vpn.count) / \(self.vpn.indices.count)"
             for entry in menu.items where entry.action == #selector(Delegate.change(_:)) && self.vpn.indices.contains(entry.tag){
                 self.updateLine(entry,entry.tag)
             }
@@ -389,7 +389,7 @@ struct Panel:View{
         let host=NSHostingController(rootView:Panel(vpn:vpn))
         host.sizingOptions=[.minSize,.maxSize,.preferredContentSize]
         panel=NSWindow(contentViewController:host)
-        panel.title="RouteLoom"
+        panel.title=AppIdentity.name
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent=true
         panel.styleMask=[.titled,.closable,.fullSizeContentView]
@@ -472,7 +472,7 @@ struct Panel:View{
             add("全部断开","power",#selector(disconnect)).isEnabled=vpn.indices.contains{vpn.lines[$0].desired}
         }
         if !vpn.indices.isEmpty {menu.addItem(.separator())}
-        add("打开 RouteLoom","macwindow",#selector(showPanel))
+        add("打开 \(AppIdentity.name)","macwindow",#selector(showPanel))
         add(diagnosing ? "正在诊断…" : "网络诊断…","network",#selector(diagnose)).isEnabled = !diagnosing
         add("导入线路…","plus.circle",#selector(importProfile)).isEnabled=vpn.draft==nil
         let settings=add("设置","gearshape",#selector(credentials))
@@ -480,7 +480,7 @@ struct Panel:View{
         settings.submenu=settingsMenu()
         settings.isEnabled=vpn.draft==nil && !cleaning && installing==nil
         menu.addItem(.separator())
-        add("退出 RouteLoom","rectangle.portrait.and.arrow.right",#selector(quit)).keyEquivalent="q"
+        add("退出 \(AppIdentity.name)","rectangle.portrait.and.arrow.right",#selector(quit)).keyEquivalent="q"
     }
     var diagnosing = false
     private var checkingRelease = false

@@ -104,7 +104,7 @@ fn ensure_helper() -> Result<()> {
             .parent()
             .context("安装路径无效")?
             .join("../Resources/install.sh");
-        ensure!(installer.is_file(), "请从 RouteLoom.app 安装网络助手");
+        ensure!(installer.is_file(), "请从应用程序包安装网络助手");
         event("authorization","等待系统授权");
         let status = Command::new("/usr/bin/osascript")
             .args(["-e", INSTALL_SCRIPT, "--"])
@@ -116,7 +116,7 @@ fn ensure_helper() -> Result<()> {
     Ok(())
 }
 const INSTALL_SCRIPT: &str = r#"on run argv
-do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "RouteLoom 需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的路由、临时 DNS 和系统代理例外。日常连接无需再次授权。" with administrator privileges
+do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with prompt "此应用需要安装或更新网络助手，允许当前用户连接 VPN 并配置下发的路由、临时 DNS 和系统代理例外。日常连接无需再次授权。" with administrator privileges
 end run"#;
 
 #[test]

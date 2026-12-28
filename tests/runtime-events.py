@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import tempfile
 
+APP = Path(subprocess.check_output(["python3", "packaging/app_name.py"], text=True).strip() + ".app")
+
 
 def check(root, lines, kinds, success, probe=True):
     engine = root / "openvpn"
@@ -34,7 +36,7 @@ def check(root, lines, kinds, success, probe=True):
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder).resolve()
-    shutil.copy2("RouteLoom.app/Contents/MacOS/routeloom", root)
+    shutil.copy2(APP / "Contents/MacOS/routeloom", root)
     (root / "client.ovpn").write_text("client\ndev tun\nremote 127.0.0.1 1194\n")
     store = root / "Library/Application Support/RouteLoom"
     cache = store / "Pushed"

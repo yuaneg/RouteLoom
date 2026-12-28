@@ -288,7 +288,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
     let engine = env::current_exe()?.with_file_name("openvpn");
     ensure!(
         engine.is_file(),
-        "缺少内置 OpenVPN，请重新安装完整的 RouteLoom.app"
+        "缺少内置 OpenVPN，请重新安装完整的应用程序"
     );
     let mut cmd = Command::new(engine);
     cmd.current_dir(profile.config.parent().context("缺少配置目录")?)
@@ -576,7 +576,7 @@ fn start_app() -> Result<()> {
         });
         parsed
     } else {
-        anyhow::bail!("请从 RouteLoom 应用启动线路")
+        anyhow::bail!("请从桌面应用启动线路")
     };
     supervise(&profile, probe)
 }

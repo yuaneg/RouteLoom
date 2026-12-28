@@ -11,7 +11,7 @@ extension Delegate {
         for (title,icon,action) in [
             ("凭据管理","key",#selector(credentials)),
             ("网络助手管理","shield.lefthalf.filled",#selector(networkSettings)),
-            ("卸载 RouteLoom…","trash",#selector(uninstallApp))] {
+            ("卸载 \(AppIdentity.name)…","trash",#selector(uninstallApp))] {
             if icon=="trash"{menu.addItem(.separator())}
             let entry=menu.addItem(withTitle:title,action:action,keyEquivalent:"")
             entry.image=NSImage(systemSymbolName:icon,accessibilityDescription:nil)
@@ -143,9 +143,9 @@ extension Delegate {
     @objc func uninstallApp(){
         showPanel()
         let a=NSAlert()
-        a.messageText="卸载 RouteLoom"
+        a.messageText="卸载 \(AppIdentity.name)"
         a.informativeText="请选择要同时清理的内容。应用将移到废纸篓。用户数据清理仅限当前账号，外部原件不会删除。"
-        let choices=["线路配置、证书和私钥副本","钥匙串中的所有 RouteLoom 密码与密钥","路由缓存、TOTP 周期记录和偏好设置","网络助手和授权记录（本机所有用户）"]
+        let choices=["线路配置、证书和私钥副本","钥匙串中的所有 \(AppIdentity.name) 密码与密钥","路由缓存、TOTP 周期记录和偏好设置","网络助手和授权记录（本机所有用户）"]
         let stack=NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -187,7 +187,7 @@ extension Delegate {
                 }
             }
             do{try FileManager.default.trashItem(at:Bundle.main.bundleURL,resultingItemURL:nil)}
-            catch{self.message("请手动移除应用","所选清理已完成，请退出后在访达中将 RouteLoom.app 移到废纸篓。")}
+            catch{self.message("请手动移除应用","所选清理已完成，请退出后在访达中将 \(Bundle.main.bundleURL.lastPathComponent) 移到废纸篓。")}
             NSApp.terminate(nil)
         }
     }
