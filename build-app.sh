@@ -23,7 +23,7 @@ mkdir -p "$app/Resources/Licenses"
 cp target/engine/licenses/* "$app/Resources/Licenses/"
 cp LICENSE "$app/Resources/Licenses/RouteLoom.txt"
 for cpu in arm64 x86_64; do
-  swiftc -target "${cpu}-apple-macos14.0" -parse-as-library -O desktop/App.swift desktop/Updates.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "target/RouteLoomUI-$cpu"
+  swiftc -target "${cpu}-apple-macos14.0" -parse-as-library -O desktop/App.swift desktop/NetworkStatus.swift desktop/Updates.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "target/RouteLoomUI-$cpu"
 done
 lipo -create target/RouteLoomUI-{arm64,x86_64} -output "$app/MacOS/RouteLoomUI"
 codesign --force --deep --sign - RouteLoom.app

@@ -8,10 +8,40 @@ import Security
         for invalid in ["*","*.com","bad..example","https://corp.example","192.168.0.1"]{
             precondition((try? Profile.parseDomains(invalid)) == nil)
         }
+        var shared=Profile()
+        shared.keyCredential="shared"
+        precondition(Vault.retired(["shared","unused"], keeping:[shared]) == ["unused"])
+        let eventJSON = #"{"kind":"online","message":"utun8","network":{"interface":"utun8","routes":["10.135.0.0/16","10.135.7.1"],"servers":["10.135.0.53"],"domains":["corp.test"],"full":false}}"#
+        let event = try JSONDecoder().decode(EngineEvent.self, from:Data(eventJSON.utf8))
+        var line = LineRuntime()
+        line.receive(event)
+        precondition(line.state == "已连接" && line.since != nil)
+        precondition(line.network?.match("10.135.7.1") == "10.135.7.1")
+        precondition(line.network?.match("10.135.8.1") == "10.135.0.0/16")
+        precondition(line.network?.match("10.136.8.1") == nil)
+        line.receive(EngineEvent(kind:.retry, message:"retrying", network:nil))
+        precondition(line.state == "等待重连" && line.network == nil && line.since == nil)
+        let loopback = try NetworkDiagnosis.lookup("127.0.0.1")
+        precondition(loopback.first?.interface == "lo0")
+        precondition((try? NetworkDiagnosis.lookup("https://corp.example")) == nil)
+        print("Network status / CIDR matching / loopback diagnosis PASS")
         var smart=Profile()
         smart.smartDNS=true
         let fields=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
         precondition(fields["smartDNS"] as? Bool == true)
+        precondition(fields["inspectAllDNS"] as? Bool == false && smart.proxyDomains == nil)
+        var legacy=Profile()
+        legacy.inspectAllDNS=nil
+        legacy.proxyDomains=[]
+        var custom=legacy
+        custom.proxyDomains=["corp.example"]
+        let legacyData=try JSONEncoder().encode(Profile.Store(format:"RouteLoom/2", profiles:[legacy,custom]))
+        var migrated=try Profile.Store.decode(legacyData)
+        precondition(migrated[0].inspectAllDNS == true && migrated[0].proxyDomains == ["*.300.cn"])
+        precondition(migrated[1].proxyDomains == ["corp.example"])
+        migrated[0].proxyDomains=[]
+        let again=try Profile.Store.decode(JSONEncoder().encode(Profile.Store(format:"RouteLoom/2",profiles:migrated)))
+        precondition(again[0].proxyDomains == [])
         var disabled=Profile()
         disabled.smartDNS=false
         let items=[Profile(),disabled,smart]

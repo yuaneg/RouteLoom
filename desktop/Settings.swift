@@ -35,6 +35,13 @@ extension Delegate {
     @objc func credentials(){
         showPanel()
         let indices=vpn.indices
+        if vpn.failure.isEmpty && !Vault.pending.isEmpty &&
+            confirm("重试清理旧凭据？","仅重试先前未完成的删除，保留当前线路仍引用的凭据。","重试清理") {
+            do {
+                try Vault.retire(Vault.pending,keeping:indices.map{vpn.profiles[$0]})
+                Vault.pending=[]
+            } catch { message("清理未完成",error.localizedDescription) }
+        }
         let a=NSAlert()
         a.messageText="凭据管理"
         a.informativeText="仅显示凭据类型，不读取密码。编辑或清除前请先断开对应线路。外部文件和证书副本不会被清除。"
@@ -59,7 +66,7 @@ extension Delegate {
         guard result == .alertSecondButtonReturn || result == .alertThirdButtonReturn,
               indices.indices.contains(picker.indexOfSelectedItem) else{return}
         let i=indices[picker.indexOfSelectedItem]
-        guard vpn.indices.contains(i),vpn.jobs[i]==nil,!vpn.desired[i] else{
+        guard vpn.indices.contains(i),vpn.lines[i].job==nil,!vpn.lines[i].desired else{
             message("线路仍在运行","请先断开这条线路。");return
         }
         if result == .alertSecondButtonReturn {vpn.edit(i);return}
@@ -67,14 +74,15 @@ extension Delegate {
         guard !p.savedKeys.isEmpty else{message("没有已保存的钥匙串凭据","外部账号文件、TOTP 文件和证书不在清除范围内。");return}
         guard confirm("清除「"+p.name+"」的凭据？","将删除此线路独用的钥匙串密码和密钥。请先备份 TOTP 密钥，清除后需要重新填写。","清除凭据") else{return}
         do{
-            let otherKeys=Set(vpn.indices.filter{$0 != i}.flatMap{vpn.profiles[$0].savedKeys})
-            try Vault.erase(p.savedKeys.subtracting(otherKeys))
+            let old=p.savedKeys
             p.credential=nil;p.keyCredential=nil;p.prefixCredential=nil
             var list=vpn.profiles
             list[i]=p
             try Profile.save(list.filter{!$0.id.isEmpty})
             vpn.profiles[i]=p
-            vpn.details[i]="凭据已清除，请在编辑中重新填写"
+            vpn.lines[i].details="凭据引用已移除，若清理失败请在凭据管理中重试"
+            try Vault.retire(old,keeping:vpn.indices.map{vpn.profiles[$0]})
+            vpn.lines[i].details="凭据已清除，请在编辑中重新填写"
         }catch{message("清理未完成",error.localizedDescription)}
     }
 
@@ -108,11 +116,11 @@ extension Delegate {
         Task { @MainActor in
             defer {cleaning=false}
             for _ in 0..<150 {
-                if vpn.jobs.allSatisfy({$0==nil}){break}
+                if vpn.lines.allSatisfy({$0.job==nil}){break}
                 try? await Task.sleep(nanoseconds:100_000_000)
             }
             do {
-                guard vpn.jobs.allSatisfy({$0==nil}) else{throw Failure("仍有线路未停止，未执行清理，请稍后重试。")}
+                guard vpn.lines.allSatisfy({$0.job==nil}) else{throw Failure("仍有线路未停止，未执行清理，请稍后重试。")}
                 try action()
             }catch{
                 message("操作未完成","已执行的清理不会回滚。\n"+error.localizedDescription)
@@ -143,19 +151,20 @@ extension Delegate {
         afterDisconnect {
             if selected[3]{try Cleanup.removeHelper();UserDefaults.standard.set(true,forKey:"helperRemoved")}
             if selected[1]{
-                try Vault.erase(Vault.accounts())
+                let keys=try Vault.accounts()
                 if !selected[0]{
                     var profiles=try Profile.load()
                     for i in profiles.indices{profiles[i].credential=nil;profiles[i].keyCredential=nil;profiles[i].prefixCredential=nil}
                     try Profile.save(profiles)
                     self.vpn.profiles=profiles
                 }
+                try Vault.erase(keys)
+                Vault.pending=[]
             }
             try Cleanup.cleanFiles(base:Profile.folder,profiles:selected[0],cache:selected[2])
             if selected[0]{
                 self.vpn.profiles=[]
-                self.vpn.desired=[];self.vpn.jobs=[];self.vpn.pipes=[]
-                self.vpn.details=[];self.vpn.since=[];self.vpn.state=[]
+                self.vpn.lines=[]
             }
             if selected[2],let domain=Bundle.main.bundleIdentifier{
                 UserDefaults.standard.removePersistentDomain(forName:domain)
@@ -168,6 +177,53 @@ extension Delegate {
             do{try FileManager.default.trashItem(at:Bundle.main.bundleURL,resultingItemURL:nil)}
             catch{self.message("请手动移除应用","所选清理已完成，请退出后在访达中将 RouteLoom.app 移到废纸篓。")}
             NSApp.terminate(nil)
+        }
+    }
+}
+
+extension Delegate {
+    @objc func diagnose() {
+        guard !diagnosing else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let prompt = NSAlert()
+        prompt.messageText = "网络诊断"
+        prompt.informativeText = "使用系统 DNS 解析域名，检查最多 8 个 IPv4 地址的实际出口。不会连接目标网站，也不保存历史。"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
+        field.placeholderString = "git.corp.example 或 10.80.5.20"
+        prompt.accessoryView = field
+        prompt.window.initialFirstResponder = field
+        prompt.addButton(withTitle: "检查出口")
+        prompt.addButton(withTitle: "取消")
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        let host = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        diagnosing = true
+        Task { @MainActor in
+            defer { diagnosing = false }
+            do {
+                let targets = try await Task.detached { try NetworkDiagnosis.lookup(host) }.value
+                let report = targets.map { dst in
+                    let device = dst.interface ?? "未找到路由"
+                    let matches = vpn.indices.compactMap { i -> String? in
+                        guard let net = vpn.lines[i].network, let route = net.match(dst.ip) else { return nil }
+                        let state = net.interface == device ? "出口匹配" : "出口不符"
+                        return "\(vpn.profiles[i].name) · \(route) → \(net.interface) · \(state)"
+                    }
+                    return (["\(dst.ip)  →  \(device)"] + (matches.isEmpty ? ["没有匹配的业务路由"] : matches)).joined(separator: "\n")
+                }
+                let upstream = vpn.indices.compactMap { i -> String? in
+                    guard let net = vpn.lines[i].network, !net.servers.isEmpty else { return nil }
+                    let suffix = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                    guard net.full || net.domains.contains(where: { suffix == $0 || suffix.hasSuffix("." + $0) }) else { return nil }
+                    return vpn.profiles[i].name + " · " + net.servers.joined(separator: ", ")
+                }
+                var text = report.joined(separator: "\n\n")
+                if !upstream.isEmpty {
+                    text += "\n\n匹配的 DNS 配置（实际应答来源可能不同）\n" + upstream.joined(separator: "\n")
+                }
+                message(host, text + "\n\n结果反映系统选路。代理或应用自带 DNS 可能使用其他出口。")
+            } catch {
+                message("无法完成诊断", error.localizedDescription)
+            }
         }
     }
 }

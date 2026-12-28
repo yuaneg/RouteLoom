@@ -19,6 +19,7 @@ impl Drop for DnsStore {
 #[derive(Default, Debug, PartialEq, Clone)]
 struct Dns {
     smart: bool,
+    enhanced: bool,
     // RouteLoom never installs a default IP route. Automatic therefore uses
     // split DNS unless the server explicitly requests full DNS.
     full: bool,
@@ -70,6 +71,11 @@ impl Dns {
             }
         }
     }
+    fn apply_scope(&mut self, smart: bool, enhanced: bool) {
+        if smart && !enhanced {
+            self.full = false;
+        }
+    }
     fn selected(&self) -> Self {
         if self.servers.is_empty() || (!self.full && self.domains.is_empty()) {
             return Self::default();
@@ -98,7 +104,14 @@ impl Dns {
     }
     fn encode(&self) -> String {
         self.smart
-            .then_some("local-forward\n".to_owned())
+            .then(|| {
+                if self.enhanced {
+                    "local-forward-all\n"
+                } else {
+                    "local-forward\n"
+                }
+                .to_owned()
+            })
             .into_iter()
             .chain(
                 self.servers
@@ -118,13 +131,21 @@ impl Dns {
         for opt in data.lines() {
             dns.parse(opt);
         }
-        let smart = data.starts_with("local-forward\n");
+        let enhanced = data.starts_with("local-forward-all\n");
+        let marker = if enhanced {
+            "local-forward-all\n"
+        } else {
+            "local-forward\n"
+        };
+        let smart = data.starts_with(marker);
         ensure!(
-            dns.encode() == data.strip_prefix("local-forward\n").unwrap_or(data)
+            !(smart && !enhanced && dns.full)
+                && dns.encode() == data.strip_prefix(marker).unwrap_or(data)
                 && dns.reachable(routes, gw) == dns,
             "无效 DNS 请求"
         );
         dns.smart = smart;
+        dns.enhanced = enhanced;
         Ok(dns)
     }
     fn install(&self, name: &str) -> Result<DnsStore> {
@@ -263,5 +284,27 @@ fn automatic_dns_modes() -> Result<()> {
     assert_eq!(Dns::decode(&split.encode(), &routes, gw)?, split);
     assert_eq!(dns.reachable(&[], gw), Dns::default());
     assert!(Dns::decode("dhcp-option DNS 10.20.0.53\n", &routes, gw).is_err());
+    Ok(())
+}
+
+#[test]
+fn smart_scope_and_full_dns_round_trip() -> Result<()> {
+    let gw = "10.92.0.1".parse()?;
+    let mut pushed = Dns::default();
+    pushed.parse("dhcp-option DNS 10.92.0.1");
+    pushed.parse("dhcp-option DNSMODE full");
+    let mut scoped = pushed.clone();
+    scoped.apply_scope(true, false);
+    assert!(scoped.selected().servers.is_empty());
+    scoped.parse("dhcp-option DOMAIN corp.test");
+    scoped.smart = true;
+    assert_eq!(Dns::decode(&scoped.encode(), &[], gw)?, scoped);
+    pushed.apply_scope(true, true);
+    pushed.smart = true;
+    pushed.enhanced = true;
+    assert!(pushed.selected().full);
+    assert_eq!(Dns::decode(&pushed.encode(), &[], gw)?, pushed);
+    pushed.enhanced = false;
+    assert!(Dns::decode(&pushed.encode(), &[], gw).is_err());
     Ok(())
 }

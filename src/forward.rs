@@ -18,12 +18,10 @@ use std::{
 struct Line {
     name: String,
     index: u32,
-    uid: u32,
-    ip: Ip,
-    gw: Ip,
+    grant: u64,
+    status: std::sync::atomic::AtomicU8,
     routes: Vec<PushedRoute>,
     dns: Dns,
-    repairs: Mutex<BTreeSet<Ip>>,
 }
 type Lines = Vec<Arc<Line>>;
 static LINES: Mutex<Lines> = Mutex::new(Vec::new());
@@ -34,22 +32,16 @@ fn index(name: &str) -> u32 {
 }
 pub(super) struct Lease(Arc<Line>);
 impl Lease {
-    pub(super) fn new(
-        name: &str,
-        uid: u32,
-        ip: Ip,
-        gw: Ip,
-        routes: &[PushedRoute],
-        dns: &Dns,
-    ) -> Self {
+    pub(super) fn status(&self) -> u8 {
+        self.0.status.load(Ordering::Acquire)
+    }
+    pub(super) fn new(name: &str, grant: u64, routes: &[PushedRoute], dns: &Dns) -> Self {
         let l = Arc::new(Line {
             name: name.into(),
             index: index(name),
-            uid,
-            ip,
-            gw,
+            grant,
+            status: DNS_PENDING.into(),
             routes: routes.to_vec(),
-            repairs: Mutex::default(),
             dns: dns.clone(),
         });
         LINES.lock().unwrap().push(l.clone());
@@ -130,7 +122,8 @@ fn primary() -> Upstream {
     Upstream {
         index,
         servers,
-        ..Default::default()
+        #[cfg(test)]
+        port: None,
     }
 }
 const LIMIT: Duration = Duration::from_millis(1400);
@@ -222,44 +215,12 @@ fn protect(lines: &Lines, m: &Message) -> Result<()> {
     if targets.is_empty() {
         return Ok(());
     }
-    let rows = guard::snapshot()?;
-    for dst in targets.into_iter().take(16) {
-        let line = owner(lines, dst).unwrap();
-        let Some(&(block, via)) = rows
-            .iter()
-            .filter(|(r, _)| r.covers(dst))
-            .max_by_key(|(r, _)| r.prefix)
-        else {
-            continue;
-        };
-        // Already routed correctly, or not a competing TUN. Never replace an existing host route.
-        if via == line.index
-            || !guard::is_tun(via)
-            || block.prefix == 32
-            || lines.iter().any(|l| l.index == via)
-        {
-            continue;
-        }
-        let route = PushedRoute::host(dst);
-        validate_request(line.uid, line.ip, line.gw, &[route], &local_networks()?)?;
-        if index(&line.name) == line.index
-            && LINES
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|l| std::ptr::eq(l.as_ref(), line))
-        {
-            // Bound route growth for the lifetime of a tunnel; never delete foreign routes.
-            let mut repaired = line.repairs.lock().unwrap();
-            if repaired.len() < 128
-                && !repaired.contains(&dst)
-                && add_business_route(&route, &line.name).is_ok()
-            {
-                repaired.insert(dst);
-            }
-        }
-    }
-    Ok(())
+    let requests: Vec<_> = targets
+        .into_iter()
+        .take(16)
+        .filter_map(|ip| owner(lines, ip).map(|line| (line.grant, ip)))
+        .collect();
+    manager::protect(&requests)
 }
 #[derive(Default)]
 struct Health {
@@ -338,6 +299,41 @@ fn resolve(raw: &[u8], tcp: bool, base: &Upstream, health: &Health) -> Result<Ve
 fn same(a: &Lines, b: &Lines) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
+type Job = Box<dyn FnOnce() -> Result<()> + Send>;
+#[derive(Default)]
+struct Workers(Vec<std::sync::mpsc::SyncSender<Job>>);
+impl Workers {
+    // Zero queue: no stale queries waiting behind a failed upstream. Reuse
+    // idle workers and retire them after an idle period or listener shutdown.
+    fn dispatch(&mut self, mut job: Job) -> Result<()> {
+        use std::sync::mpsc::{sync_channel, TrySendError};
+        let mut i = 0;
+        while i < self.0.len() {
+            match self.0[i].try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(task)) => {
+                    job = task;
+                    i += 1;
+                }
+                Err(TrySendError::Disconnected(task)) => {
+                    job = task;
+                    self.0.swap_remove(i);
+                }
+            }
+        }
+        if self.0.len() < 32 {
+            let (tx, rx) = sync_channel::<Job>(0);
+            thread::Builder::new().spawn(move || {
+                let _ = job();
+                while let Ok(task) = rx.recv_timeout(Duration::from_secs(30)) {
+                    let _ = task();
+                }
+            })?;
+            self.0.push(tx);
+        }
+        Ok(())
+    }
+}
 struct Server {
     udp: Arc<UdpSocket>,
     tcp: TcpListener,
@@ -364,7 +360,7 @@ impl Server {
             events: libc::POLLIN,
             revents: 0,
         });
-        let slots = Arc::new(());
+        let mut workers = Workers::default();
         while self.alive.load(Ordering::Acquire) {
             *beat.lock().unwrap() = Instant::now();
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
@@ -382,7 +378,7 @@ impl Server {
                     continue;
                 }
                 let health = self.health.clone();
-                let task: Box<dyn FnOnce() -> Result<()> + Send> = if i == 0 {
+                let task: Job = if i == 0 {
                     let mut buf = vec![0; 8192];
                     let (n, peer) = self.udp.recv_from(&mut buf)?;
                     if n == buf.len() || !peer.ip().is_loopback() {
@@ -407,20 +403,16 @@ impl Server {
                     }
                     let base = self.base.clone();
                     Box::new(move || {
+                        // Darwin accepts from our nonblocking listener before any bytes
+                        // are available. The worker uses blocking, deadline-bound I/O.
+                        stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(LIMIT))?;
                         stream.set_write_timeout(Some(LIMIT))?;
                         let reply = resolve(&read_frame(&mut stream)?, true, &base, &health)?;
                         write_frame(&mut stream, &reply)
                     })
                 };
-                if Arc::strong_count(&slots) > 32 {
-                    continue;
-                }
-                let slot = slots.clone();
-                thread::Builder::new().spawn(move || {
-                    let _slot = slot;
-                    let _ = task();
-                })?;
+                workers.dispatch(task)?;
             }
         }
         Ok(())
@@ -449,7 +441,9 @@ fn registration(lines: &Lines, base: &Upstream) -> Option<Dns> {
         .iter()
         .flat_map(|l| l.dns.domains.iter().cloned())
         .collect();
-    let full = !base.servers.is_empty() || lines.iter().any(|l| l.dns.full);
+    let full = lines
+        .iter()
+        .any(|l| l.dns.full || (l.dns.enhanced && !base.servers.is_empty()));
     if full {
         domains.insert(String::new());
     }
@@ -506,7 +500,7 @@ pub(super) fn supervise() {
             retry_at = Instant::now() + Duration::from_secs(30);
             drop(running.take());
         }
-        let base = if Instant::now() < retry_at {
+        let base = if Instant::now() < retry_at || !snapshot.iter().any(|l| l.dns.enhanced) {
             Upstream::default()
         } else {
             primary()
@@ -529,13 +523,35 @@ pub(super) fn supervise() {
                     for l in &snapshot {
                         if !l.dns.servers.is_empty() {
                             if let Ok(store) = l.dns.install(&l.name) {
-                                fallback.push(store);
+                                fallback.push((l.grant, store));
                             }
                         }
                     }
                 }
             }
-            network::rl_network_changed();
+            if running.is_some() || !fallback.is_empty() {
+                network::connected();
+            } else {
+                network::rl_network_changed();
+            }
+        }
+        for line in &snapshot {
+            let state = if running.is_some()
+                && (!line.dns.servers.is_empty()
+                    || (line.dns.enhanced
+                        && prev
+                            .as_ref()
+                            .is_some_and(|(_, base)| !base.servers.is_empty())))
+            {
+                0
+            } else if fallback.iter().any(|(id, _)| *id == line.grant) {
+                DNS_FALLBACK
+            } else if !line.dns.servers.is_empty() || line.dns.enhanced {
+                DNS_FAILED
+            } else {
+                0
+            };
+            line.status.store(state, Ordering::Release);
         }
         let lines = LINES.lock().unwrap();
         if same(&snapshot, &lines) {
@@ -550,14 +566,13 @@ mod tests {
     fn line(domain: &str, net: &str, full: bool) -> Arc<Line> {
         Arc::new(Line {
             name: "lo0".into(),
-            ip: Ip::LOCALHOST,
-            gw: Ip::LOCALHOST,
             index: index("lo0"),
-            uid: 501,
+            grant: 1,
+            status: DNS_PENDING.into(),
             routes: vec![PushedRoute::cidr(net).unwrap()],
-            repairs: Mutex::default(),
             dns: Dns {
                 smart: true,
+                enhanced: true,
                 full,
                 domains: if full { vec![] } else { vec![domain.into()] },
                 servers: vec![Ip::LOCALHOST],
@@ -643,7 +658,7 @@ mod tests {
         let alive = srv.alive.clone();
         let worker = thread::spawn(move || srv.run(Arc::new(Mutex::new(Instant::now()))));
         let l = line("corp.test", "10.0.0.0/8", false);
-        let lease = Lease::new("lo0", 501, l.ip, l.gw, &l.routes, &l.dns);
+        let lease = Lease::new("lo0", 1, &l.routes, &l.dns);
         let mock = thread::spawn(move || -> Result<()> {
             let mut buf = [0; 1024];
             let (n, peer) = udp.recv_from(&mut buf)?;
@@ -662,14 +677,20 @@ mod tests {
         assert_eq!(&buf[..n], reply(raw));
         let mut conn = TcpStream::connect(addr)?;
         conn.set_read_timeout(Some(Duration::from_secs(4)))?;
-        write_frame(&mut conn, raw)?;
+        // Real TCP clients may connect before writing the frame, or split its header.
+        thread::sleep(Duration::from_millis(30));
+        let size = (raw.len() as u16).to_be_bytes();
+        conn.write_all(&size[..1])?;
+        thread::sleep(Duration::from_millis(10));
+        conn.write_all(&size[1..])?;
+        conn.write_all(&raw[..5])?;
+        thread::sleep(Duration::from_millis(10));
+        conn.write_all(&raw[5..])?;
         assert_eq!(read_frame(&mut conn)?, reply(raw));
         mock.join().unwrap()?;
         let bad = Lease::new(
             "missing0",
-            501,
-            l.ip,
-            l.gw,
+            2,
             &[],
             &Dns {
                 domains: vec!["git.corp.test".into()],
@@ -708,6 +729,14 @@ mod tests {
             registration(&lines, &up).unwrap().domains,
             ["", "corp.test"]
         );
+        let mut scoped = line("corp.test", "10.24.0.0/16", false);
+        Arc::get_mut(&mut scoped).unwrap().dns.enhanced = false;
+        assert_eq!(
+            registration(&vec![scoped.clone()], &up).unwrap().domains,
+            ["corp.test"]
+        );
+        Arc::get_mut(&mut scoped).unwrap().dns.domains.clear();
+        assert!(registration(&vec![scoped], &up).is_none());
         let h = Health::default();
         for _ in 0..2 {
             h.record(false);
@@ -767,14 +796,7 @@ fn resolver_crash_cleanup() -> Result<()> {
             servers: vec![Ip::LOCALHOST],
             port: Some(mock.local_addr()?.port()),
         };
-        let _lease = Lease::new(
-            "lo0",
-            501,
-            Ip::LOCALHOST,
-            Ip::LOCALHOST,
-            &[],
-            &Dns::default(),
-        );
+        let _lease = Lease::new("lo0", 1, &[], &Dns::default());
         thread::spawn(move || -> Result<()> {
             let mut buf = [0; 4096];
             loop {

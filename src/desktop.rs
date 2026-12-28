@@ -50,6 +50,14 @@ fn peer(s: &UnixStream) -> Result<u32> {
     checked(unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) })?;
     Ok(uid)
 }
+// Status byte: ready handshake, route conflict, pending proxy and DNS state.
+const READY: u8 = 0x80;
+const CONFLICT: u8 = 1;
+const PROXY_PENDING: u8 = 2;
+const DNS_PENDING: u8 = 4;
+const DNS_FALLBACK: u8 = 8;
+const DNS_FAILED: u8 = 12;
+const DNS_MASK: u8 = 12;
 fn serve_one(mut s: UnixStream) -> Result<()> {
     use std::io::Read;
     let uid = peer(&s)?;
@@ -109,7 +117,12 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
         // The control stream is the lease. Never retain the utun in this thread.
         s.set_read_timeout(None)?;
         thread::Builder::new().spawn(move || {
-            let _forward = dns.smart.then(|| forward::Lease::new(&name,uid,ip,gw,&routes,&dns));
+            let Ok(grant) = manager::Lease::new(&s, &name, uid, ip, gw, &routes) else {
+                return;
+            };
+            let forward = dns
+                .smart
+                .then(|| forward::Lease::new(&name, grant.0, &routes, &dns));
             let _store = if dns.smart || dns.servers.is_empty() {
                 None
             } else {
@@ -118,16 +131,20 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
                 };
                 Some(store)
             };
-            network::connected();
-            let lease = proxy.map(ProxyLease::acquire);
-            let status = if matches!(lease, Some((_, false))) {
-                2
-            } else {
-                1
-            };
-            if s.write_all(&[status]).is_ok() {
-                guard::monitor(&s, &name, uid, ip, gw, &routes);
+            if !dns.smart {
+                network::connected();
             }
+            let lease = proxy.map(ProxyLease::acquire);
+            let flags = || {
+                let proxy_pending = lease.is_some() && PROXY_STATE.lock().unwrap().retry;
+                let dns_state = forward.as_ref().map_or(0, forward::Lease::status);
+                dns_state | if proxy_pending { PROXY_PENDING } else { 0 }
+            };
+            let initial = flags();
+            if s.write_all(&[READY | initial]).is_ok() {
+                grant.monitor(&s, initial, flags);
+            }
+            drop(forward);
             drop(lease);
         })?;
     }
@@ -154,13 +171,20 @@ fn service() -> Result<()> {
     }
     Ok(())
 }
+// A live network belongs to a single bridge iteration, never to retry state.
+struct Interface {
+    control: UnixStream,
+    tun: Sock,
+    name: String,
+    status: u8,
+}
 fn authorized(
     ip: Ip,
     gw: Ip,
     ips: &[PushedRoute],
     dns: &Dns,
     proxy: Option<&[String]>,
-) -> Result<(Sock, String, Option<UnixStream>, bool)> {
+) -> Result<Interface> {
     ensure!(
         ips.len() <= 128 && (!ips.is_empty() || dns.servers.contains(&gw)),
         "路由数量异常"
@@ -176,7 +200,7 @@ fn request_interface(
     ips: &[PushedRoute],
     dns: &Dns,
     proxy: Option<&[String]>,
-) -> Result<(Sock, String, Option<UnixStream>, bool)> {
+) -> Result<Interface> {
     let mut s = (0..50)
         .find_map(|_| {
             UnixStream::connect(CONTROL).ok().or_else(|| {
@@ -222,8 +246,13 @@ fn request_interface(
     use std::io::Read;
     let mut ok = [0];
     reader.read_exact(&mut ok).context("网络助手配置失败")?;
-    ensure!(matches!(ok, [1] | [2]), "网络助手配置异常");
-    Ok((tun, name.trim().to_owned(), Some(s), ok == [1]))
+    ensure!(ok[0] & READY != 0, "网络助手配置异常");
+    Ok(Interface {
+        control: s,
+        tun,
+        name: name.trim().to_owned(),
+        status: ok[0] & !READY,
+    })
 }
 #[test]
 fn descriptor() -> Result<()> {

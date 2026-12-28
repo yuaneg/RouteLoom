@@ -39,6 +39,7 @@ pub fn start() -> Option<Watch> {
     SIGNAL.set(tx).ok()?;
     thread::spawn(move || {
         while coalesce(&rx, Duration::from_millis(350), Duration::from_secs(2)) {
+            manager::invalidate();
             let mut state = PROXY_STATE.lock().unwrap();
             if state.retry || !state.lines.is_empty() {
                 state.sync();

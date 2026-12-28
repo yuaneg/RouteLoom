@@ -25,9 +25,6 @@ fn valid_suffix(d: &str) -> bool {
 fn proxy_domains(custom: &[String], pushed: &[String]) -> Result<Vec<String>> {
     ensure!(custom.len() <= 32, "最多填写 32 个代理例外域名");
     let mut entries = BTreeSet::new();
-    if custom.is_empty() {
-        entries.insert("*.300.cn".to_owned());
-    }
     for d in custom {
         ensure!(
             valid_suffix(d.strip_prefix("*.").unwrap_or(d)),
@@ -158,10 +155,7 @@ fn proxy_scope_and_overlap() -> Result<()> {
 fn default_proxy_suffix_and_override() -> Result<()> {
     let defaults = proxy_domains(&[], &[])?;
     let active = proxy_domains(&defaults, &[])?;
-    assert_eq!(
-        bypass_rules(&[], &active)?,
-        BTreeSet::from(["*.300.cn".into()])
-    );
+    assert_eq!(bypass_rules(&[], &active)?, BTreeSet::new());
     let custom = proxy_domains(&["*.other.example".into()], &["corp.example".into()])?;
     assert_eq!(
         bypass_rules(&[], &custom)?,

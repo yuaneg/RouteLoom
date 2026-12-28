@@ -28,6 +28,22 @@ extension Vault {
         }
         return Set(rows.compactMap{$0[kSecAttrAccount as String] as? String})
     }
+    // Only UUID references are retained for a user-requested retry. A failed
+    // deletion never restores references to keys that were already removed.
+    static var pending: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey:"pendingKeyCleanup") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey:"pendingKeyCleanup") }
+    }
+    static func retired(_ ids:Set<String>, keeping:[Profile]) -> Set<String> {
+        ids.subtracting(keeping.flatMap { $0.savedKeys })
+    }
+    static func retire(_ ids:Set<String>, keeping:[Profile]) throws {
+        let unused = retired(ids, keeping:keeping)
+        guard !unused.isEmpty else {return}
+        pending.formUnion(unused)
+        try erase(unused)
+        pending.subtract(unused)
+    }
     static func erase(_ ids:Set<String>)throws{
         for id in ids {
             let status=SecItemDelete(query(id) as CFDictionary)

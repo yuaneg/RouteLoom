@@ -72,10 +72,18 @@ impl PushedRoute {
         if self.private() {
             return true;
         }
-        self.prefix == 32 && !matches!(self.net.octets(),
-            [0 | 127 | 224..=255, ..] | [100, 64..=127, ..] | [169, 254, ..]
-            | [192, 0, 0 | 2, _] | [192, 88, 99, _] | [198, 18 | 19, ..]
-            | [198, 51, 100, _] | [203, 0, 113, _])
+        self.prefix == 32
+            && !matches!(
+                self.net.octets(),
+                [0 | 127 | 224..=255, ..]
+                    | [100, 64..=127, ..]
+                    | [169, 254, ..]
+                    | [192, 0, 0 | 2, _]
+                    | [192, 88, 99, _]
+                    | [198, 18 | 19, ..]
+                    | [198, 51, 100, _]
+                    | [203, 0, 113, _]
+            )
     }
     fn cidr(s: &str) -> Result<Self> {
         let (address, bits) = s.split_once('/').unwrap_or((s, "32"));
@@ -125,6 +133,9 @@ fn without(mut list: Vec<PushedRoute>, blocked: &[PushedRoute]) -> Vec<PushedRou
     keep
 }
 fn local_networks() -> Result<Vec<PushedRoute>> {
+    local_networks_except(None)
+}
+fn local_networks_except(exclude: Option<&str>) -> Result<Vec<PushedRoute>> {
     let mut nets = vec![];
     // The live LAN prefix can change after moving between Wi-Fi networks.
     unsafe {
@@ -134,7 +145,11 @@ fn local_networks() -> Result<Vec<PushedRoute>> {
         while !ptr.is_null() {
             let a = &*ptr;
             ptr = a.ifa_next;
-            if a.ifa_addr.is_null()
+            // Active lease validation must not reject its own utun address.
+            if exclude.is_some_and(|name| {
+                !a.ifa_name.is_null()
+                    && std::ffi::CStr::from_ptr(a.ifa_name).to_bytes() == name.as_bytes()
+            }) || a.ifa_addr.is_null()
                 || a.ifa_netmask.is_null()
                 || (*a.ifa_addr).sa_family as i32 != libc::AF_INET
                 || a.ifa_flags & libc::IFF_UP as u32 == 0
@@ -159,39 +174,70 @@ fn local_networks() -> Result<Vec<PushedRoute>> {
         }
         libc::freeifaddrs(head);
     }
+    nets.sort_unstable_by_key(|net| (net.net, net.prefix));
+    nets.dedup();
     Ok(nets)
 }
-fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result<Vec<PushedRoute>> {
-    ensure!(!profile.id.is_empty(), "线路 ID 无效");
-    let dir =
-        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom");
+// Per-user reservations. Planning is read-only. The directory lock serializes
+// publishers across the independent line processes, never the forwarding loop.
+struct RoutePlan {
+    routes: Vec<PushedRoute>,
+    dest: std::path::PathBuf,
+    reservation: String,
+}
+impl RoutePlan {
+    fn activate<T>(
+        self,
+        configure: impl FnOnce(&[PushedRoute]) -> Result<T>,
+    ) -> Result<(Vec<PushedRoute>, T)> {
+        let live = configure(&self.routes)?;
+        if fs::read_to_string(&self.dest).ok().as_ref() != Some(&self.reservation) {
+            let tmp = self
+                .dest
+                .with_extension(format!("{}.tmp", std::process::id()));
+            let publish = || -> std::io::Result<()> {
+                fs::write(&tmp, &self.reservation)?;
+                fs::rename(&tmp, &self.dest)
+            };
+            if let Err(err) = publish() {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into()); // Drop the provisional control socket and utun.
+            }
+        }
+        Ok((self.routes, live))
+    }
+}
+fn route_dir() -> Result<std::path::PathBuf> {
+    Ok(std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom"))
+}
+fn route_plan_in(
+    dir: &std::path::Path,
+    id: &str,
+    push: &[PushedRoute],
+    ip: Ip,
+    gw: Ip,
+    mut blocked: Vec<PushedRoute>,
+) -> Result<RoutePlan> {
+    ensure!(safe_id(id), "线路 ID 无效");
     let cache = dir.join("Pushed");
-    fs::create_dir_all(&cache)?;
     let accepted: Vec<_> = push.iter().copied().filter(|r| r.allowed()).collect();
     let text = accepted
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let dest = cache.join(&profile.id);
-    if fs::read_to_string(&dest).ok().as_ref() != Some(&text) {
-        let tmp = cache.join(format!("{}.{}.tmp", profile.id, std::process::id()));
-        fs::write(&tmp, text)?;
-        fs::rename(tmp, dest)?;
-    }
-    let mut blocked = local_networks()?;
+    let dest = cache.join(id);
     blocked.extend([PushedRoute::host(ip), PushedRoute::host(gw)]);
-    let store: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.join("profiles.json"))?)?;
+    let store: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("profiles.json"))?)?;
     ensure!(store["format"] == "RouteLoom/2", "线路格式不受支持");
     let profiles = store["profiles"].as_array().context("无效线路列表")?;
     let position = profiles
         .iter()
-        .position(|p| p["id"] == profile.id)
-        .unwrap_or(usize::MAX);
+        .position(|p| p["id"] == id)
+        .context("线路已删除")?;
     let mut rivals = vec![];
     for (other, p) in profiles.iter().enumerate() {
-        if let Some(id) = p["id"].as_str().filter(|v| safe_id(v) && *v != profile.id) {
+        if let Some(id) = p["id"].as_str().filter(|v| safe_id(v) && *v != id) {
             if let Ok(routes) = fs::read_to_string(cache.join(id)) {
                 for line in routes.lines() {
                     rivals.push((PushedRoute::cidr(line)?, other < position));
@@ -201,7 +247,11 @@ fn route_plan(profile: &Profile, push: &[PushedRoute], ip: Ip, gw: Ip) -> Result
     }
     let plan = prioritize(accepted, &blocked, &rivals);
     ensure!(plan.len() <= 128, "分流规则过多");
-    Ok(plan)
+    Ok(RoutePlan {
+        routes: plan,
+        dest,
+        reservation: text,
+    })
 }
 fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -301,13 +351,18 @@ fn multiple_vpns_partition_every_address() -> Result<()> {
 
 // Watch atomic cache renames, including the first push from a new peer.
 // Also detect profile reorder/removal without polling network destinations.
-fn route_stamp() -> Result<(SystemTime, SystemTime)> {
-    let dir =
-        std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom");
-    Ok((
-        fs::metadata(dir.join("Pushed"))?.modified()?,
-        fs::metadata(dir.join("profiles.json"))?.modified()?,
-    ))
+#[derive(PartialEq)]
+struct RouteStamp {
+    pushed: SystemTime,
+    profiles: SystemTime,
+    local: Vec<PushedRoute>,
+}
+fn route_stamp(dir: &std::path::Path) -> Result<RouteStamp> {
+    Ok(RouteStamp {
+        pushed: fs::metadata(dir.join("Pushed"))?.modified()?,
+        profiles: fs::metadata(dir.join("profiles.json"))?.modified()?,
+        local: local_networks()?,
+    })
 }
 
 #[test]
@@ -315,12 +370,58 @@ fn public_host_split_routing() -> Result<()> {
     let host = PushedRoute::parse("route 93.184.216.34 255.255.255.255").unwrap();
     assert!(host.allowed());
     assert!(PushedRoute::parse("route 93.184.216.34 255.255.255.255 net_gateway").is_none());
-    for net in ["93.184.216.0/24","93.184.216.34/31","127.0.0.1","169.254.1.1",
-        "198.18.0.1","224.0.0.1","0.0.0.0","255.255.255.255","100.64.0.1"] {
+    for net in [
+        "93.184.216.0/24",
+        "93.184.216.34/31",
+        "127.0.0.1",
+        "169.254.1.1",
+        "198.18.0.1",
+        "224.0.0.1",
+        "0.0.0.0",
+        "255.255.255.255",
+        "100.64.0.1",
+    ] {
         assert!(!PushedRoute::cidr(net)?.allowed());
     }
     assert!(prioritize(vec![host], &[host], &[]).is_empty());
-    assert!(prioritize(vec![host], &[], &[(host,true)]).is_empty());
-    assert_eq!(prioritize(vec![host], &[], &[(host,false)]), vec![host]);
+    assert!(prioritize(vec![host], &[], &[(host, true)]).is_empty());
+    assert_eq!(prioritize(vec![host], &[], &[(host, false)]), vec![host]);
     Ok(())
+}
+
+#[test]
+fn failed_plan_preserves_last_good_routes() -> Result<()> {
+    let dir = env::temp_dir().join(format!("rl-plan-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let result = (|| -> Result<()> {
+        fs::create_dir(dir.join("Pushed"))?;
+        fs::write(
+            dir.join("profiles.json"),
+            r#"{"format":"RouteLoom/2","profiles":[{"id":"A"},{"id":"B"}]}"#,
+        )?;
+        let previous = dir.join("Pushed/B");
+        fs::write(&previous, "10.10.0.0/16")?;
+        let ip = "10.211.140.16".parse()?;
+        let gw = "10.211.140.1".parse()?;
+        let hosts: Vec<_> = (1..=129)
+            .map(|i| PushedRoute::host(Ip::new(10, 135, 7, i)))
+            .collect();
+        assert!(route_plan_in(&dir, "B", &hosts, ip, gw, vec![]).is_err());
+        let broad = PushedRoute::cidr("10.135.7.0/24")?;
+        let plan = route_plan_in(&dir, "A", &[broad], ip, gw, vec![])?;
+        assert_eq!(fs::read_to_string(&previous)?, "10.10.0.0/16");
+        assert_eq!(plan.routes, [broad]);
+        let prepare = |local| route_plan_in(&dir, "B", &hosts[..1], ip, gw, local);
+        assert!(prepare(vec![])?
+            .activate::<()>(|_| anyhow::bail!("helper rejected"))
+            .is_err());
+        assert_eq!(fs::read_to_string(&previous)?, "10.10.0.0/16");
+        prepare(vec![])?.activate(|_| Ok(()))?;
+        assert_eq!(fs::read_to_string(&previous)?, "10.135.7.1");
+        assert!(prepare(vec![broad])?.routes.is_empty());
+        assert_eq!(prepare(vec![])?.routes, &hosts[..1]);
+        Ok(())
+    })();
+    fs::remove_dir_all(&dir)?;
+    result
 }

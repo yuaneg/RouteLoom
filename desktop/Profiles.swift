@@ -9,6 +9,8 @@ struct Profile: Codable,Identifiable {
     var dynamic=false
     var certOnly:Bool?
     var smartDNS:Bool?
+    // A missing field in an existing store denotes the original all-query policy.
+    var inspectAllDNS:Bool? = false
     var smartDNSEnabled:Bool { smartDNS ?? true }
     var proxyBypass:Bool?
     var proxyDomains:[String]?
@@ -42,7 +44,16 @@ struct Profile: Codable,Identifiable {
         static func decode(_ data:Data)throws->[Profile] {
             let store=try JSONDecoder().decode(Self.self,from:data)
             guard store.format=="RouteLoom/2" else{throw Failure("线路格式不受支持")}
-            return store.profiles
+            return store.profiles.map { saved in
+                var p = saved
+                if p.inspectAllDNS == nil {
+                    p.inspectAllDNS = true
+                    if p.proxyBypass != false && (p.proxyDomains ?? []).isEmpty {
+                        p.proxyDomains = ["*.300.cn"]
+                    }
+                }
+                return p
+            }
         }
     }
     static func load() throws->[Profile] {
@@ -52,8 +63,13 @@ struct Profile: Codable,Identifiable {
     static func save(_ list:[Profile])throws{
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
-        try encoder.encode(Store(format:"RouteLoom/2",profiles:list)).write(to:file,options:.atomic)
-        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+        // Finish permissions before publishing. A failed save must leave the
+        // old list intact so the caller can safely discard provisional keys.
+        let temp = folder.appendingPathComponent(UUID().uuidString + ".tmp")
+        defer { try? FileManager.default.removeItem(at:temp) }
+        try encoder.encode(Store(format:"RouteLoom/2",profiles:list)).write(to:temp,options:.withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:temp.path)
+        guard rename(temp.path, file.path) == 0 else { throw Failure("无法更新线路列表") }
     }
     func payload()throws->Data{
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]

@@ -1,7 +1,7 @@
 // The helper only adds routes within the live lease. Never delete another TUN's entries.
 use super::*;
 use std::mem::size_of;
-type Entry = (PushedRoute, u32);
+pub(super) type Entry = (PushedRoute, u32);
 
 pub(super) fn snapshot() -> Result<Vec<Entry>> {
     let mut mib = [
@@ -74,7 +74,7 @@ fn decode(mut data: &[u8]) -> Result<Vec<Entry>> {
     Ok(rows)
 }
 
-fn repairs(
+pub(super) fn repairs(
     routes: &[PushedRoute],
     own: u32,
     rows: &[Entry],
@@ -123,7 +123,7 @@ pub(super) fn occupied(dst: PushedRoute) -> bool {
     snapshot().is_ok_and(|rows| rows.iter().any(|&(net, i)| net == dst && is_tun(i)))
 }
 
-fn host_conflict(
+pub(super) fn host_conflict(
     routes: &[PushedRoute],
     own: u32,
     rows: &[Entry],
@@ -144,57 +144,6 @@ pub(super) fn active(s: &UnixStream, timeout: i32) -> bool {
         let n = unsafe { libc::poll(&mut fd, 1, timeout) };
         if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return n == 0;
-        }
-    }
-}
-
-pub(super) fn monitor(
-    s: &UnixStream,
-    name: &str,
-    uid: u32,
-    ip: Ip,
-    gw: Ip,
-    routes: &[PushedRoute],
-) {
-    let label = std::ffi::CString::new(name).unwrap();
-    let index = || unsafe { libc::if_nametoindex(label.as_ptr()) };
-    let own = index();
-    let mut warned = false;
-    let mut cooldown = 0;
-    let mut stream = s;
-    while own != 0 && active(s, 1000) && index() == own {
-        if routes.is_empty() {
-            continue;
-        }
-        let Ok(rows) = snapshot() else { continue };
-        let pending = repairs(routes, own, &rows, is_tun);
-        let mut conflict = host_conflict(routes, own, &rows, is_tun);
-        if cooldown > 0 && !pending.is_empty() {
-            cooldown -= 1;
-            conflict = true;
-        } else if !pending.is_empty() {
-            let Ok(local) = local_networks() else {
-                continue;
-            };
-            for dst in pending.into_iter().take(16) {
-                if !active(s, 0) || index() != own {
-                    return;
-                }
-                if validate_request(uid, ip, gw, &[dst], &local).is_err()
-                    || add_business_route(&dst, name).is_err()
-                {
-                    conflict = true;
-                    cooldown = 4;
-                } else {
-                    network::rl_network_changed();
-                }
-            }
-        }
-        if warned != conflict {
-            if stream.write_all(&[u8::from(conflict)]).is_err() {
-                return;
-            }
-            warned = conflict;
         }
     }
 }

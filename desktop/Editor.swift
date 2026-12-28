@@ -35,14 +35,26 @@ struct Editor:View{
                                 Label("自动绕过系统代理",systemImage:"arrow.triangle.branch")
                             }.toggleStyle(.switch)
                             if draft.value.proxyBypass != false {
-                                TextField("额外域名（默认 *.300.cn）",text:$draft.domains)
-                                Text("留空使用 *.300.cn。填写后替换默认值，多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
+                                TextField("额外域名（可选）",text:$draft.domains)
+                                Text("留空只使用线路下发的域名和生效路由。多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
-                            Toggle(isOn:Binding(get:{draft.value.smartDNSEnabled},set:{draft.value.smartDNS=$0})) {
-                                Label("智能 DNS",systemImage:"network")
-                            }.toggleStyle(.switch)
-                            Text("启用后共用本地 DNS。按下发域名分流，其余查询使用主网络 DNS，可能绕过代理。下发 full 时其余查询也交给该 VPN。").font(.caption).foregroundStyle(.secondary)
+                            Picker("DNS 处理方式", selection: Binding(get: {
+                                !draft.value.smartDNSEnabled ? 0 : (draft.value.inspectAllDNS == true ? 2 : 1)
+                            }, set: { mode in
+                                draft.value.smartDNS = mode != 0
+                                draft.value.inspectAllDNS = mode == 2
+                            })) {
+                                Text("系统").tag(0)
+                                Text("智能分域").tag(1)
+                                Text("智能增强").tag(2)
+                            }.pickerStyle(.segmented)
+                            Text(!draft.value.smartDNSEnabled
+                                ? "使用 macOS 独立解析器，遵循线路下发的分域或全局 DNS 设置。"
+                                : draft.value.inspectAllDNS == true
+                                ? "普通查询也可能通过共享转发器，绕过代理或交给下发 full 的 VPN。"
+                                : "仅为线路下发的域名启用智能 DNS，不接管普通查询。其他线路的全局设置仍可能生效。")
+                                .font(.caption).foregroundStyle(.secondary)
                             Divider()
                             SecureField(draft.value.keyCredential == nil ? "私钥或 PKCS#12 密码（可选）":"私钥密码（留空保留，换文件需重填）",text:$draft.keyPassword)
                             if draft.value.certOnly != true && draft.value.dynamic {

@@ -53,6 +53,7 @@ fn vector() {
 }
 struct Profile {
     smart_dns: bool,
+    inspect_all_dns: bool,
     proxy_domains: Option<Vec<String>>,
     id: String,
     config: std::path::PathBuf,
@@ -129,6 +130,7 @@ impl Profile {
             None
         };
         Ok(Self {
+            inspect_all_dns: v["inspectAllDNS"].as_bool().unwrap_or(false),
             smart_dns: v["smartDNS"].as_bool().unwrap_or(true),
             proxy_domains,
             challenge,
@@ -170,14 +172,14 @@ impl Profile {
                     break format!("{}{code}", self.otp_prefix);
                 }
                 if !waiting {
-                    println!("等待新验证码");
+                    event("otp", "等待新验证码");
                     waiting = true;
                 }
                 thread::sleep(Duration::from_millis(250))
             }
         } else if self.challenge {
             let rx = self.answers.as_ref().context("请从桌面应用进行二次验证")?;
-            println!("需要二次验证码");
+            event("challenge", "需要二次验证码");
             let reply = rx.recv().context("已取消二次验证")?;
             ensure!(!reply.is_empty() && reply.len() <= 128, "验证码格式错误");
             scrv(&self.secret, &reply)
@@ -189,7 +191,6 @@ impl Profile {
 }
 #[derive(Default)]
 struct Session {
-    interface: Option<(Ip, Ip, Vec<PushedRoute>, Sock, String, Option<UnixStream>)>,
     healthy: bool,
     path_lost: bool,
     previous: Option<(u64, String)>,
@@ -229,10 +230,10 @@ fn supervise(profile: &Profile, probe: bool) -> Result<()> {
                     delay = 3
                 }
                 if session.path_lost {
-                    println!("自动重连 · VPN 服务器出口已切换");
+                    event("retry", "自动重连 · VPN 服务器出口已切换");
                     continue;
                 }
-                println!("自动重连 · {delay} 秒后重试 · {e}");
+                event("retry", &format!("自动重连 · {delay} 秒后重试 · {e}"));
                 for _ in 0..delay * 10 {
                     if stopped() {
                         return Ok(());
@@ -269,7 +270,10 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
     }
     drop(key_writer);
     let engine = env::current_exe()?.with_file_name("openvpn");
-    ensure!(engine.is_file(), "缺少内置 OpenVPN，请重新安装完整的 RouteLoom.app");
+    ensure!(
+        engine.is_file(),
+        "缺少内置 OpenVPN，请重新安装完整的 RouteLoom.app"
+    );
     let mut cmd = Command::new(engine);
     cmd.current_dir(profile.config.parent().context("缺少配置目录")?)
         .args([
@@ -344,7 +348,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
         });
     }
     ensure!(!stopped(), "已停止");
-    println!("正在拨号");
+    event("dial", "正在拨号");
     let mut child = cmd.spawn()?;
     drop(cmd);
     drop(reader);
@@ -414,7 +418,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                     }
                 }
             } else if l.contains("Initialization Sequence Completed") {
-                println!("VPN 已认证");
+                event("authenticated", "VPN 已认证");
                 if probe {
                     return Ok(());
                 }
@@ -439,15 +443,18 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                     }
                     cause
                 }));
+                dns.apply_scope(profile.smart_dns, profile.inspect_all_dns);
                 dns.extend_routes(&mut pushed, ip.context("无 IP")?, gw.context("无网关")?);
                 bridge(
-                    mac,
+                    Tunnel {
+                        mac,
+                        ip: ip.context("未下发 IPv4")?,
+                        gw: gw.context("未下发网关")?,
+                        routes: pushed,
+                        dns,
+                        path: remote.and_then(PathWatch::new),
+                    },
                     &tap,
-                    ip.context("未下发 IPv4")?,
-                    gw.context("未下发网关")?,
-                    &pushed,
-                    &dns,
-                    remote.and_then(PathWatch::new),
                     &mut child,
                     session,
                     profile,
@@ -488,9 +495,24 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
     }
     result
 }
+// Preserve the CLI text protocol for existing integrations. The desktop reads
+// only structured stdout; OpenVPN diagnostics never drive UI state directly.
+fn event(kind: &str, message: &str) {
+    if env::args().any(|a| a == "--events") {
+        println!("{}", serde_json::json!({"kind":kind,"message":message}));
+    } else if kind != "error" {
+        println!("{message}");
+    }
+}
 fn main() -> Result<()> {
+    start_app().inspect_err(|e| event("error", &e.to_string()))
+}
+fn start_app() -> Result<()> {
     if env::args().nth(1).as_deref() == Some("--clear-proxy-leases") {
-        ensure!(unsafe{libc::geteuid()}==0 && PROXY_STATE.lock().unwrap().sync(), "无法清理代理例外");
+        ensure!(
+            unsafe { libc::geteuid() } == 0 && PROXY_STATE.lock().unwrap().sync(),
+            "无法清理代理例外"
+        );
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("--network-service") {
@@ -507,7 +529,7 @@ fn main() -> Result<()> {
     let a = env::args().nth(1).unwrap_or("all".into());
     let probe = env::args().any(|s| s == "--probe");
 
-    let profiles = if a == "--profile" {
+    let profile = if a == "--profile" {
         ensure!(unsafe { libc::geteuid() } != 0, "请以普通用户启动桌面线路");
         let mut json = String::new();
         std::io::stdin().read_line(&mut json)?;
@@ -529,28 +551,19 @@ fn main() -> Result<()> {
             }
             STOP.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        vec![parsed]
+        parsed
     } else {
         anyhow::bail!("请从 RouteLoom 应用启动线路")
     };
-    ensure!(!profiles.is_empty(), "请从桌面应用连接钥匙串线路");
-    let handles: Vec<_> = profiles
-        .into_iter()
-        .map(|p| thread::spawn(move || supervise(&p, probe).inspect_err(|e| eprintln!("{e}"))))
-        .collect();
-    let mut ok = true;
-    for h in handles {
-        ok &= h.join().unwrap().is_ok()
-    }
-    ensure!(ok, "VPN 未全部成功");
-    Ok(())
+    supervise(&profile, probe)
 }
 include!("bridge.rs");
 
 include!("desktop.rs");
 include!("routes.rs");
-mod guard;
 mod forward;
+mod guard;
+mod manager;
 include!("transport.rs");
 include!("dns.rs");
 include!("proxy.rs");

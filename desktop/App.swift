@@ -7,11 +7,7 @@ import AppKit
     @Published var profiles=[Profile]()
     @Published var draft:Draft?
     @Published var failure=""
-    var desired=[Bool]()
-    @Published var state=[String]()
-    @Published var details=[String]()
-    @Published var since=[Date?]()
-    var jobs=[Process?](),pipes=[Pipe?]()
+    @Published var lines = [LineRuntime]()
     var indices:[Int]{profiles.indices.filter{!profiles[$0].id.isEmpty}}
     private var wakeObserver:AnyCancellable?
     init(){
@@ -19,19 +15,18 @@ import AppKit
         wakeObserver=NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)
             .receive(on:RunLoop.main).sink{[weak self] _ in
                 guard let self else{return}
-                for i in self.indices where self.desired[i] && self.state[i]=="等待重连" {
-                    try? self.pipes[i]?.fileHandleForWriting.write(contentsOf:Data("wake\n".utf8))
+                for i in self.indices where self.lines[i].desired && self.lines[i].state=="等待重连" {
+                    try? self.lines[i].pipe?.fileHandleForWriting.write(contentsOf:Data("wake\n".utf8))
                 }
             }
         do{for p in try Profile.load(){append(p)}}catch{failure="无法读取配置列表，请检查 profiles.json"}
     }
     func append(_ p:Profile){
-        profiles.append(p);desired.append(false);state.append("未连接")
-        details.append("");since.append(nil);jobs.append(nil);pipes.append(nil)
+        profiles.append(p);lines.append(LineRuntime())
     }
     func edit(_ i:Int?=nil){
         guard failure.isEmpty else{return}
-        if let i,desired[i] || jobs[i] != nil{
+        if let i,lines[i].desired || lines[i].job != nil{
             let alert=NSAlert()
             alert.alertStyle = .informational
             alert.messageText="请先断开连接"
@@ -87,17 +82,29 @@ import AppKit
             if let copied{Importer.clean(copied.path,base:Profile.folder)}
             Vault.remove(newKey);Vault.remove(privateKey);Vault.remove(prefixKey);throw error
         }
-        if let i=d.index{profiles[i]=p;details[i]="";state[i]="未连接"}else{append(p)}
-        if replace{Vault.remove(old?.credential)}
-        if old?.keyCredential != p.keyCredential{Vault.remove(old?.keyCredential)}
-        if old?.prefixCredential != p.prefixCredential{Vault.remove(old?.prefixCredential)}
-        if changed,let old{Importer.clean(old.path,base:Profile.folder)}
+        if let i=d.index{profiles[i]=p;lines[i].details="";lines[i].state="未连接"}else{append(p)}
+        if let old { retireKeys(old, keeping:indices.map { profiles[$0] }) }
+        if changed,let old{
+            Importer.clean(old.path,base:Profile.folder)
+            if old.id.range(of:"^[A-Za-z0-9-]{1,64}$",options:.regularExpression) != nil {
+                try? FileManager.default.removeItem(at:Profile.folder.appendingPathComponent("Pushed").appendingPathComponent(old.id))
+            }
+        }
         draft=nil
         if connect{toggle(d.index ?? (profiles.count-1))}
     }
+    private func retireKeys(_ old:Profile, keeping:[Profile]){
+        do { try Vault.retire(old.savedKeys,keeping:keeping) }
+        catch {
+            let alert=NSAlert()
+            alert.messageText="线路列表已更新，旧凭据清理未完成"
+            alert.informativeText="可在设置 → 凭据管理中重试。"
+            alert.runModal()
+        }
+    }
     func remove(_ i:Int){
         guard indices.contains(i),!deleting.contains(i) else{return}
-        let active=desired[i] || jobs[i] != nil
+        let active=lines[i].desired || lines[i].job != nil
         let alert=NSAlert()
         alert.alertStyle = .warning
         alert.messageText="删除「"+profiles[i].name+"」？"
@@ -108,14 +115,14 @@ import AppKit
         confirm.hasDestructiveAction=true
         guard alert.runModal() == .alertSecondButtonReturn else{return}
         deleting.insert(i)
-        desired[i]=false
-        if jobs[i] != nil {
-            state[i]="正在断开"
-            pipes[i]?.fileHandleForWriting.closeFile()
+        lines[i].desired=false
+        if lines[i].job != nil {
+            lines[i].state="正在断开"
+            lines[i].pipe?.fileHandleForWriting.closeFile()
         }else{finishRemoval(i)}
     }
     private func finishRemoval(_ i:Int){
-        guard deleting.remove(i) != nil,jobs[i]==nil else{return}
+        guard deleting.remove(i) != nil,lines[i].job==nil else{return}
         let removed=profiles[i]
         let remaining=indices.filter{$0 != i}.map{profiles[$0]}
         do{
@@ -126,9 +133,7 @@ import AppKit
             alert.runModal()
             return
         }
-        if !remaining.contains(where:{$0.credential==removed.credential}){Vault.remove(removed.credential)}
-        if !remaining.contains(where:{$0.keyCredential==removed.keyCredential}){Vault.remove(removed.keyCredential)}
-        if !remaining.contains(where:{$0.prefixCredential==removed.prefixCredential}){Vault.remove(removed.prefixCredential)}
+        retireKeys(removed, keeping:remaining)
         if !remaining.contains(where:{$0.path==removed.path}){Importer.clean(removed.path,base:Profile.folder)}
         if removed.id.range(of:"^[A-Za-z0-9-]{1,64}$",options:.regularExpression) != nil{
             try? FileManager.default.removeItem(at:Profile.folder.appendingPathComponent("Counters").appendingPathComponent(removed.id))
@@ -140,34 +145,35 @@ import AppKit
         if draft?.index==i{draft=nil}
     }
     func toggle(_ i:Int) {
-        guard indices.contains(i),state[i] != "正在断开",draft?.index != i else{return}
-        desired[i].toggle()
-        if !desired[i] && jobs[i]==nil {state[i]="未连接";details[i]="";return}
+        guard indices.contains(i),lines[i].state != "正在断开",draft?.index != i else{return}
+        lines[i].desired.toggle()
+        if !lines[i].desired && lines[i].job==nil {lines[i].state="未连接";lines[i].details="";return}
         launch(i)
     }
-    var count:Int { indices.filter{state[$0]=="已连接"}.count }
+    var count:Int { indices.filter{lines[$0].state=="已连接"}.count }
     func launch(_ i:Int) {
-        if jobs[i] != nil {
-            state[i]="正在断开"
-            pipes[i]?.fileHandleForWriting.closeFile()
+        if lines[i].job != nil {
+            lines[i].state="正在断开"
+            lines[i].pipe?.fileHandleForWriting.closeFile()
             return
         }
+        lines[i].network=nil
         let p=Process(), output=Pipe(), input=Pipe()
         p.executableURL=Bundle.main.url(forAuxiliaryExecutable:"routeloom")
-        p.arguments=["--profile","--desktop"]
+        p.arguments=["--profile","--desktop","--events"]
         p.standardInput=input
         p.standardOutput=output
-        p.standardError=output
-        jobs[i]=p
-        pipes[i]=input
-        state[i]="正在连接"
-        details[i]=""
+        p.standardError=FileHandle.nullDevice
+        lines[i].job=p
+        lines[i].pipe=input
+        lines[i].state="正在连接"
+        lines[i].details=""
         do {
             let payload=try profiles[i].payload()
             try p.run()
             try input.fileHandleForWriting.write(contentsOf:payload)
         } catch {
-            desired[i]=false;jobs[i]=nil; pipes[i]=nil; state[i]="启动失败"; details[i]=error.localizedDescription;return
+            lines[i].desired=false;lines[i].job=nil; lines[i].pipe=nil; lines[i].state="启动失败"; lines[i].details=error.localizedDescription;return
         }
         DispatchQueue.global().async {
             var pending=Data()
@@ -176,12 +182,13 @@ import AppKit
                 if chunk.isEmpty {break}
                 pending.append(chunk)
                 while let end=pending.firstIndex(of:10) {
-                    let line=String(decoding:pending[..<end],as:UTF8.self)
+                    let event=try? JSONDecoder().decode(EngineEvent.self,from:Data(pending[..<end]))
                     pending.removeSubrange(...end)
+                    guard let event else{continue}
                     DispatchQueue.main.async {
-                        guard self.jobs[i] === p,self.state[i] != "正在断开" else{return}
-                        if line=="需要二次验证码" {
-                            self.state[i]="等待验证码"
+                        guard self.lines.indices.contains(i),self.lines[i].job === p,self.lines[i].state != "正在断开" else{return}
+                        self.lines[i].receive(event)
+                        if event.kind == .challenge {
                             let prompt=NSAlert()
                             prompt.messageText=self.profiles[i].name+" · 二次验证"
                             prompt.informativeText="请输入本次登录的验证码。验证码不会保存。"
@@ -191,47 +198,36 @@ import AppKit
                             prompt.addButton(withTitle:"验证")
                             prompt.addButton(withTitle:"取消")
                             let ok=prompt.runModal() == .alertFirstButtonReturn
-                            guard self.jobs[i] === p,self.desired[i] else{return}
+                            guard self.lines.indices.contains(i),self.lines[i].job === p,self.lines[i].desired else{return}
                             let reply=field.stringValue
                             if !ok || reply.isEmpty || reply.contains(where:{$0.isNewline}) {self.toggle(i);return}
                             try? input.fileHandleForWriting.write(contentsOf:Data("answer \(reply)\n".utf8))
                         }
-                        else if line.hasPrefix("自动重连") {self.since[i]=nil;self.state[i]="等待重连";self.details[i]=line}
-                        else if line.hasPrefix("VPN 已连接") {
-                            self.state[i]="已连接";if self.since[i]==nil{self.since[i]=Date()}
-                            self.details[i]=String(line.dropFirst("VPN 已连接 · ".count))
-                        }
-                        else if line=="等待新验证码" {self.state[i]="等待新验证码";self.details[i]=""}
-                        else if line=="正在拨号" {self.state[i]="正在连接";self.details[i]=""}
-                        else if line=="VPN 已认证"{self.state[i]="配置网络"}
-                        else if line.contains("身份验证失败"){self.details[i]="身份验证失败，请检查账号和凭据"}
-                        else if line.contains("等待系统授权") { self.state[i]="等待授权" }
-                        else if line.contains("AUTH_FAILED") {self.details[i]="身份验证失败"}
-                        else if line.contains("授权取消") {self.desired[i]=false;self.details[i]="已取消授权或网络助手安装失败"}
-                        else if !line.contains("WARNING") && !line.contains("已认证") && !line.contains("连接结束") && !line.contains("未全部成功") && self.details[i].isEmpty {self.details[i]=line}
                     }
                 }
             }
             p.waitUntilExit()
             DispatchQueue.main.async {
-                let stopped=self.state[i]=="正在断开"
-                self.jobs[i]=nil;self.pipes[i]=nil;self.since[i]=nil
-                self.state[i]=stopped ? "未连接":"连接中断"
+                guard self.lines.indices.contains(i), self.lines[i].job === p else { return }
+                self.lines[i].network=nil
+                let stopped=self.lines[i].state=="正在断开"
+                self.lines[i].job=nil;self.lines[i].pipe=nil;self.lines[i].since=nil
+                self.lines[i].state=stopped ? "未连接":"连接中断"
                 if self.deleting.contains(i){self.finishRemoval(i);return}
-                self.desired[i]=false
-                if stopped {self.details[i]=""}
-                else if self.details[i].isEmpty || self.details[i].hasPrefix("utun") || self.details[i].hasPrefix("无匹配路由") {self.details[i]="连接已停止，请检查配置或重新连接"}
+                self.lines[i].desired=false
+                if stopped {self.lines[i].details=""}
+                else if self.lines[i].details.isEmpty || self.lines[i].details.hasPrefix("utun") || self.lines[i].details.hasPrefix("无匹配路由") {self.lines[i].details="连接已停止，请检查配置或重新连接"}
             }
         }
     }
     func all(_ connect:Bool) {
-        for i in indices where desired[i] != connect && state[i] != "正在断开" {toggle(i)}
+        for i in indices where lines[i].desired != connect && lines[i].state != "正在断开" {toggle(i)}
     }
 }
 extension VPN {
     func tint(_ i:Int)->NSColor {
-        if state[i]=="已连接" { return .systemGreen }
-        return desired[i] ? .systemOrange : .systemGray
+        if lines[i].state=="已连接" { return .systemGreen }
+        return lines[i].desired ? .systemOrange : .systemGray
     }
 }
 struct LineCard:View{
@@ -239,9 +235,9 @@ struct LineCard:View{
     let i:Int
     var body:some View{
         let p=vpn.profiles[i]
-        let active=vpn.desired[i] || vpn.jobs[i] != nil
+        let active=vpn.lines[i].desired || vpn.lines[i].job != nil
         let color=Color(nsColor:vpn.tint(i))
-        let compact=vpn.details[i].hasPrefix("utun") && vpn.details[i].count <= 24 && vpn.since[i] != nil
+        let compact=vpn.lines[i].details.hasPrefix("utun") && vpn.lines[i].details.count <= 24 && vpn.lines[i].since != nil
         VStack(alignment:.leading,spacing:13){
             HStack(spacing:12){
                 Image(systemName:p.dynamic ? "shield.lefthalf.filled":"lock.shield.fill")
@@ -265,23 +261,23 @@ struct LineCard:View{
                 .buttonStyle(.plain)
                 .help(active ? "请先断开线路再编辑" : "编辑线路")
                 .accessibilityLabel("编辑线路 " + p.name)
-                Toggle(p.name,isOn:Binding(get:{vpn.desired[i]},set:{_ in vpn.toggle(i)})).toggleStyle(.switch).labelsHidden().tint(.green)
-            }.disabled(vpn.state[i]=="正在断开")
+                Toggle(p.name,isOn:Binding(get:{vpn.lines[i].desired},set:{_ in vpn.toggle(i)})).toggleStyle(.switch).labelsHidden().tint(.green)
+            }.disabled(vpn.lines[i].state=="正在断开")
             Divider()
             HStack(spacing:7){
                 Circle().fill(color).frame(width:8,height:8).padding(3).background(color.opacity(0.13),in:Circle())
-                Text(vpn.state[i]).font(.callout.weight(.medium))
+                Text(vpn.lines[i].state).font(.callout.weight(.medium))
                 Spacer()
                 if compact {
-                    Text(vpn.details[i]).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(vpn.lines[i].details).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     Divider().frame(height:12).padding(.horizontal,3)
                 }
-                if let date=vpn.since[i]{
+                if let date=vpn.lines[i].since{
                     Image(systemName:"clock").foregroundStyle(.secondary)
                     Text(date,style:.timer).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                 }
             }
-            if !vpn.details[i].isEmpty && !compact {Text(vpn.details[i]).font(.caption).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)}
+            if !vpn.lines[i].details.isEmpty && !compact {Text(vpn.lines[i].details).font(.caption).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)}
         }.padding(.horizontal,18).padding(.vertical,17)
          .background(.background,in:RoundedRectangle(cornerRadius:17))
          .shadow(color:.black.opacity(0.035),radius:4,y:2)
@@ -304,7 +300,7 @@ struct Panel:View{
                         }
                         Spacer()
                         if !vpn.indices.isEmpty{
-                            let on=vpn.indices.allSatisfy{vpn.desired[$0]}
+                            let on=vpn.indices.allSatisfy{vpn.lines[$0].desired}
                             Button{vpn.all(!on)}label:{
                                 Label(on ? "全部断开":"全部连接",systemImage:on ? "power":"bolt.fill")
                             }.controlSize(.large).buttonBorderShape(.capsule)
@@ -378,7 +374,7 @@ struct Panel:View{
         menu.delegate=self
         item.menu=menu
         menuNeedsUpdate(menu)
-        observer=vpn.$state.receive(on:RunLoop.main).sink{[weak self] _ in
+        observer=vpn.$lines.receive(on:RunLoop.main).sink{[weak self] _ in
             guard let self else{return}
             self.item.button?.image=Self.menuIcon(connected:self.vpn.count>0)
             self.item.button?.toolTip="RouteLoom · 已连接 \(self.vpn.count) / \(self.vpn.indices.count)"
@@ -417,7 +413,7 @@ struct Panel:View{
                 }
                 UserDefaults.standard.removeObject(forKey:"helperRemoved")
                 if restore && CommandLine.arguments.contains("--restore"){
-                    for i in self.vpn.indices where !self.vpn.desired[i] && CommandLine.arguments.contains(self.vpn.profiles[i].id){
+                    for i in self.vpn.indices where !self.vpn.lines[i].desired && CommandLine.arguments.contains(self.vpn.profiles[i].id){
                         self.vpn.toggle(i)
                     }
                 }
@@ -434,7 +430,7 @@ struct Panel:View{
         if alert.runModal() == .alertSecondButtonReturn {prepareHelper()}
     }
     func updateLine(_ entry:NSMenuItem,_ i:Int){
-        let state=vpn.state[i]
+        let state=vpn.lines[i].state
         entry.title="\(vpn.profiles[i].name)   ·   \(state)"
         let color=vpn.tint(i)
         let image=NSImage(size:NSSize(width:16,height:16),flipped:false){_ in
@@ -468,11 +464,12 @@ struct Panel:View{
                 updateLine(entry,i)
             }
             menu.addItem(.separator())
-            add("全部连接","bolt.fill",#selector(connect)).isEnabled=vpn.indices.contains{!vpn.desired[$0]}
-            add("全部断开","power",#selector(disconnect)).isEnabled=vpn.indices.contains{vpn.desired[$0]}
+            add("全部连接","bolt.fill",#selector(connect)).isEnabled=vpn.indices.contains{!vpn.lines[$0].desired}
+            add("全部断开","power",#selector(disconnect)).isEnabled=vpn.indices.contains{vpn.lines[$0].desired}
         }
         if !vpn.indices.isEmpty {menu.addItem(.separator())}
         add("打开 RouteLoom","macwindow",#selector(showPanel))
+        add(diagnosing ? "正在诊断…" : "网络诊断…","network",#selector(diagnose)).isEnabled = !diagnosing
         add("导入线路…","plus.circle",#selector(importProfile)).isEnabled=vpn.draft==nil
         let settings=add("设置","gearshape",#selector(credentials))
         add(checkingRelease ? "正在检查更新…" : "检查更新…","arrow.triangle.2.circlepath",#selector(checkRelease)).isEnabled = !checkingRelease
@@ -481,6 +478,7 @@ struct Panel:View{
         menu.addItem(.separator())
         add("退出 RouteLoom","rectangle.portrait.and.arrow.right",#selector(quit)).keyEquivalent="q"
     }
+    var diagnosing = false
     private var checkingRelease = false
     @objc func checkRelease() {
         guard !checkingRelease else { return }
@@ -506,7 +504,7 @@ struct Panel:View{
         }
     }
     @objc func change(_ sender:NSMenuItem){
-        if vpn.state[sender.tag] != "正在断开" { vpn.toggle(sender.tag) }
+        if vpn.lines[sender.tag].state != "正在断开" { vpn.toggle(sender.tag) }
     }
     @objc func importProfile(){showPanel();if vpn.draft==nil{vpn.edit()}}
     @objc func connect(){vpn.all(true)}

@@ -105,7 +105,7 @@ fn ensure_helper() -> Result<()> {
             .context("安装路径无效")?
             .join("../Resources/install.sh");
         ensure!(installer.is_file(), "请从 RouteLoom.app 安装网络助手");
-        println!("等待系统授权");
+        event("authorization","等待系统授权");
         let status = Command::new("/usr/bin/osascript")
             .args(["-e", INSTALL_SCRIPT, "--"])
             .arg(installer)

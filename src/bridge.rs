@@ -98,24 +98,60 @@ fn utun() -> Result<(Sock, String)> {
         Ok((sock, name))
     }
 }
-fn bridge(
+struct Tunnel {
     mac: Mac,
-    s: &Sock,
     ip: Ip,
     gw: Ip,
-    pushed: &[PushedRoute],
-    pushed_dns: &Dns,
-    mut path: Option<PathWatch>,
+    routes: Vec<PushedRoute>,
+    dns: Dns,
+    path: Option<PathWatch>,
+}
+fn bridge(
+    tunnel: Tunnel,
+    s: &Sock,
     child: &mut std::process::Child,
     session: &mut Session,
     profile: &Profile,
 ) -> Result<()> {
+    let Tunnel {
+        mac,
+        ip,
+        gw,
+        routes: pushed,
+        dns: pushed_dns,
+        mut path,
+    } = tunnel;
     loop {
         if stopped() {
             return Ok(());
         }
-        let mut stamp = route_stamp()?;
-        let plan = route_plan(profile, pushed, ip, gw)?;
+        let dir = route_dir()?;
+        let lock = fs::File::open(dir.join("Pushed"))?;
+        checked(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) })?;
+        let mut stamp = route_stamp(&dir)?;
+        let prepare = |local| route_plan_in(&dir, &profile.id, &pushed, ip, gw, local);
+        let candidate = prepare(stamp.local.clone())?;
+        let mut dns = pushed_dns.reachable(&candidate.routes, gw);
+        dns.smart = profile.smart_dns;
+        dns.enhanced = profile.smart_dns && profile.inspect_all_dns;
+        let (plan, network) = candidate.activate(|ips| {
+            ensure!(!stopped(), "已停止");
+            let network = if ips.is_empty() && dns.servers.is_empty() {
+                // A valid connected line can have its entire range reserved by peers.
+                validate_request(unsafe { libc::getuid() }, ip, gw, ips, &stamp.local)?;
+                None
+            } else {
+                let proxy = profile
+                    .proxy_domains
+                    .as_ref()
+                    .map(|custom| proxy_domains(custom, &pushed_dns.domains))
+                    .transpose()?;
+                Some(authorized(ip, gw, ips, &dns, proxy.as_deref())?)
+            };
+            ensure!(!stopped() && child.try_wait()?.is_none(), "OpenVPN 已断开");
+            Ok(network)
+        })?;
+        drop(lock);
         let ips = plan.as_slice();
         let mut last = std::time::Instant::now();
         let mut changed = || -> Result<bool> {
@@ -123,76 +159,56 @@ fn bridge(
                 return Ok(false);
             }
             last = std::time::Instant::now();
-            let current = route_stamp()?;
+            let current = route_stamp(&dir)?;
             if current == stamp {
                 return Ok(false);
             }
+            let next = prepare(current.local.clone())?;
             stamp = current;
-            Ok(route_plan(profile, pushed, ip, gw)? != plan)
+            Ok(next.routes != plan)
         };
-        let mut dns = pushed_dns.reachable(ips, gw);
-        dns.smart = profile.smart_dns;
-        if ips.is_empty() && dns.servers.is_empty() {
-            session.interface = None;
-            session.healthy = true;
-            println!("VPN 已连接 · 无匹配路由");
+        session.healthy = true;
+        let Some(network) = network else {
+            event("online", "无匹配路由");
             while !stopped() && !changed()? {
                 ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
                 thread::sleep(Duration::from_millis(300))
             }
             continue;
-        }
-        let proxy = profile
-            .proxy_domains
-            .as_ref()
-            .map(|custom| proxy_domains(custom, &pushed_dns.domains))
-            .transpose()?;
-        let mut applied = true;
-        let mut lease = None;
-        let mut _local_dns = None;
-        if dns.smart || proxy.is_some()
-            || !dns.servers.is_empty()
-            || !session
-                .interface
-                .as_ref()
-                .is_some_and(|(i, g, t, _, _, control)| {
-                    *i == ip && *g == gw && t == ips
-                        && control.as_ref().is_none_or(|s| guard::active(s, 0))
-                })
-        {
-            session.interface = None;
-            if stopped() {
-                return Ok(());
-            }
-            let (tun, name) = if unsafe { libc::geteuid() } == 0 {
-                let pair = configure(ip, gw, ips)?;
-                if !dns.servers.is_empty() {
-                    _local_dns = Some(dns.install(&pair.1)?);
-                }
-                pair
-            } else {
-                let (tun, name, control, ok) = authorized(ip, gw, ips, &dns, proxy.as_deref())?;
-                applied = ok;
-                lease = control;
-                (tun, name)
-            };
-            session.interface = Some((ip, gw, ips.to_vec(), tun, name, lease));
-        }
-        let (_, _, _, tun, name, lease) = session.interface.as_ref().unwrap();
-        ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
-        session.healthy = true;
-        let warning = if applied {
-            ""
-        } else {
-            " · 代理例外待重试"
         };
-        println!("VPN 已连接 · {name} · {} 条路由{warning}", ips.len());
-        let mut fds = [
-            s.as_raw_fd(),
-            tun.as_raw_fd(),
-            lease.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-        ]
-        .map(|fd| libc::pollfd {
+        let Interface {
+            tun,
+            name,
+            control: lease,
+            status,
+        } = &network;
+        let report = |flags: u8| {
+            let mut message = format!("{name} · {} 条路由", ips.len());
+            if flags & CONFLICT != 0 {
+                message.push_str(" · 部分路由冲突");
+            }
+            if flags & PROXY_PENDING != 0 {
+                message.push_str(" · 代理例外待重试");
+            }
+            message.push_str(match flags & DNS_MASK {
+                DNS_PENDING => " · DNS 配置中",
+                DNS_FALLBACK => " · DNS 已回退",
+                DNS_FAILED => " · 智能 DNS 不可用",
+                _ => "",
+            });
+            if env::args().any(|a| a == "--events") {
+                println!(
+                    "{}",
+                    serde_json::json!({"kind":"online","message":message,
+                    "network":{"interface":name,"routes":ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "servers":dns.servers,"domains":dns.domains,"full":dns.full}})
+                );
+            } else {
+                println!("VPN 已连接 · {message}");
+            }
+        };
+        report(*status);
+        let mut fds = [s.as_raw_fd(), tun.as_raw_fd(), lease.as_raw_fd()].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
@@ -204,9 +220,7 @@ fn bridge(
         let mut from_vpn = PacketIo::default();
         while !stopped() && !changed()? {
             ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
-            if let Err(e) = checked(unsafe {
-                libc::poll(fds.as_mut_ptr(), if lease.is_some() { 3 } else { 2 }, 500)
-            }) {
+            if let Err(e) = checked(unsafe { libc::poll(fds.as_mut_ptr(), 3, 500) }) {
                 if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
@@ -220,9 +234,8 @@ fn bridge(
             if fds[2].revents & libc::POLLIN != 0 {
                 use std::io::Read;
                 let mut status = [0];
-                lease.as_ref().context("网络助手已退出")?.read_exact(&mut status)?;
-                let notice = if status[0] == 1 { " · 部分路由冲突" } else { "" };
-                println!("VPN 已连接 · {name} · {} 条路由{notice}{warning}", ips.len());
+                (&*lease).read_exact(&mut status)?;
+                report(status[0]);
             }
             if fds[0].revents & 1 != 0 {
                 let n = from_vpn
@@ -293,19 +306,20 @@ fn configure(ip: Ip, gw: Ip, ips: &[PushedRoute]) -> Result<(Sock, String)> {
             .success(),
         "配置接口失败"
     );
-    for dst in ips {
-        if let Err(err) = add_business_route(dst, &name) {
-            // A pre-existing TUN entry is handled by the lease monitor.
-            if !guard::occupied(*dst) { return Err(err); }
-        }
-    }
+    manager::install(&name, ips)?;
     Ok((tun, name))
 }
 
 fn add_business_route(dst: &PushedRoute, name: &str) -> Result<()> {
     let result = Command::new("/sbin/route")
-        .args(["-n", "add", if dst.prefix == 32 { "-host" } else { "-net" },
-            &dst.to_string(), "-interface", name])
+        .args([
+            "-n",
+            "add",
+            if dst.prefix == 32 { "-host" } else { "-net" },
+            &dst.to_string(),
+            "-interface",
+            name,
+        ])
         .output()?;
     ensure!(result.status.success(), "路由失败 {dst}");
     Ok(())
