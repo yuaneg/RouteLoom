@@ -100,10 +100,15 @@ struct Profile: Codable,Identifiable {
         try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:temp.path)
         guard rename(temp.path, file.path) == 0 else { throw Failure("无法更新线路列表") }
     }
-    func payload()throws->Data{
+    static var preferMihomoDNS:Bool {
+        get { !UserDefaults.standard.bool(forKey:"disableMihomoDNS") }
+        set { UserDefaults.standard.set(!newValue,forKey:"disableMihomoDNS") }
+    }
+    func payload(preferMihomo:Bool=Profile.preferMihomoDNS)throws->Data{
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]
         fields["smartDNS"]=smartDNSEnabled
         fields["multiVPNDNS"]=multiVPNEnabled
+        fields["mihomoDNS"]=multiVPNEnabled && preferMihomo
         fields["inspectAllDNS"]=multiVPNEnabled || inspectAllDNS == true
         if !multiVPNEnabled { fields.removeValue(forKey:"dnsOnlyDomains") }
         if let credential {fields["secret"]=try Vault.read(credential)}

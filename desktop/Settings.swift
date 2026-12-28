@@ -3,6 +3,11 @@ import AppKit
 extension Delegate {
     func settingsMenu()->NSMenu {
         let menu=NSMenu(title:"设置")
+        let dns=menu.addItem(withTitle:"匹配虚拟网卡 DNS（含 Mihomo）",action:#selector(toggleMihomoDNS),keyEquivalent:"")
+        dns.target=self
+        dns.state=Profile.preferMihomoDNS ? .on : .off
+        dns.toolTip="多 VPN 智能解析同时查询主网络和可用的虚拟网卡 DNS，按路由选择答案。更改后重新连接所有线路生效。"
+        menu.addItem(.separator())
         for (title,icon,action) in [
             ("凭据管理","key",#selector(credentials)),
             ("网络助手管理","shield.lefthalf.filled",#selector(networkSettings)),
@@ -13,6 +18,13 @@ extension Delegate {
             entry.target=self
         }
         return menu
+    }
+
+    @objc func toggleMihomoDNS(){
+        Profile.preferMihomoDNS.toggle()
+        if vpn.indices.contains(where:{vpn.lines[$0].desired && vpn.profiles[$0].multiVPNEnabled}) {
+            message("重新连接后生效","请在方便时断开并重新连接所有开启了多 VPN 智能解析的线路。当前连接会保持原设置。")
+        }
     }
 
     private func message(_ title:String,_ text:String){

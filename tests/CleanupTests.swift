@@ -48,12 +48,15 @@ import Security
         precondition(fields["smartDNS"] as? Bool == true)
         precondition(fields["inspectAllDNS"] as? Bool == true && smart.proxyDomains == nil)
         precondition(fields["multiVPNDNS"] as? Bool == true)
+        let auto=try JSONSerialization.jsonObject(with:smart.payload(preferMihomo:true)) as! [String:Any]
+        let native=try JSONSerialization.jsonObject(with:smart.payload(preferMihomo:false)) as! [String:Any]
+        precondition(auto["mihomoDNS"] as? Bool == true && native["mihomoDNS"] as? Bool == false)
         precondition(fields["dnsOnlyDomains"] as? [String] == ["corp.example","internal.example"])
         precondition((try? Profile.parseDNSDomains("*.corp.example")) == nil)
         smart.multiVPNDNS=false
         let off=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
         precondition(off["multiVPNDNS"] as? Bool == false && off["dnsOnlyDomains"] == nil)
-        precondition(off["inspectAllDNS"] as? Bool == false)
+        precondition(off["inspectAllDNS"] as? Bool == false && off["mihomoDNS"] as? Bool == false)
         var legacy=Profile()
         legacy.inspectAllDNS=nil
         legacy.multiVPNDNS=nil

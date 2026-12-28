@@ -137,6 +137,7 @@ fn bridge(
         dns.smart = profile.smart_dns;
         dns.enhanced = profile.smart_dns && profile.inspect_all_dns;
         dns.multi = profile.multi_dns;
+        dns.native_only = profile.multi_dns && !profile.prefer_mihomo;
         let (plan, network) = candidate.activate(|ips| {
             ensure!(!stopped(), "已停止");
             let network = if ips.is_empty() && dns.servers.is_empty() {

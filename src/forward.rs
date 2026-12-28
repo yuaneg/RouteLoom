@@ -16,6 +16,8 @@ use std::{
     time::Instant,
 };
 
+mod interfaces;
+mod mihomo;
 mod multi;
 
 struct Line {
@@ -111,11 +113,22 @@ fn owner(lines: &Lines, ip: Ip) -> Option<&Line> {
 }
 #[derive(Clone, PartialEq, Default)]
 struct Upstream {
+    extra: interfaces::Resolvers,
     #[cfg(test)]
     port: Option<u16>,
     index: u32,
     servers: Vec<Ip>,
 }
+impl Upstream {
+    fn available(&self) -> bool {
+        self.extra.mihomo.is_some() || !self.extra.tunnels.is_empty() || !self.servers.is_empty()
+    }
+}
+
+fn use_mihomo(lines: &Lines) -> bool {
+    lines.iter().any(|l| l.dns.multi) && !lines.iter().any(|l| l.dns.native_only)
+}
+
 fn primary() -> Upstream {
     extern "C" {
         fn rl_primary_dns(out: *mut u8) -> u32;
@@ -133,6 +146,7 @@ fn primary() -> Upstream {
         })
         .collect();
     Upstream {
+        extra: Default::default(),
         index,
         servers,
         #[cfg(test)]
@@ -222,6 +236,7 @@ fn protect(lines: &Lines, m: &Message) -> Result<()> {
 #[derive(Default)]
 struct Health {
     preferences: Mutex<multi::Preferences>,
+    pending: mihomo::Pending,
     failures: std::sync::atomic::AtomicUsize,
 }
 impl Health {
@@ -292,12 +307,18 @@ struct Query<'a> {
 impl Query<'_> {
     fn answer(&self, lines: &Lines, host: &str) -> Option<Answer> {
         let selected = choose(lines, host);
-        if selected.is_some_and(|l| scope(l, host).is_none())
-            && lines.iter().any(|l| l.dns.multi && l.dns.full)
+        if selected.is_none_or(|l| scope(l, host).is_none())
+            && lines
+                .iter()
+                .any(|l| l.dns.multi && (l.dns.full || selected.is_none()))
         {
             multi::resolve(self, lines, host)
         } else {
-            self.lookup(selected, false)
+            let answer = self.lookup(selected, false);
+            if selected.is_none() && !self.base.servers.is_empty() {
+                self.health.record(answer.is_some());
+            }
+            answer
         }
     }
 
@@ -311,6 +332,17 @@ impl Query<'_> {
         let port = line.and_then(|l| l.port).or(self.base.port).unwrap_or(53);
         #[cfg(not(test))]
         let port = 53;
+        self.send_to(servers, iface, port, line, compare)
+    }
+
+    fn send_to(
+        &self,
+        servers: &[Ip],
+        iface: u32,
+        port: u16,
+        line: Option<&Line>,
+        compare: bool,
+    ) -> Option<Answer> {
         if servers.is_empty() {
             return None;
         }
@@ -340,14 +372,8 @@ impl Query<'_> {
                 {
                     continue;
                 }
-                if line.is_none() {
-                    self.health.record(true);
-                }
                 return Some((bytes, m));
             }
-        }
-        if line.is_none() {
-            self.health.record(false);
         }
         None
     }
@@ -499,7 +525,7 @@ fn registration(lines: &Lines, base: &Upstream) -> Option<Dns> {
         .collect();
     let full = lines
         .iter()
-        .any(|l| l.dns.full || (l.dns.enhanced && !base.servers.is_empty()));
+        .any(|l| l.dns.full || (l.dns.enhanced && base.available()));
     if full {
         domains.insert(String::new());
     }
@@ -539,6 +565,9 @@ pub(super) fn supervise() {
     let mut prev = None;
     let mut fallback = Vec::new();
     let mut retry_at = Instant::now();
+    let mut scan_at = Instant::now();
+    let mut detected = interfaces::Resolvers::default();
+    let mut last_mode = None;
     loop {
         let mut lines = LINES.lock().unwrap();
         while lines.is_empty() {
@@ -548,6 +577,7 @@ pub(super) fn supervise() {
             fallback.clear();
             retry_at = Instant::now();
             prev = None;
+            last_mode = None;
             lines = CHANGE.wait(lines).unwrap();
         }
         let snapshot = lines.clone();
@@ -559,7 +589,21 @@ pub(super) fn supervise() {
         let base = if Instant::now() < retry_at || !snapshot.iter().any(|l| l.dns.enhanced) {
             Upstream::default()
         } else {
-            primary()
+            let mut upstream = primary();
+            let mode = snapshot
+                .iter()
+                .any(|l| l.dns.multi)
+                .then(|| use_mihomo(&snapshot));
+            if let Some(prefer) = mode {
+                if Instant::now() >= scan_at || mode != last_mode {
+                    detected = interfaces::Resolvers::discover(prefer);
+                    scan_at = Instant::now() + Duration::from_secs(5);
+                }
+                upstream.extra = detected.clone();
+                upstream.extra.exclude_managed(&snapshot);
+            }
+            last_mode = mode;
+            upstream
         };
         let desired = registration(&snapshot, &base).map(|cfg| (cfg, base));
         if desired != prev
@@ -597,9 +641,7 @@ pub(super) fn supervise() {
             } else if running.is_some()
                 && (!line.dns.servers.is_empty()
                     || (line.dns.enhanced
-                        && prev
-                            .as_ref()
-                            .is_some_and(|(_, base)| !base.servers.is_empty())))
+                        && prev.as_ref().is_some_and(|(_, base)| base.available())))
             {
                 0
             } else if fallback.iter().any(|(id, _)| *id == line.grant) {
@@ -710,6 +752,7 @@ mod tests {
         let port = udp.local_addr()?.port();
         let tcp = TcpListener::bind(udp.local_addr()?)?;
         let up = Upstream {
+            extra: Default::default(),
             index: index("lo0"),
             servers: vec![Ip::LOCALHOST],
             port: Some(port),
@@ -861,6 +904,7 @@ fn resolver_crash_cleanup() -> Result<()> {
         };
         let mock = UdpSocket::bind((Ip::LOCALHOST, 0))?;
         let up = Upstream {
+            extra: Default::default(),
             index: index("lo0"),
             servers: vec![Ip::LOCALHOST],
             port: Some(mock.local_addr()?.port()),

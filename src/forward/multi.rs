@@ -1,4 +1,4 @@
-// Only unscoped questions with an opted-in full resolver reach this module.
+// Only unscoped questions with multi-VPN DNS enabled reach this module.
 // Keep complete, original DNS responses. Never splice records or extend a TTL.
 use super::*;
 use hickory_proto::rr::RecordType;
@@ -10,9 +10,15 @@ static UPSTREAMS: LazyLock<Mutex<Workers<64>>> = LazyLock::new(Mutex::default);
 const MAX_HOSTS: usize = 1024;
 const MAX_TTL: u32 = 300;
 
-// None denotes the primary interface. A VPN identity is a unique grant,
-// not a utun name or index that macOS can reuse across connections.
-type Source = Option<u64>;
+// Grants are unique across reconnects. External resolvers are scoped to
+// the current listener, which restarts on interface or DNS changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Native,
+    Mihomo(u32),
+    Tunnel(u32),
+    Vpn(u64),
+}
 
 #[derive(Clone, Copy)]
 struct Preference {
@@ -84,19 +90,101 @@ pub(super) fn addresses(message: &Message) -> impl Iterator<Item = Ip> + '_ {
     })
 }
 
+#[derive(Clone)]
+enum Target {
+    Vpn(Arc<Line>),
+    Native,
+    Tunnel(u32),
+    Mihomo(mihomo::Endpoint),
+}
+impl Target {
+    fn source(&self) -> Source {
+        match self {
+            Self::Vpn(l) => Source::Vpn(l.grant),
+            Self::Native => Source::Native,
+            Self::Tunnel(i) => Source::Tunnel(*i),
+            Self::Mihomo(p) => Source::Mihomo(p.tunnel),
+        }
+    }
+    fn ask(&self, q: &Query<'_>) -> Option<Answer> {
+        match self {
+            Self::Vpn(l) => q.lookup(Some(l), true),
+            Self::Native => q.lookup(None, true),
+            Self::Tunnel(i) => {
+                if !guard::is_tun(*i) {
+                    return None;
+                }
+                q.send_to(q.base.extra.tunnels.get(i)?, *i, 53, None, true)
+            }
+            Self::Mihomo(p) => p
+                .current()
+                .then(|| q.health.pending.lookup(q, *p))
+                .flatten(),
+        }
+    }
+}
+
+// Read unscoped IPv4 routes once per comparison. A tunnel's catch-all
+// must never outrank an explicit RouteLoom VPN grant.
+struct Paths {
+    primary: u32,
+    rows: Vec<guard::Entry>,
+}
+impl Paths {
+    fn read(base: &Upstream) -> Self {
+        let extra = &base.extra;
+        #[cfg(test)]
+        if extra.mihomo.is_some_and(|p| p.tunnel == u32::MAX) {
+            return Self {
+                primary: base.index,
+                rows: vec![(
+                    PushedRoute {
+                        net: Ip::UNSPECIFIED,
+                        prefix: 0,
+                    },
+                    u32::MAX,
+                )],
+            };
+        }
+        let rows = if extra.mihomo.is_some() || !extra.tunnels.is_empty() {
+            guard::paths().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self {
+            primary: base.index,
+            rows,
+        }
+    }
+    fn match_source(&self, source: Source, ip: Ip) -> Option<u32> {
+        let iface = match source {
+            Source::Native => self.primary,
+            Source::Tunnel(i) | Source::Mihomo(i) => i,
+            Source::Vpn(_) => return None,
+        };
+        let (prefix, owner) = self
+            .rows
+            .iter()
+            .filter(|(net, _)| net.covers(ip))
+            .map(|(net, i)| (net.prefix, *i))
+            .max_by_key(|(bits, _)| *bits)
+            .unwrap_or((0, self.primary));
+        (owner == iface).then_some(prefix)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
-    // A routed answer wins. Without one, let the client retry an incomplete
-    // result over TCP before accepting an unscoped public address.
     prefix: u32,
     own_route: bool,
     truncated: bool,
     positive: bool,
+    egress: Option<u32>,
     local: bool,
     order: std::cmp::Reverse<Source>,
 }
 
-fn rank(lines: &Lines, source: Source, message: &Message) -> Rank {
+fn rank(lines: &Lines, source: Source, message: &Message, paths: &Paths) -> Rank {
     let valid =
         message.metadata.response_code == ResponseCode::NoError && !message.metadata.truncation;
     let mut result = Rank {
@@ -104,7 +192,8 @@ fn rank(lines: &Lines, source: Source, message: &Message) -> Rank {
         truncated: message.metadata.truncation,
         prefix: 0,
         own_route: false,
-        local: source.is_none(),
+        egress: None,
+        local: !matches!(source, Source::Vpn(_)),
         order: std::cmp::Reverse(source),
     };
     if valid && message.queries[0].query_type() == RecordType::A {
@@ -112,11 +201,13 @@ fn rank(lines: &Lines, source: Source, message: &Message) -> Rank {
         for ip in addresses(message) {
             result.positive = true;
             if let Some((prefix, owner)) = route(lines, ip) {
-                let own = source == Some(owner.grant);
+                let own = source == Source::Vpn(owner.grant);
                 if (prefix, own) > (result.prefix, result.own_route) {
                     result.prefix = prefix;
                     result.own_route = own;
                 }
+            } else {
+                result.egress = result.egress.max(paths.match_source(source, ip));
             }
         }
     }
@@ -124,7 +215,7 @@ fn rank(lines: &Lines, source: Source, message: &Message) -> Rank {
 }
 
 fn reusable(rank: Rank) -> bool {
-    rank.positive && (rank.own_route || (rank.local && rank.prefix == 0))
+    rank.positive && (rank.own_route || (rank.local && rank.prefix == 0 && rank.egress.is_some()))
 }
 
 pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<Answer> {
@@ -132,12 +223,17 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
     let mut sources: Vec<_> = lines
         .iter()
         .filter(|l| l.dns.multi && l.dns.full && !l.dns.servers.is_empty())
-        .map(|l| Some(l.clone()))
+        .map(|l| Target::Vpn(l.clone()))
         .collect();
-    if !query.base.servers.is_empty() {
-        sources.push(None);
+    let base = query.base;
+    sources.extend(base.extra.tunnels.keys().copied().map(Target::Tunnel));
+    if !base.servers.is_empty() {
+        sources.push(Target::Native);
     }
-    let id = |l: &Option<Arc<Line>>| l.as_ref().map(|l| l.grant);
+    if let Some(proxy) = base.extra.mihomo {
+        sources.push(Target::Mihomo(proxy));
+    }
+    let paths = Paths::read(base);
     let mut best = None;
     let mut complete = true;
     let preferred = query
@@ -146,17 +242,42 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
         .lock()
         .unwrap()
         .get(lines, host, Instant::now());
-    // Non-A records cannot be matched against IPv4 routes. Prefer the source
-    // learned for this host, otherwise use the local resolver first.
-    let first = preferred.or_else(|| (!is_a).then_some(None));
-    if let Some(pos) = sources.iter().position(|l| Some(id(l)) == first) {
-        let source = sources.remove(pos);
-        if let Some(answer) = query.lookup(source.as_deref(), true) {
-            let score = rank(lines, id(&source), &answer.1);
-            if (is_a && reusable(score)) || (!is_a && (preferred.is_some() || score.positive)) {
+    // A new physical or proxy answer can now be a routed VPN address. Keep
+    // comparing external sources when more than one is available. A learned
+    // VPN source stays private until it expires or stops matching.
+    let first = if is_a {
+        preferred.filter(|s| {
+            matches!(s, Source::Vpn(_))
+                || (base.extra.mihomo.is_none() && base.extra.tunnels.is_empty())
+        })
+    } else {
+        preferred.or_else(|| sources.last().map(Target::source))
+    };
+    let mut external = None;
+    let mut observed = |source, ok| {
+        if !matches!(source, Source::Vpn(_)) {
+            external = Some(ok || external.unwrap_or(false));
+        }
+    };
+    if let Some(pos) = sources.iter().position(|l| Some(l.source()) == first) {
+        let target = sources.remove(pos);
+        let source = target.source();
+        let answer = target.ask(query);
+        observed(source, answer.is_some());
+        if let Some(answer) = answer {
+            let score = rank(lines, source, &answer.1, &paths);
+            if (is_a && reusable(score))
+                || (!is_a
+                    && (preferred.is_some()
+                        || score.positive
+                        || matches!(source, Source::Mihomo(_))))
+            {
+                if score.local {
+                    query.health.record(true);
+                }
                 return Some(answer);
             }
-            best = Some((score, id(&source), answer));
+            best = Some((score, source, answer));
         } else {
             complete = false;
         }
@@ -164,13 +285,13 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
             query.health.preferences.lock().unwrap().hosts.remove(host);
         }
     }
-
     let mut consider = |source, answer: Option<Answer>| {
+        observed(source, answer.is_some());
         let Some(answer) = answer else {
             complete = false;
             return;
         };
-        let score = rank(lines, source, &answer.1);
+        let score = rank(lines, source, &answer.1, &paths);
         if best
             .as_ref()
             .is_none_or(|(previous, _, _)| score > *previous)
@@ -178,8 +299,6 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
             best = Some((score, source, answer));
         }
     };
-    // The request worker handles one lookup (normally the local DNS).
-    // Other queries run concurrently, with a shared time budget.
     if let Some(current) = sources.pop() {
         let deadline = Instant::now() + LIMIT + Duration::from_millis(200);
         let (tx, rx) = mpsc::channel();
@@ -188,11 +307,11 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
             let request = Arc::new((
                 query.raw.to_vec(),
                 query.message.clone(),
-                query.base.clone(),
+                base.clone(),
                 query.health.clone(),
             ));
             let tcp = query.tcp;
-            for source in sources {
+            for target in sources {
                 let tx = tx.clone();
                 let request = request.clone();
                 let task = Box::new(move || {
@@ -203,15 +322,14 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
                         health: &request.3,
                         tcp,
                     };
-                    let result = q.lookup(source.as_deref(), true);
-                    let _ = tx.send((id(&source), result));
+                    let _ = tx.send((target.source(), target.ask(&q)));
                     Ok(())
                 });
                 let _ = UPSTREAMS.lock().unwrap().dispatch(task);
             }
         }
         drop(tx);
-        consider(id(&current), query.lookup(current.as_deref(), true));
+        consider(current.source(), current.ask(query));
         for _ in 0..count {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok((source, answer)) => consider(source, answer),
@@ -221,6 +339,9 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
                 }
             }
         }
+    }
+    if let Some(ok) = external {
+        query.health.record(ok);
     }
     let (score, source, answer) = best?;
     if is_a && reusable(score) && (complete || score.own_route) {

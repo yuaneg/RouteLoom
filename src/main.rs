@@ -56,6 +56,7 @@ struct Profile {
     smart_dns: bool,
     inspect_all_dns: bool,
     multi_dns: bool,
+    prefer_mihomo: bool,
     dns_only: Vec<String>,
     proxy_domains: Option<Vec<String>>,
     id: String,
@@ -143,6 +144,7 @@ impl Profile {
         ensure!(valid_dns_domains(&dns_only), "专用 DNS 域名无效");
         Ok(Self {
             multi_dns,
+            prefer_mihomo: multi_dns && v["mihomoDNS"].as_bool().unwrap_or(true),
             dns_only,
             health_target: health::target(v["healthTarget"].as_str().unwrap_or_default())?,
             inspect_all_dns: multi_dns || inspect.unwrap_or(false),

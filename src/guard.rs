@@ -4,6 +4,12 @@ use std::mem::size_of;
 pub(super) type Entry = (PushedRoute, u32);
 
 pub(super) fn snapshot() -> Result<Vec<Entry>> {
+    Ok(paths()?.into_iter().filter(|(r, _)| r.prefix > 0).collect())
+}
+
+// DNS egress selection also needs a real default route owned by a tunnel.
+// Route repair continues to ignore defaults.
+pub(super) fn paths() -> Result<Vec<Entry>> {
     let mut mib = [
         libc::CTL_NET,
         libc::PF_ROUTE,
@@ -67,7 +73,7 @@ fn decode(mut data: &[u8]) -> Result<Vec<Entry>> {
         } else {
             u32::from_be_bytes(mask).leading_ones()
         };
-        if let Some(net) = dst.filter(|_| prefix > 0) {
+        if let Some(net) = dst.filter(|net| prefix > 0 || net.is_unspecified()) {
             rows.push((PushedRoute { net, prefix }, h.rtm_index.into()));
         }
     }

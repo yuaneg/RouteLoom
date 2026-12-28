@@ -29,6 +29,7 @@ struct Dns {
     smart: bool,
     enhanced: bool,
     multi: bool,
+    native_only: bool,
     only: Vec<String>,
     // RouteLoom never installs a default IP route. Automatic therefore uses
     // split DNS unless the server explicitly requests full DNS.
@@ -92,6 +93,7 @@ impl Dns {
                 smart: self.smart,
                 enhanced: self.enhanced,
                 multi: true,
+                native_only: self.native_only,
                 only: self.only.clone(),
                 ..Dns::default()
             };
@@ -126,7 +128,9 @@ impl Dns {
     fn encode(&self) -> String {
         self.smart
             .then(|| {
-                if self.multi {
+                if self.multi && self.native_only {
+                    "local-forward-multi-native\n"
+                } else if self.multi {
                     "local-forward-multi\n"
                 } else if self.enhanced {
                     "local-forward-all\n"
@@ -151,12 +155,16 @@ impl Dns {
             .collect()
     }
     fn decode(data: &str, routes: &[PushedRoute], gw: Ip) -> Result<Self> {
+        let native_only = data.starts_with("local-forward-multi-native\n");
         let mut dns = Self {
-            multi: data.starts_with("local-forward-multi\n"),
+            native_only,
+            multi: native_only || data.starts_with("local-forward-multi\n"),
             ..Self::default()
         };
         let enhanced = dns.multi || data.starts_with("local-forward-all\n");
-        let marker = if dns.multi {
+        let marker = if native_only {
+            "local-forward-multi-native\n"
+        } else if dns.multi {
             "local-forward-multi\n"
         } else if enhanced {
             "local-forward-all\n"
@@ -379,6 +387,8 @@ fn multi_dns_wire_scope_and_validation() -> Result<()> {
     ] {
         assert!(Dns::decode(bad, &[], gw).is_err());
     }
+    dns.native_only = true;
+    assert_eq!(Dns::decode(&dns.encode(), &[], gw)?, dns);
     dns.servers.clear();
     let restricted = dns.reachable(&[], gw);
     assert_eq!(restricted.only, ["private.example"]);

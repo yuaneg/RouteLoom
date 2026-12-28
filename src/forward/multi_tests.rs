@@ -75,6 +75,7 @@ impl Mock {
     }
     fn base(&self) -> Upstream {
         Upstream {
+            extra: Default::default(),
             port: Some(self.port),
             index: index("lo0"),
             servers: vec![Ip::LOCALHOST],
@@ -205,16 +206,16 @@ fn preference_is_bounded_and_does_not_extend_dns_ttl() {
     let lines = vec![line("", "10.2.0.0/16", true)];
     let t = Instant::now();
     assert_eq!(cache.get(&lines, HOST, t), None);
-    cache.remember(&lines, HOST, Some(1), 2, t);
+    cache.remember(&lines, HOST, Source::Vpn(1), 2, t);
     assert_eq!(
         cache.get(&lines, HOST, t + Duration::from_secs(1)),
-        Some(Some(1))
+        Some(Source::Vpn(1))
     );
     assert_eq!(cache.get(&lines, HOST, t + Duration::from_secs(2)), None);
-    cache.remember(&lines, HOST, None, 0, t);
+    cache.remember(&lines, HOST, Source::Native, 0, t);
     assert_eq!(cache.get(&lines, HOST, t), None);
     for i in 0..MAX_HOSTS + 3 {
-        cache.remember(&lines, &i.to_string(), None, 5000, t);
+        cache.remember(&lines, &i.to_string(), Source::Native, 5000, t);
     }
     assert_eq!(cache.hosts.len(), MAX_HOSTS);
     assert_eq!(cache.get(&lines, "9", t + Duration::from_secs(301)), None);
@@ -225,21 +226,22 @@ fn cname_route_matches_but_an_unrelated_address_cannot_win() -> Result<()> {
     use hickory_proto::rr::{rdata::CNAME, Name, Record};
     let mut message = Message::from_vec(&reply(RAW))?;
     let lines = vec![line("", "10.2.0.0/16", true)];
+    let paths = Paths::read(&Upstream::default());
     let alias = Name::from_ascii("backend.corp.test.")?;
     let mut target = message.answers[0].clone();
     target.name = alias.clone();
     target.data = RData::A(Ip::from(B).into());
     message.answers.push(target);
-    assert_eq!(rank(&lines, Some(1), &message).prefix, 0);
+    assert_eq!(rank(&lines, Source::Vpn(1), &message, &paths).prefix, 0);
     message.answers[0] = Record::from_rdata(
         message.queries[0].name().clone(),
         4,
         RData::CNAME(CNAME(alias)),
     );
-    assert_eq!(rank(&lines, Some(1), &message).prefix, 16);
+    assert_eq!(rank(&lines, Source::Vpn(1), &message, &paths).prefix, 16);
     assert_eq!(addresses(&message).collect::<Vec<_>>(), [Ip::from(B)]);
     message.metadata.truncation = true;
-    assert!(!reusable(rank(&lines, Some(1), &message)));
+    assert!(!reusable(rank(&lines, Source::Vpn(1), &message, &paths)));
     Ok(())
 }
 
@@ -284,4 +286,205 @@ fn old_full_mode_is_unchanged_and_unselected_lines_are_excluded() {
     Arc::get_mut(&mut lines[1]).unwrap().dns.multi = true;
     assert_eq!(lookup(&lines, &local, &Arc::default()), B);
     assert_eq!((local.count(), a.count(), b.count()), (1, 1, 1));
+}
+
+fn via_proxy(lines: &Lines, proxy: &Mock, local: &Mock, health: &Arc<Health>) -> Option<Answer> {
+    let mut base = local.base();
+    if use_mihomo(lines) {
+        base.extra.mihomo = Some(mihomo::Endpoint::mock(proxy.port));
+    }
+    let q = Query {
+        raw: RAW,
+        message: &Message::from_vec(RAW).unwrap(),
+        base: &base,
+        health,
+        tcp: false,
+    };
+    q.answer(lines, HOST)
+}
+
+#[test]
+fn mihomo_public_fake_ip_and_real_ip_do_not_override_vpn_routes() {
+    let local = Mock::new(Reply::Ip(PUBLIC));
+    let fake = [198, 18, 0, 44];
+    let proxy = Mock::new(Reply::Ip(fake));
+    let a = Mock::new(Reply::Ip([9, 9, 9, 9]));
+    let b = Mock::new(Reply::Error(3));
+    let mut lines = vec![a.vpn("10.1.0.0/16", 1), b.vpn("10.2.0.0/16", 2)];
+    let ask = |lines: &Lines, health: &Arc<Health>| {
+        let (bytes, m) = via_proxy(lines, &proxy, &local, health).unwrap();
+        assert_eq!(&bytes[..2], &RAW[..2]);
+        let address = addresses(&m).next().unwrap();
+        address.octets()
+    };
+    let health = Arc::default();
+    assert_eq!(ask(&lines, &health), fake);
+    *proxy.result.lock().unwrap() = Reply::Ip([1, 2, 3, 4]);
+    assert_eq!(ask(&lines, &health), [1, 2, 3, 4]);
+    assert_eq!(
+        (local.count(), proxy.count(), a.count(), b.count()),
+        (2, 2, 2, 2)
+    );
+    *b.result.lock().unwrap() = Reply::Ip(B);
+    *proxy.result.lock().unwrap() = Reply::Ip(fake);
+    let health = Arc::default();
+    assert_eq!(ask(&lines, &health), B);
+    assert_eq!(ask(&lines, &health), B);
+    assert_eq!(
+        (local.count(), proxy.count(), a.count(), b.count()),
+        (3, 3, 3, 4)
+    );
+    lines[0] = a.vpn("9.9.9.9/32", 3);
+    assert_eq!(ask(&lines, &health), [9, 9, 9, 9]);
+}
+
+#[test]
+fn mihomo_unavailable_falls_back_recovers_and_respects_scopes() {
+    let local = Mock::new(Reply::Ip(PUBLIC));
+    let proxy = Mock::new(Reply::Error(2));
+    let a = Mock::new(Reply::Error(2));
+    let mut lines = vec![a.vpn("10.1.0.0/16", 1)];
+    let h = Arc::default();
+    let ask = |lines: &Lines| {
+        via_proxy(lines, &proxy, &local, &h)
+            .and_then(|(_, m)| addresses(&m).next().map(|ip| ip.octets()))
+    };
+    assert_eq!(ask(&lines), Some(PUBLIC));
+    *proxy.result.lock().unwrap() = Reply::Silent;
+    assert_eq!(ask(&lines), Some(PUBLIC));
+    *proxy.result.lock().unwrap() = Reply::Ip([9, 9, 9, 9]);
+    assert_eq!(ask(&lines), Some([9, 9, 9, 9]));
+    assert!(!h.degraded());
+    assert_eq!((local.count(), proxy.count()), (3, 3));
+    Arc::get_mut(&mut lines[0])
+        .unwrap()
+        .dns
+        .only
+        .push(HOST.into());
+    assert_eq!(ask(&lines), None);
+    assert_eq!((local.count(), proxy.count()), (3, 3));
+    let l = Arc::get_mut(&mut lines[0]).unwrap();
+    l.dns.only.clear();
+    l.dns.full = false;
+    assert_eq!(ask(&lines), Some([9, 9, 9, 9]));
+    Arc::get_mut(&mut lines[0]).unwrap().dns.native_only = true;
+    assert_eq!(ask(&lines), Some(PUBLIC));
+    assert_eq!((local.count(), proxy.count()), (5, 4));
+}
+
+#[test]
+fn mihomo_tcp_works_without_primary_dns() -> Result<()> {
+    let upstream = TcpListener::bind((Ip::LOCALHOST, 0))?;
+    let base = Upstream {
+        extra: interfaces::Resolvers {
+            mihomo: Some(mihomo::Endpoint::mock(upstream.local_addr()?.port())),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut l = line("private.example", "10.2.0.0/16", false);
+    Arc::get_mut(&mut l).unwrap().dns.multi = true;
+    let lines = vec![l];
+    assert!(registration(&lines, &base)
+        .unwrap()
+        .domains
+        .contains(&String::new()));
+    let worker = thread::spawn(move || -> Result<()> {
+        let (mut stream, _) = upstream.accept()?;
+        let raw = read_frame(&mut stream)?;
+        write_frame(&mut stream, &reply(&raw))
+    });
+    let q = Query {
+        raw: RAW,
+        message: &Message::from_vec(RAW)?,
+        base: &base,
+        health: &Arc::default(),
+        tcp: true,
+    };
+    assert_eq!(q.answer(&lines, HOST).unwrap().0, reply(RAW));
+    worker.join().unwrap()
+}
+
+#[test]
+fn concurrent_identical_questions_keep_their_ids_and_use_mihomo() {
+    let local = Mock::new(Reply::Ip(PUBLIC));
+    let proxy = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
+    proxy
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut base = local.base();
+    base.extra.mihomo = Some(mihomo::Endpoint::mock(proxy.local_addr().unwrap().port()));
+    let h = Arc::default();
+    thread::scope(|threads| {
+        let lookup = |id: u8| {
+            let mut raw = RAW.to_vec();
+            raw[0] = id;
+            let q = Query {
+                raw: &raw,
+                message: &Message::from_vec(&raw).unwrap(),
+                tcp: false,
+                base: &base,
+                health: &h,
+            };
+            let (out, _) = q
+                .health
+                .pending
+                .lookup(&q, base.extra.mihomo.unwrap())
+                .unwrap();
+            assert_eq!(out, reply(&raw));
+        };
+        threads.spawn(move || lookup(3));
+        let mut buf = [0u8; 1024];
+        let (n, peer) = proxy.recv_from(&mut buf).unwrap();
+        threads.spawn(move || lookup(7));
+        thread::sleep(Duration::from_millis(60));
+        proxy.send_to(&reply(&buf[..n]), peer).unwrap();
+    });
+    assert_eq!(local.count(), 0);
+}
+
+#[test]
+fn public_host_vpn_route_beats_mihomo_fake_ip_even_without_full_dns() {
+    let proxy = Mock::new(Reply::Ip([198, 18, 0, 7]));
+    let local = Mock::new(Reply::Ip([8, 8, 8, 8]));
+    let mut line = line("private.test", "8.8.8.8/32", false);
+    Arc::get_mut(&mut line).unwrap().dns.multi = true;
+    let lines = vec![line];
+    let (_, answer) = via_proxy(&lines, &proxy, &local, &Arc::default()).unwrap();
+    assert_eq!(addresses(&answer).next(), Some(Ip::new(8, 8, 8, 8)));
+    assert_eq!((local.count(), proxy.count()), (1, 1));
+}
+
+#[test]
+fn other_ipv4_routes_select_the_corresponding_interface_dns() -> Result<()> {
+    let mut paths = Paths {
+        primary: 2,
+        rows: vec![
+            (
+                PushedRoute {
+                    net: Ip::UNSPECIFIED,
+                    prefix: 0,
+                },
+                5,
+            ),
+            (PushedRoute::cidr("192.168.20.0/24")?, 2),
+            (PushedRoute::cidr("172.25.0.0/16")?, 11),
+        ],
+    };
+    let lines = vec![line("", "10.2.0.0/16", true)];
+    let score = |paths: &Paths, src, ip: Ip| {
+        let mut m = Message::from_vec(&reply(RAW)).unwrap();
+        m.answers[0].data = RData::A(ip.into());
+        rank(&lines, src, &m, paths)
+    };
+    let public = Ip::new(9, 9, 9, 9);
+    let lan = Ip::new(192, 168, 20, 25);
+    let proxy = score(&paths, Source::Mihomo(5), public);
+    assert!(proxy > score(&paths, Source::Native, public));
+    assert!(score(&paths, Source::Native, lan) > proxy);
+    assert!(score(&paths, Source::Tunnel(11), Ip::new(172, 25, 1, 2)) > proxy);
+    assert!(score(&paths, Source::Native, Ip::from(B)) > proxy);
+    paths.rows.clear();
+    assert!(score(&paths, Source::Native, public) > score(&paths, Source::Mihomo(5), public));
+    Ok(())
 }

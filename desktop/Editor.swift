@@ -46,7 +46,7 @@ struct Editor:View{
                                 Label("多 VPN 智能解析",systemImage:"point.3.connected.trianglepath.dotted")
                             }.toggleStyle(.switch)
                             if draft.value.multiVPNEnabled {
-                                Text("按解析出的 IPv4 和线路路由选择结果，公网优先使用本机 DNS。首次查询未知域名时，本机和参与的 VPN 都可能收到该域名。")
+                                Text("按 IPv4 路由选择答案，优先使用 VPN 业务路由。未知域名可能同时发给主网络、VPN 和其他虚拟网卡的 DNS（含 Mihomo）。")
                                     .font(.caption).foregroundStyle(.secondary)
                                 TextField("仅本线路解析（可选，如 corp.example）",text:$draft.dnsDomains)
                                 Text("包含子域名，多个域名用逗号分隔。线路在线时生效。")
