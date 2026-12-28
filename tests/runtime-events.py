@@ -10,12 +10,16 @@ import tempfile
 APP = Path(subprocess.check_output(["python3", "packaging/app_name.py"], text=True).strip() + ".app")
 
 
+CLIENT = subprocess.check_output(["python3","packaging/app_name.py","executableName"],text=True).strip()
+DATA = subprocess.check_output(["python3","packaging/app_name.py","dataFolder"],text=True).strip()
+
+
 def check(root, lines, kinds, success, probe=True):
     engine = root / "openvpn"
     engine.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in lines)
                       + "exec /bin/sleep 5\n")
     engine.chmod(0o700)
-    args = [root / "routeloom", "--profile", "--events"]
+    args = [root / CLIENT, "--profile", "--events"]
     if probe:
         args.append("--probe")
     payload = dict(id="sample", path=str(root / "client.ovpn"), certOnly=True)
@@ -36,9 +40,9 @@ def check(root, lines, kinds, success, probe=True):
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder).resolve()
-    shutil.copy2(APP / "Contents/MacOS/routeloom", root)
+    shutil.copy2(APP / "Contents/MacOS" / CLIENT, root)
     (root / "client.ovpn").write_text("client\ndev tun\nremote 127.0.0.1 1194\n")
-    store = root / "Library/Application Support/RouteLoom"
+    store = root / "Library/Application Support" / DATA
     cache = store / "Pushed"
     cache.mkdir(parents=True)
     (store / "profiles.json").write_text('{"format":"RouteLoom/2","profiles":[{"id":"sample"}]}')

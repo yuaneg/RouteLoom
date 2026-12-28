@@ -2,7 +2,7 @@
 
 // Keep the ownership record and the proxy change in ONE preferences commit.
 // Never restore a snapshot of the user's proxy configuration.
-#define OWNER CFSTR("org.routeloom.app.ProxyLease")
+#define OWNER CFSTR(RL_ID ".ProxyLease")
 #define EXCEPTIONS kSCPropNetProxiesExceptionsList
 
 static Boolean dirty;

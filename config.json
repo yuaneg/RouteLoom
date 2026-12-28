@@ -1,3 +1,8 @@
 {
-  "appName": "RouteLoom"
+  "appName": "RouteLoom",
+  "bundleId": "org.routeloom.app",
+  "executableName": "routeloom",
+  "uiExecutableName": "RouteLoomUI",
+  "helperName": "org.routeloom.app.network",
+  "dataFolder": "RouteLoom"
 }

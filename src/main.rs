@@ -447,10 +447,7 @@ fn run(profile: &Profile, probe: bool, session: &mut Session) -> Result<()> {
                     resolve(&tap, ip.context("无 IP")?, gw.context("无网关")?)
                         .inspect_err(|_| session.cause = Cause::Network)?
                 };
-                fs::create_dir_all(
-                    std::path::PathBuf::from(env::var("HOME")?)
-                        .join("Library/Application Support/RouteLoom/Pushed"),
-                )?;
+                fs::create_dir_all(route_dir()?.join("Pushed"))?;
                 let _ = done.send(());
                 let (stats_tx, stats) = std::sync::mpsc::channel();
                 tail = Some(thread::spawn(move || {

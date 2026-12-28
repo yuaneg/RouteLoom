@@ -111,7 +111,7 @@ import Security
             let payload=try JSONSerialization.jsonObject(with:profile.payload()) as! [String:Any]
             precondition(profile.smartDNSEnabled==expected && payload["smartDNS"] as? Bool == expected)
         }
-        precondition(Profile.folder.lastPathComponent=="RouteLoom")
+        precondition(Profile.folder.lastPathComponent==AppIdentity.folder)
         let fm=FileManager.default
         let root=fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:root,withIntermediateDirectories:true)

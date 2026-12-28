@@ -56,12 +56,12 @@ extension Vault {
 }
 
 enum Cleanup {
-    static let label="org.routeloom.app.network"
+    static let label=AppIdentity.helper
     static let helperPaths=[
         "/Library/LaunchDaemons/\(label).plist",
         "/Library/PrivilegedHelperTools/\(label)",
-        "/Library/PrivilegedHelperTools/org.routeloom.app.users",
-        "/var/run/org.routeloom.app.sock"
+        "/Library/PrivilegedHelperTools/\(AppIdentity.bundleId).users",
+        "/var/run/\(AppIdentity.bundleId).sock"
     ]
     static var helperExists:Bool {helperPaths.contains{FileManager.default.fileExists(atPath:$0)}}
     static var enrolled:Bool {

@@ -4,6 +4,15 @@ import Security
 import UniformTypeIdentifiers
 
 enum AppIdentity {
+    static func value(_ key:String)->String {
+        if let value=Bundle.main.object(forInfoDictionaryKey:key) as? String { return value }
+        // Standalone Swift tests run outside a bundled app.
+        return ProcessInfo.processInfo.processName
+    }
+    static let bundleId=value("CFBundleIdentifier")
+    static let client=value("ClientExecutable")
+    static let helper=value("NetworkHelperLabel")
+    static let folder=value("ProfileDirectory")
     static let name = Bundle.main.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String
         ?? ProcessInfo.processInfo.processName
 }
@@ -75,7 +84,7 @@ struct Profile: Codable,Identifiable {
     }
     var keyCredential:String?,prefixCredential:String?
     var credential:String?
-    static let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RouteLoom")
+    static let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support").appendingPathComponent(AppIdentity.folder)
     static let file=folder.appendingPathComponent("profiles.json")
     struct Store: Codable {
         let format: String
@@ -129,7 +138,7 @@ struct Profile: Codable,Identifiable {
 }
 enum Vault {
     static func query(_ id:String)->[String:Any]{
-        [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.routeloom.app",kSecAttrAccount as String:id]
+        [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:AppIdentity.bundleId,kSecAttrAccount as String:id]
     }
     static func store(_ value:String)throws->String{
         let key=UUID().uuidString

@@ -3,9 +3,13 @@ set -eu
 base=$(mktemp -d "${TMPDIR:-/tmp}/rl-test.XXXXXX")
 trap 'rm -rf "$base"' EXIT
 cd "$(dirname "$0")/.."
+name=$(python3 packaging/app_name.py bundleId)
+helper=$(python3 packaging/app_name.py helperName)
+mkdir "$base/Resources"
+python3 packaging/app_name.py --render "$base"
 mkdir -p "$base/Library/LaunchDaemons" "$base/Library/PrivilegedHelperTools" "$base/var/run"
 sed -e "s|/Library/|$base/Library/|g" -e "s|/var/run/|$base/var/run/|g" \
-    -e "s|/bin/launchctl|$base/launchctl|g" desktop/uninstall.sh >"$base/test.sh"
+    -e "s|/bin/launchctl|$base/launchctl|g" "$base/Resources/uninstall.sh" >"$base/test.sh"
 cd "$base"
 cat >launchctl <<'INNER'
 #!/bin/sh
@@ -16,8 +20,7 @@ esac
 INNER
 chmod +x launchctl
 touch running fail
-name=org.routeloom.app
-touch "Library/LaunchDaemons/$name.network.plist" Library/PrivilegedHelperTools/$name.{users,network} "var/run/$name.sock" Library/keep
+touch "Library/LaunchDaemons/$helper.plist" Library/PrivilegedHelperTools/{$name.users,$helper} "var/run/$name.sock" Library/keep
 if sh test.sh;then exit 1;fi
 test "$(find Library var -type f | wc -l)" -eq 5
 rm fail

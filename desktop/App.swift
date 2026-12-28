@@ -161,7 +161,7 @@ import AppKit
         }
         lines[i].network=nil
         let p=Process(), output=Pipe(), input=Pipe()
-        p.executableURL=Bundle.main.url(forAuxiliaryExecutable:"routeloom")
+        p.executableURL=Bundle.main.url(forAuxiliaryExecutable:AppIdentity.client)
         p.arguments=["--profile","--desktop","--events"]
         p.standardInput=input
         p.standardOutput=output
@@ -402,7 +402,7 @@ struct Panel:View{
     }
     var installing:Process?
     func prepareHelper(restore:Bool=false) {
-        guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:"routeloom") else{return}
+        guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:AppIdentity.client) else{return}
         let process=Process()
         process.executableURL=binary
         process.arguments=["--install-helper"]

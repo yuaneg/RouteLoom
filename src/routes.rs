@@ -208,7 +208,9 @@ impl RoutePlan {
     }
 }
 fn route_dir() -> Result<std::path::PathBuf> {
-    Ok(std::path::PathBuf::from(env::var("HOME")?).join("Library/Application Support/RouteLoom"))
+    Ok(std::path::PathBuf::from(env::var("HOME")?)
+        .join("Library/Application Support")
+        .join(env!("RL_FOLDER")))
 }
 fn route_plan_in(
     dir: &std::path::Path,

@@ -1,6 +1,7 @@
 // Use an isolated preferences file. Never call ApplyChanges on the real network.
 #include <assert.h>
 #include <stdio.h>
+#define RL_ID "test.proxy"
 #include "../src/proxy_store.c"
 static void prepare(SCPreferencesRef prefs, CFStringRef id, CFArrayRef entries) {
     CFStringRef path=proxy_path(id);

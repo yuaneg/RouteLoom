@@ -299,7 +299,18 @@ END_ROUTELOOM
 
 修改仓库根目录的 [config.json](config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
 
-应用标识、线路目录、钥匙串、网络助手和更新地址保持不变，改名后的应用共用原有配置。DMG 和 ZIP 下载文件名保持不变，方便沿用下载链接。
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `appName` | `RouteLoom` | 界面、应用包名和安装画面 |
+| `bundleId` | `org.routeloom.app` | 应用标识、偏好设置、钥匙串服务、助手授权文件和通信套接字 |
+| `executableName` | `routeloom` | 应用内连接程序，也是安装网络助手时复制的文件 |
+| `uiExecutableName` | `RouteLoomUI` | Swift 界面进程的文件名 |
+| `helperName` | `org.routeloom.app.network` | 系统网络助手文件名、launchd 服务名和 plist 文件名 |
+| `dataFolder` | `RouteLoom` | 用户 Library/Application Support 下保存线路、证书和路由缓存的独立目录 |
+
+只想换显示名称时，只改 `appName` 即可。其他字段独立生效。修改 `bundleId` 或 `dataFolder` 不会自动迁移原有钥匙串凭据或线路。若更换服务标识，请先用旧版移除旧助手，再用新版授权安装。并存的应用应分别使用独立的应用名、Bundle ID、助手名和数据目录。请勿使用其他程序的标识或数据目录。同名但不同 Bundle ID 的旧构建需要先移出项目目录。
+
+安装与卸载脚本由构建过程生成。上文手动清理示例使用默认配置，改名后优先使用相应应用内的「网络助手管理」。更新地址及 DMG、ZIP 下载文件名保持不变。
 
 ### 构建步骤
 

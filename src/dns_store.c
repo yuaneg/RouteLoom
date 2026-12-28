@@ -5,7 +5,7 @@ SCDynamicStoreRef rl_dns_open(const char *name, const char **servers, const char
     SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("RouteLoom"), NULL, NULL);
     if (!store) return NULL;
     CFStringRef key = CFStringCreateWithFormat(NULL, NULL,
-        CFSTR("State:/Network/Service/org.routeloom.%s/DNS"), name);
+        CFSTR("State:/Network/Service/" RL_ID ".%s/DNS"), name);
     CFMutableDictionaryRef dict = CFDictionaryCreateMutable(NULL, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     const char **lists[] = {servers, domains};
