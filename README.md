@@ -14,7 +14,7 @@ RouteLoom 是免费开源的 OpenVPN 客户端，支持多线路并发、TOTP �
 
 **Windows 用户**请先断开 VPN 并从托盘退出 RouteLoom。无需卸载其他 OpenVPN。安装程序会复用兼容的交互服务，必要时创建独立服务。安装器和客户端尚未签名。macOS 版采用 ad-hoc 签名，未经 Apple 公证。
 
-[公共 Rust 代码](core/src/lib.rs)负责配置识别、TOTP、错误分类和部分 IPv4 路由计算。[Windows 客户端](windows/) 使用 Qt 6 和 Rust DLL，[macOS 客户端](macos/) 使用 Swift 和 Rust。两端分别打包，网络权限、驱动和凭据按平台管理。
+[Windows 客户端](windows/) 使用 WinUI 3、C++/WinRT 和 C++20，[macOS 客户端](macos/) 使用 Swift 和 Rust。两端独立构建，共用版本号和发布流程，分别管理网络权限、驱动和凭据。
 
 RouteLoom is an open-source OpenVPN client for macOS 13+ and Windows 11 x64. Both packages include OpenVPN and support concurrent connections, TOTP and split DNS.
 
@@ -315,11 +315,11 @@ END_ROUTELOOM
 
 ## 从源码构建
 
-Windows 构建使用 Visual Studio 2022 和 Qt 6.8.3，在 PowerShell 中运行 `.\windows\build.ps1`，详见 [Windows 构建依赖](windows/README.md#从源码构建)。以下命令用于 macOS。
+Windows 构建使用 Visual Studio 2022、Windows SDK 和 NuGet，在 PowerShell 中运行 `.\windows\build.ps1`，详见 [Windows 构建依赖](windows/README.md#从源码构建)。以下命令用于 macOS。
 
 ### 自定义应用名称
 
-修改仓库根目录的 [config.json](config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
+在 `macos/` 中修改 [config.json](macos/config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
 
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -340,7 +340,7 @@ Windows 构建使用 Visual Studio 2022 和 Qt 6.8.3，在 PowerShell 中运行 
 
 ```sh
 git clone https://github.com/yuaneg/RouteLoom.git
-cd RouteLoom
+cd RouteLoom/macos
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
 ./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.31 ./build-app.sh
@@ -361,7 +361,7 @@ open "$(python3 packaging/app_name.py).app"
 
 ## 🧪 测过哪些场景？
 
-v2.0.30 的自动测试覆盖自定义公网地址池与 VPN 单条 /32 冲突、网络通知过滤、被动探测限频、代理先开、后开和退出时的模拟选路、随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
+v2.0.30 的自动测试覆盖自定义公网地址池与 VPN 单条 /32 冲突、网络通知过滤、被动探测限频、代理先开、后开和退出时的模拟选路、随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。在 `macos/` 中运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
 
 [设计与权限边界](docs/设计与审查.md) · [历史兼容性测试](docs/OpenVPN兼容性测试.md) · [历史多线路测试](docs/多线路恢复与扩展测试.md)
 

@@ -1,6 +1,87 @@
 #include "service/session.h"
+#include "desktop/Updates.h"
 #include <winrt/base.h>
 #include <iostream>
+namespace {
+template <class F> void reject(F f) {
+    try {
+        f();
+    } catch (std::exception const &) {
+        return;
+    }
+    throw std::runtime_error("Rejected input was accepted");
+}
+void testDns() {
+    using namespace std::string_literals;
+    auto request = "\x12\x34\x01\0\0\1\0\0\0\0\0\0\3www\7example\3com\0\0\1\0\1"s;
+    auto q = inspect(request);
+    require(q.name == "www.example.com" && q.kind == 1, "question");
+    auto response = request;
+    response[2] = char(0x81);
+    response[3] = char(0x80);
+    response[7] = 3;
+    response += "\xc0\014\0\5\0\1\0\0\0\074\0\6\3vpn\xc0\020"s;
+    response += "\3vpn\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\1"s;
+    response += "\3bad\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\2"s;
+    auto packet = inspect(response, request);
+    require(packet.positive && packet.ips == vector<Ip>{ipv4("10.0.0.1")} && packet.ttl == 60,
+            "CNAME ownership");
+    auto different = request;
+    different[0]++;
+    reject([&] { inspect(response, different); });
+    different = request;
+    different[13] = 'x';
+    reject([&] { inspect(response, different); });
+    reject([&] { inspect(response.substr(0, response.size() - 1), request); });
+    auto cycle = request;
+    cycle[12] = char(0xc0);
+    cycle[13] = 12;
+    reject([&] { inspect(cycle); });
+    DnsLine a, b;
+    a.only = domainsOf("Corp.Example., corp.example");
+    b.observe("dhcp-option DOMAIN-SEARCH sub.corp.example");
+    b.observe("dns server 1 address 10.0.5.4 127.0.0.1");
+    require(a.only.size() == 1 && a.scope("a.sub.corp.example") > b.scope("a.sub.corp.example") &&
+                !a.scope("badcorp.example"),
+            "split DNS");
+    require(b.servers == vector<Ip>{ipv4("10.0.5.4")}, "resolver validation");
+    reject([] { domainsOf("a..com"); });
+}
+void testNetwork() {
+    require(classify("AUTH_FAILED") == Cause::auth && classify("VERIFY ERROR") == Cause::config &&
+                classify("Connection reset") == Cause::network,
+            "retry classification");
+    GatewayHealth health;
+    health.observe(1, 1000);
+    health.observe(1, 2000);
+    for (int n = 0; n < 3; n++)
+        health.observe(0, 12000 + n * 10000);
+    require(health.lost(32000), "gateway outage");
+    health.alive(33000);
+    require(!health.lost(33000), "gateway recovery");
+    Prefix grant{ipv4("10.20.0.0"), 16};
+    SystemRoute own{grant, true, false, false};
+    SystemRoute overlap{{grant.base, 24}, false, true, false};
+    require(repairs({grant}, {own, overlap}, 0).empty(), "LAN precedence");
+    overlap.local = false;
+    overlap.otherVpn = true;
+    require(repairs({grant}, {own, overlap}, 0).empty(), "VPN precedence");
+    overlap.otherVpn = false;
+    require(repairs({grant}, {own, overlap}, 0).size() == 2, "split conflict");
+    require(!parseRoute("route 100.64.0.1") && !parseRoute("route 198.18.1.2"), "reserved networks");
+    RouteLease::Request lease{1, ipv4("10.1.1.1"), ipv4("1.2.3.4"), grant.base, 16, grant.base, 24};
+    require(lease.allowed(), "valid route lease");
+    lease.target = ipv4("1.2.3.4");
+    require(!lease.allowed(), "invalid lease");
+}
+void testUpdates() {
+    require(versionParts(updateTag("https://github.com/yuaneg/RouteLoom/releases/tag/v2.0.30")) >
+                versionParts("2.0.9"),
+            "numeric version");
+    reject([] { updateTag("https://github.com/other/RouteLoom/releases/tag/v2.0.31"); });
+    reject([] { updateTag("https://github.com/yuaneg/RouteLoom/releases/tag/v2.0.31-rc"); });
+}
+} // namespace
 int main(int argc, char **argv) try {
     winrt::init_apartment();
     WSADATA data;
@@ -51,6 +132,9 @@ int main(int argc, char **argv) try {
         return 0;
     }
     require(argc == 1, "Unknown test");
+    testDns();
+    testNetwork();
+    testUpdates();
     require(otp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1) == "287082", "TOTP");
     require(protect(protect("test", true), false) == "test", "DPAPI");
     require(!parseRoute("route 127.0.0.1") && !parseRoute("route 10.0.0.0 255.0.255.0") &&

@@ -1,7 +1,7 @@
 #include "Controls.h"
 #include "Editor.h"
 #include <future>
-#include <wininet.h>
+#include "Updates.h"
 
 static constexpr UINT trayId = WM_APP + 42, showId = WM_APP + 43;
 static constexpr wchar_t homepage[] = L"https://github.com/yuaneg/RouteLoom/releases/latest";
@@ -299,8 +299,13 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                 ::require(addAdapter(), "无法启动网卡工具");
         }));
         body.Children().Append(label("RouteLoom  " + string(ROUTELOOM_VERSION), 17, true));
-        body.Children().Append(button("检查更新", [] { openLink(homepage); }));
+        body.Children().Append(button("检查更新", [this] { updates(); }));
         body.Children().Append(button("卸载 RouteLoom", [] { openLink(L"ms-settings:appsfeatures"); }));
+    }
+    std::future<string> versionQuery;
+    void updates() {
+        if (!versionQuery.valid())
+            versionQuery = std::async(std::launch::async, latestVersion);
     }
     void tick() {
         if (refreshing)
@@ -325,6 +330,16 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             if (count) {
                 count.Text(wide("已连接 " + to_string(n) + " / " + to_string(lines.size()) + " 条线路"));
                 all.Content(box_value(hstring(allOn() ? L"全部断开" : L"全部连接")));
+            }
+            if (versionQuery.valid() && versionQuery.wait_for(0s) == std::future_status::ready) {
+                auto latest = versionQuery.get();
+                if (latest.empty())
+                    notify("暂时无法检查更新");
+                else if (versionParts(latest) > versionParts(ROUTELOOM_VERSION)) {
+                    if (confirm("发现新版本 " + latest + "，打开发布页？"))
+                        openLink(homepage);
+                } else
+                    notify("当前版本 " + string(ROUTELOOM_VERSION));
             }
             if (lookup.valid() && lookup.wait_for(0s) == std::future_status::ready) {
                 auto report = lookup.get();
@@ -370,7 +385,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             show();
             settingsPage();
         });
-        item(L"检查更新", [] { openLink(homepage); });
+        item(L"检查更新", [this] { updates(); });
         item(L"退出", [this] { quit(); });
         POINT p;
         GetCursorPos(&p);

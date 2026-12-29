@@ -40,11 +40,12 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>$(BuildRoot)windows-build\Release\client.lib;iphlpapi.lib;ws2_32.lib;crypt32.lib;advapi32.lib;wininet.lib;shell32.lib;ole32.lib;uuid.lib;bcrypt.lib;windowsapp.lib;comctl32.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(BuildRoot)windows-build\Release\client.lib;iphlpapi.lib;ws2_32.lib;crypt32.lib;advapi32.lib;wininet.lib;winhttp.lib;shell32.lib;ole32.lib;uuid.lib;bcrypt.lib;windowsapp.lib;comctl32.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="App.cpp" />
+    <ClCompile Include="..\service\profile.cpp" />
     <ResourceCompile Include="$(BuildRoot)windows-build\client.rc">
       <AdditionalIncludeDirectories>..\packaging;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>

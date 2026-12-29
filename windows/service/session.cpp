@@ -1,5 +1,4 @@
 #include "session.h"
-#include <winrt/base.h>
 Management::~Management() {
     if (channel.fd != INVALID_SOCKET)
         sendAll(channel, "signal SIGTERM\n");
