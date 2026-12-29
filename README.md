@@ -1,10 +1,14 @@
 <div align="center">
   <img src="assets/RouteLoom.png" alt="RouteLoom 两条交织的线路" width="128">
-  <h1>RouteLoom · 免费开源的 macOS OpenVPN 客户端</h1>
+  <h1>RouteLoom · 免费开源的 OpenVPN 客户端</h1>
   <p>导入 .ovpn 文件，在 Mac 菜单栏一键连接。支持 TOTP 动态口令、多线路并发和智能 DNS 动态路由修复。</p>
   <p><a href="LICENSE">MIT 开源协议</a> · Intel / Apple Silicon · macOS 14 及以上</p>
   <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest">📦 下载 macOS 版（DMG）</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
 </div>
+
+**Windows 11 x64 预览版**　[Qt 6 界面、安装与构建说明](windows/README.md) · [Windows 构建流程](.github/workflows/windows.yml)。内置 OpenVPN 2.7.10 引擎，可复用兼容的交互服务或使用专用服务，无需卸载已有 OpenVPN。支持系统托盘、线路卡片、自动 TOTP、健康检查、重连、多线路 DNS、Fake-IP 识别、私网路由修复和出口诊断。Windows 网络行为及限制见安装说明。
+
+代码按平台拆分。[公共 Rust 包](core/src/lib.rs)提供配置识别、TOTP、重连判断和 IPv4 路由计算，[Windows](windows/) 使用 C++ Qt 6 和独立 Rust DLL，[macOS](macos/) 保留 Swift 界面、内置引擎与网络助手。以下功能及构建说明适用于 macOS。
 
 RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` profile, connect from the menu bar, and automatically generate TOTP codes for two-factor authentication (2FA). Smart DNS checks IPv4 routes after resolving a hostname and can repair conflicts with other VPN tunnels.
 
@@ -104,7 +108,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 打开「线路开关旁的铅笔图标 → 高级设置」。开启「自动绕过系统代理」时，**新建线路或将「额外域名」留空，默认使用 `*.300.cn`**。填写其他域名会替换该默认值。要同时保留两者，可填写 `*.300.cn, corp.example`。生效路由和符合条件的下发域名仍会自动加入例外。实际出口由 IP 路由决定。[匹配规则](docs/routing.md#proxy-bypass)
 
 - 🔄 **检查更新**　点击菜单栏图标 →「检查更新…」，对比当前版本和 GitHub 最新正式版。只在点击时联网，不自动安装。[检查方式与验包](docs/engine.md)
-- 🛤️ **业务路由修复**　切换 TUN 后，[路由管理器](src/manager.rs)约每秒为所有在线线路统一检查一次路由。助手补回缺失规则，遇到网段冲突时尝试细分。同一单机地址无法细分时，卡片显示「部分路由冲突」。[查看示例](docs/routing.md#route-guard)
+- 🛤️ **业务路由修复**　切换 TUN 后，[路由管理器](macos/src/manager.rs)约每秒为所有在线线路统一检查一次路由。助手补回缺失规则，遇到网段冲突时尝试细分。同一单机地址无法细分时，卡片显示「部分路由冲突」。[查看示例](docs/routing.md#route-guard)
 - 🌐 **跟随系统选路**　OpenVPN 服务器连接由 macOS 选择出口，各条线路的业务地址继续使用独立的 utun。
 
 从「线路开关旁的铅笔图标 → 高级设置」可关闭默认开启的「自动绕过系统代理」。开启时，系统代理例外可能影响同一网络服务上的其他应用。仅对可信 VPN 开启。升级时请先退出旧版，替换应用后按提示更新网络助手。
@@ -146,7 +150,7 @@ flowchart TD
 3. **🚦 让流量各走各的。** 网络助手校验授权，创建 macOS 的虚拟网络接口 `utun`，添加分流规则并按需注册临时 DNS。Rust 在接口和 OpenVPN 之间转发数据。TUN 传递 IP 包，TAP 则额外处理以太网帧和网关地址解析。
 4. **🔌 收好临时路由。** 主动断开时，客户端停止重试并释放对应接口，系统清理关联路由和该线路的临时解析器。重连时重新读取服务器下发的配置。
 
-想读代码？从[拨号流程](src/main.rs)、[路由计算](src/routes.rs)、[网络助手](src/desktop.rs)和[数据转发](src/bridge.rs)开始。
+想读代码？从[拨号流程](macos/src/main.rs)、[路由计算](macos/src/routes.rs)、[网络助手](macos/src/desktop.rs)和[数据转发](macos/src/bridge.rs)开始。
 
 ### 📚 想知道 Mac 上发生了什么？
 
@@ -204,7 +208,7 @@ RouteLoom 不提供全局 VPN、IPv6 分流或断网保护。断开后 macOS 按
 - 其他传输失败或已建立的隧道意外退出时，按 3～60 秒退避重试。唤醒通知会立即发起复检或加速等待中的重试。手动断开、明确的认证或配置错误会停止重试。
 - 同一线路记录上次使用的 TOTP 周期，跨进程避免重复提交，临近过期时等待新周期。请遵守组织的 MFA 政策。将固定密码和 TOTP 密钥放在同一设备上会降低因素隔离性。
 
-详见[网络恢复和排查](docs/recovery.md)、[健康检测](src/health.rs)、[出口检测](src/transport.rs)和[重连策略](src/reconnect.rs)。
+详见[网络恢复和排查](docs/recovery.md)、[健康检测](macos/src/health.rs)、[出口检测](macos/src/transport.rs)和[重连策略](macos/src/reconnect.rs)。
 
 ## 🛡️ 一次授权，日常连接免打扰
 
@@ -271,7 +275,7 @@ security find-generic-password -s org.routeloom.app >/dev/null && echo '钥匙�
 ### 🧹 App 已删除，怎样手动清理？
 
 1. **退出所有客户端。** 从菜单栏断开并退出 RouteLoom。关闭窗口仍会在后台运行。若只想撤销授权，做完第 2 步即可。
-2. **移除系统助手与授权。** 在可信的完整源码目录中检查 `desktop/uninstall.sh` 后运行 `./卸载网络助手.command`，输入 `REMOVE` 确认。没有源码时，可在终端使用下面的等效命令。只执行其中一种方式。若管理员认证失败或服务仍在运行，先解决错误再继续。
+2. **移除系统助手与授权。** 在可信的完整源码目录中检查 `macos/desktop/uninstall.sh` 后运行 `./卸载网络助手.command`，输入 `REMOVE` 确认。没有源码时，可在终端使用下面的等效命令。只执行其中一种方式。若管理员认证失败或服务仍在运行，先解决错误再继续。
 
 ```sh
 sudo /bin/sh <<'END_ROUTELOOM'

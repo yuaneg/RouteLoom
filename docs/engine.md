@@ -44,4 +44,4 @@ otool -L "$app/Contents/MacOS/openvpn"
 
 在菜单栏点击「检查更新…」。应用通过临时 URLSession 向 [GitHub Latest](https://github.com/yuaneg/RouteLoom/releases/latest) 发送 HEAD 请求，读取重定向后的正式标签，按主、次、补丁版本比较。无法确认时会提示检查失败。打开发布页后可下载 DMG，退出旧应用再替换。升级助手可能需要一次管理员授权。
 
-开发者可执行 `swiftc -parse-as-library desktop/Updates.swift tests/UpdateTests.swift -o target/update-tests`，然后执行 `target/update-tests --live` 核对线上版本。省略 `--live` 只测试本地解析。
+开发者可执行 `swiftc -parse-as-library macos/desktop/Updates.swift tests/UpdateTests.swift -o target/update-tests`，然后执行 `target/update-tests --live` 核对线上版本。省略 `--live` 只测试本地解析。

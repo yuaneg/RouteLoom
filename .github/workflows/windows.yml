@@ -1,0 +1,36 @@
+name: Windows 11 x64 Qt
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        openvpn: ['2.6.23', '2.7.10']
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          archives: qtbase
+      - run: choco install nsis -y --no-progress
+      - run: ./windows/build.ps1
+      - name: Exercise installation, service handshake, repair and removal
+        run: ./windows/tests/installer.ps1 -DisposableRunner -VendorVersion '${{ matrix.openvpn }}'
+      - name: Show installer diagnostics
+        if: failure()
+        run: Get-Content "$env:TEMP/RouteLoom-Setup.log" -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        if: matrix.openvpn == '2.7.10'
+        with:
+          name: RouteLoom-Windows-x64
+          path: |
+            target/RouteLoom-Windows-x64-Setup.exe
+            target/RouteLoom-Windows-x64-Setup.sha256
+          if-no-files-found: error

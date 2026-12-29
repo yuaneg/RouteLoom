@@ -63,7 +63,7 @@ netstat -rn -f inet
 
 断开后目标应按剩余路由选路。其他 VPN 和系统服务也可能使用 utun，不要批量删除这些接口或清空整张路由表。
 
-代码入口见 [唤醒通知](../desktop/App.swift)、[退避循环](../src/main.rs)、[验证码去重](../src/reconnect.rs) 和 [接口生命周期](../src/bridge.rs)。
+代码入口见 [唤醒通知](../macos/desktop/App.swift)、[退避循环](../macos/src/main.rs)、[验证码去重](../macos/src/reconnect.rs) 和 [接口生命周期](../macos/src/bridge.rs)。
 
 ## 已连接但浏览器仍失败
 

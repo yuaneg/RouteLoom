@@ -32,7 +32,7 @@ def settings():
 
 
 def render(c, target):
-    desktop = ROOT / "desktop"
+    desktop = ROOT / "macos" / "desktop"
     info = plistlib.loads((desktop/"Info.plist").read_bytes())
     info.update(CFBundleIdentifier=c["bundleId"], CFBundleExecutable=c["uiExecutableName"],
                 CFBundleName=c["appName"], CFBundleDisplayName=c["appName"],
