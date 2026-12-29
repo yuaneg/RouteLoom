@@ -355,12 +355,14 @@ fn multiple_vpns_partition_every_address() -> Result<()> {
 // Also detect profile reorder/removal without polling network destinations.
 #[derive(PartialEq)]
 struct RouteStamp {
+    pools: Vec<PushedRoute>,
     pushed: SystemTime,
     profiles: SystemTime,
     local: Vec<PushedRoute>,
 }
 fn route_stamp(dir: &std::path::Path) -> Result<RouteStamp> {
     Ok(RouteStamp {
+        pools: vec![],
         pushed: fs::metadata(dir.join("Pushed"))?.modified()?,
         profiles: fs::metadata(dir.join("profiles.json"))?.modified()?,
         local: local_networks()?,

@@ -123,6 +123,13 @@ fn bridge(
         stats,
         mut path,
     } = tunnel;
+    let watch = forward::fake::Watch::start(
+        profile.multi_dns && profile.prefer_egress,
+        &pushed,
+        &pushed_dns,
+        ip,
+        gw,
+    );
     loop {
         if stopped() {
             return Ok(());
@@ -130,14 +137,29 @@ fn bridge(
         let dir = route_dir()?;
         let lock = fs::File::open(dir.join("Pushed"))?;
         checked(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) })?;
-        let mut stamp = route_stamp(&dir)?;
-        let prepare = |local| route_plan_in(&dir, &profile.id, &pushed, ip, gw, local);
-        let candidate = prepare(stamp.local.clone())?;
+        let snapshot = || -> Result<RouteStamp> {
+            Ok(RouteStamp {
+                pools: watch.pools(),
+                ..route_stamp(&dir)?
+            })
+        };
+        let mut stamp = snapshot()?;
+        let prepare = |state: &RouteStamp| -> Result<RoutePlan> {
+            let mut plan = route_plan_in(&dir, &profile.id, &pushed, ip, gw, state.local.clone())?;
+            if !state.pools.is_empty() {
+                let trimmed = without(plan.routes.clone(), &state.pools);
+                if trimmed.len() <= 128 {
+                    plan.routes = trimmed;
+                }
+            }
+            Ok(plan)
+        };
+        let candidate = prepare(&stamp)?;
         let mut dns = pushed_dns.reachable(&candidate.routes, gw);
         dns.smart = profile.smart_dns;
         dns.enhanced = profile.smart_dns && profile.inspect_all_dns;
         dns.multi = profile.multi_dns;
-        dns.native_only = profile.multi_dns && !profile.prefer_mihomo;
+        dns.native_only = profile.multi_dns && !profile.prefer_egress;
         let (plan, network) = candidate.activate(|ips| {
             ensure!(!stopped(), "已停止");
             let network = if ips.is_empty() && dns.servers.is_empty() {
@@ -163,11 +185,11 @@ fn bridge(
                 return Ok(false);
             }
             last = std::time::Instant::now();
-            let current = route_stamp(&dir)?;
+            let current = snapshot()?;
             if current == stamp {
                 return Ok(false);
             }
-            let next = prepare(current.local.clone())?;
+            let next = prepare(&current)?;
             stamp = current;
             Ok(next.routes != plan)
         };

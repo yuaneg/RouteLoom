@@ -118,7 +118,7 @@ struct Profile: Codable,Identifiable {
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]
         fields["proxyDomains"]=effectiveProxyDomains
         // Override legacy mode fields without discarding scoped DNS domains.
-        for key in ["smartDNS","multiVPNDNS","mihomoDNS","inspectAllDNS"] { fields[key]=true }
+        for key in ["smartDNS","multiVPNDNS","externalDNS","inspectAllDNS"] { fields[key]=true }
         if let credential {fields["secret"]=try Vault.read(credential)}
         if let keyCredential {fields["keyPassword"]=try Vault.read(keyCredential)}
         if dynamic,let prefixCredential {fields["otpPrefix"]=try Vault.read(prefixCredential)}

@@ -290,8 +290,8 @@ fn old_full_mode_is_unchanged_and_unselected_lines_are_excluded() {
 
 fn via_proxy(lines: &Lines, proxy: &Mock, local: &Mock, health: &Arc<Health>) -> Option<Answer> {
     let mut base = local.base();
-    if use_mihomo(lines) {
-        base.extra.mihomo = Some(mihomo::Endpoint::mock(proxy.port));
+    if use_egress(lines) {
+        base.extra.egress = Some(egress::Endpoint::mock(proxy.port));
     }
     let q = Query {
         raw: RAW,
@@ -304,7 +304,7 @@ fn via_proxy(lines: &Lines, proxy: &Mock, local: &Mock, health: &Arc<Health>) ->
 }
 
 #[test]
-fn mihomo_public_fake_ip_and_real_ip_do_not_override_vpn_routes() {
+fn egress_public_fake_ip_and_real_ip_do_not_override_vpn_routes() {
     let local = Mock::new(Reply::Ip(PUBLIC));
     let fake = [198, 18, 0, 44];
     let proxy = Mock::new(Reply::Ip(fake));
@@ -339,7 +339,7 @@ fn mihomo_public_fake_ip_and_real_ip_do_not_override_vpn_routes() {
 }
 
 #[test]
-fn mihomo_unavailable_falls_back_recovers_and_respects_scopes() {
+fn egress_unavailable_falls_back_recovers_and_respects_scopes() {
     let local = Mock::new(Reply::Ip(PUBLIC));
     let proxy = Mock::new(Reply::Error(2));
     let a = Mock::new(Reply::Error(2));
@@ -373,11 +373,11 @@ fn mihomo_unavailable_falls_back_recovers_and_respects_scopes() {
 }
 
 #[test]
-fn mihomo_tcp_works_without_primary_dns() -> Result<()> {
+fn egress_tcp_works_without_primary_dns() -> Result<()> {
     let upstream = TcpListener::bind((Ip::LOCALHOST, 0))?;
     let base = Upstream {
         extra: interfaces::Resolvers {
-            mihomo: Some(mihomo::Endpoint::mock(upstream.local_addr()?.port())),
+            egress: Some(egress::Endpoint::mock(upstream.local_addr()?.port())),
             ..Default::default()
         },
         ..Default::default()
@@ -406,14 +406,14 @@ fn mihomo_tcp_works_without_primary_dns() -> Result<()> {
 }
 
 #[test]
-fn concurrent_identical_questions_keep_their_ids_and_use_mihomo() {
+fn concurrent_identical_questions_keep_their_ids_and_use_egress() {
     let local = Mock::new(Reply::Ip(PUBLIC));
     let proxy = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
     proxy
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let mut base = local.base();
-    base.extra.mihomo = Some(mihomo::Endpoint::mock(proxy.local_addr().unwrap().port()));
+    base.extra.egress = Some(egress::Endpoint::mock(proxy.local_addr().unwrap().port()));
     let h = Arc::default();
     thread::scope(|threads| {
         let lookup = |id: u8| {
@@ -429,7 +429,7 @@ fn concurrent_identical_questions_keep_their_ids_and_use_mihomo() {
             let (out, _) = q
                 .health
                 .pending
-                .lookup(&q, base.extra.mihomo.unwrap())
+                .lookup(&q, base.extra.egress.unwrap())
                 .unwrap();
             assert_eq!(out, reply(&raw));
         };
@@ -444,7 +444,7 @@ fn concurrent_identical_questions_keep_their_ids_and_use_mihomo() {
 }
 
 #[test]
-fn mihomo_does_not_consult_native_even_when_native_knows_a_routed_ip() {
+fn egress_does_not_consult_native_even_when_native_knows_a_routed_ip() {
     let proxy = Mock::new(Reply::Ip([198, 18, 0, 7]));
     let local = Mock::new(Reply::Ip([8, 8, 8, 8]));
     let mut line = line("private.test", "8.8.8.8/32", false);
@@ -456,7 +456,7 @@ fn mihomo_does_not_consult_native_even_when_native_knows_a_routed_ip() {
 }
 
 #[test]
-fn mihomo_negative_answers_are_final_unless_vpn_has_a_route() {
+fn egress_negative_answers_are_final_unless_vpn_has_a_route() {
     let proxy = Mock::new(Reply::Error(3));
     let local = Mock::new(Reply::Ip(PUBLIC));
     let vpn = Mock::new(Reply::Ip([9, 9, 9, 9]));
@@ -500,13 +500,13 @@ fn other_ipv4_routes_select_the_corresponding_interface_dns() -> Result<()> {
     };
     let public = Ip::new(9, 9, 9, 9);
     let lan = Ip::new(192, 168, 20, 25);
-    let proxy = score(&paths, Source::Mihomo(5), public);
+    let proxy = score(&paths, Source::Egress(5), public);
     assert!(proxy > score(&paths, Source::Native, public));
     assert!(score(&paths, Source::Native, lan) > proxy);
     assert!(score(&paths, Source::Tunnel(11), Ip::new(172, 25, 1, 2)) > proxy);
     assert!(score(&paths, Source::Native, Ip::from(B)) > proxy);
     paths.rows.clear();
-    assert!(score(&paths, Source::Native, public) > score(&paths, Source::Mihomo(5), public));
+    assert!(score(&paths, Source::Native, public) > score(&paths, Source::Egress(5), public));
     Ok(())
 }
 
@@ -521,7 +521,7 @@ fn synthetic_addresses_are_scoped_to_the_returning_interface() -> Result<()> {
         pools: vec![(pool, 7)],
         rows: vec![(pool, 7)],
     };
-    for source in [Source::Mihomo(7), Source::Tunnel(7)] {
+    for source in [Source::Egress(7), Source::Tunnel(7)] {
         let score = rank(&lines, source, &msg, &paths);
         assert_eq!(score.prefix, 0);
         assert!(score.synthetic);
@@ -549,7 +549,7 @@ fn fake_private_pool_cannot_steal_a_real_vpn_answer() -> Result<()> {
     ];
     let pool = PushedRoute::cidr("10.1.1.0/24")?;
     let mut base = local.base();
-    base.extra.mihomo = Some(mihomo::Endpoint::mock(proxy.port));
+    base.extra.egress = Some(egress::Endpoint::mock(proxy.port));
     let health = Arc::new(Health::default());
     health.pools.lock().unwrap().push((pool, u32::MAX));
     let q = Query {

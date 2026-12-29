@@ -19,7 +19,7 @@ Intel 和 Apple Silicon Mac 均可打开 **RouteLoom-macOS-universal.dmg**，将
 
 ## OpenVPN 服务器连接从哪里出去？
 
-2.0.12 起，内置引擎恢复使用上游 OpenVPN 的 macOS 套接字行为。客户端不再指定物理接口，也不强制指定某张 utun。macOS 根据目标地址选路，Mihomo TUN 打开时可能经过它，关闭时可能直接经过 Wi-Fi。显式配置 HTTP 或 SOCKS 代理时，应检查到代理服务器的路由。
+2.0.12 起，内置引擎恢复使用上游 OpenVPN 的 macOS 套接字行为。客户端不再指定物理接口，也不强制指定某张 utun。macOS 根据目标地址选路，代理 TUN 打开时可能经过它，关闭时可能直接经过 Wi-Fi。显式配置 HTTP 或 SOCKS 代理时，应检查到代理服务器的路由。
 
 浏览器到公司网站的连接和 OpenVPN 到 VPN 服务器的连接各自选路。请分别检查两个目标的出口，详见[分流与代理例外](routing.md)。
 

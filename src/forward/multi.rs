@@ -15,7 +15,7 @@ const MAX_TTL: u32 = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     Native,
-    Mihomo(u32),
+    Egress(u32),
     Tunnel(u32),
     Vpn(u64),
 }
@@ -95,7 +95,7 @@ enum Target {
     Vpn(Arc<Line>),
     Native,
     Tunnel(u32),
-    Mihomo(mihomo::Endpoint),
+    Egress(egress::Endpoint),
 }
 impl Target {
     fn source(&self) -> Source {
@@ -103,7 +103,7 @@ impl Target {
             Self::Vpn(l) => Source::Vpn(l.grant),
             Self::Native => Source::Native,
             Self::Tunnel(i) => Source::Tunnel(*i),
-            Self::Mihomo(p) => Source::Mihomo(p.tunnel),
+            Self::Egress(p) => Source::Egress(p.tunnel),
         }
     }
     fn ask(&self, q: &Query<'_>) -> Option<Answer> {
@@ -116,7 +116,7 @@ impl Target {
                 }
                 q.send_to(q.base.extra.tunnels.get(i)?, *i, 53, None, true)
             }
-            Self::Mihomo(p) => p
+            Self::Egress(p) => p
                 .current()
                 .then(|| q.health.pending.lookup(q, *p))
                 .flatten(),
@@ -135,7 +135,7 @@ impl Paths {
     fn read(base: &Upstream) -> Self {
         let extra = &base.extra;
         #[cfg(test)]
-        if extra.mihomo.is_some_and(|p| p.tunnel == u32::MAX) {
+        if extra.egress.is_some_and(|p| p.tunnel == u32::MAX) {
             return Self {
                 primary: base.index,
                 pools: vec![],
@@ -148,7 +148,7 @@ impl Paths {
                 )],
             };
         }
-        let rows = if extra.mihomo.is_some() || !extra.tunnels.is_empty() {
+        let rows = if extra.egress.is_some() || !extra.tunnels.is_empty() {
             guard::paths().unwrap_or_default()
         } else {
             Vec::new()
@@ -160,7 +160,7 @@ impl Paths {
         }
     }
     fn synthetic(&self, source: Source, ip: Ip) -> Option<PushedRoute> {
-        let (Source::Tunnel(i) | Source::Mihomo(i)) = source else {
+        let (Source::Tunnel(i) | Source::Egress(i)) = source else {
             return None;
         };
         self.pools
@@ -171,7 +171,7 @@ impl Paths {
     fn match_source(&self, source: Source, ip: Ip) -> Option<u32> {
         let iface = match source {
             Source::Native => self.primary,
-            Source::Tunnel(i) | Source::Mihomo(i) => i,
+            Source::Tunnel(i) | Source::Egress(i) => i,
             Source::Vpn(_) => return None,
         };
         let (prefix, owner) = self
@@ -248,15 +248,15 @@ pub(super) fn resolve(
         .map(|l| Target::Vpn(l.clone()))
         .collect();
     let base = query.base;
-    let proxy_mode = base.extra.mihomo.is_some();
+    let proxy_mode = base.extra.egress.is_some();
     if !proxy_mode {
         sources.extend(base.extra.tunnels.keys().copied().map(Target::Tunnel));
         if !base.servers.is_empty() {
             sources.push(Target::Native);
         }
     }
-    if let Some(proxy) = base.extra.mihomo {
-        sources.push(Target::Mihomo(proxy));
+    if let Some(proxy) = base.extra.egress {
+        sources.push(Target::Egress(proxy));
     }
     let mut paths = Paths::read(base);
     paths.pools = query.health.pools.lock().unwrap().clone();
@@ -278,7 +278,7 @@ pub(super) fn resolve(
     let first = if is_a {
         preferred.filter(|s| {
             matches!(s, Source::Vpn(_))
-                || (base.extra.mihomo.is_none() && base.extra.tunnels.is_empty())
+                || (base.extra.egress.is_none() && base.extra.tunnels.is_empty())
         })
     } else {
         preferred.or_else(|| sources.last().map(Target::source))
@@ -300,7 +300,7 @@ pub(super) fn resolve(
                 || (!is_a
                     && (preferred.is_some()
                         || score.positive
-                        || matches!(source, Source::Mihomo(_))))
+                        || matches!(source, Source::Egress(_))))
             {
                 if score.local {
                     query.health.record(true);
@@ -324,8 +324,8 @@ pub(super) fn resolve(
             return;
         };
         let score = rank(lines, source, &answer.1, &paths);
-        // In proxy mode only a routed VPN answer may replace Mihomo,
-        // including when Mihomo returns NXDOMAIN or an empty answer.
+        // In proxy mode only a routed VPN answer may replace Egress,
+        // including when Egress returns NXDOMAIN or an empty answer.
         if proxy_mode && matches!(source, Source::Vpn(_)) && score.prefix == 0 {
             return;
         }

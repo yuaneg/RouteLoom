@@ -49,13 +49,13 @@ import Security
         precondition(fields["inspectAllDNS"] as? Bool == true && smart.proxyDomains == nil)
         precondition(fields["proxyDomains"] as? [String] == ["*.300.cn"])
         precondition(fields["multiVPNDNS"] as? Bool == true)
-        precondition(fields["mihomoDNS"] as? Bool == true)
+        precondition(fields["externalDNS"] as? Bool == true)
         precondition(fields["dnsOnlyDomains"] as? [String] == ["corp.example","internal.example"])
         precondition((try? Profile.parseDNSDomains("*.corp.example")) == nil)
         smart.multiVPNDNS=false
         let off=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
         precondition(off["multiVPNDNS"] as? Bool == true && off["dnsOnlyDomains"] as? [String] == smart.dnsOnlyDomains)
-        precondition(off["inspectAllDNS"] as? Bool == true && off["mihomoDNS"] as? Bool == true)
+        precondition(off["inspectAllDNS"] as? Bool == true && off["externalDNS"] as? Bool == true)
         var legacy=Profile()
         legacy.inspectAllDNS=nil
         legacy.multiVPNDNS=nil
@@ -71,7 +71,7 @@ import Security
         let previous=try Profile.Store.decode(JSONEncoder().encode(Profile.Store(format:"RouteLoom/2",profiles:[split,system,smart])))
         for item in previous {
             let flags=try JSONSerialization.jsonObject(with:item.payload()) as! [String:Any]
-            precondition(["smartDNS","multiVPNDNS","mihomoDNS","inspectAllDNS"].allSatisfy{ flags[$0] as? Bool == true })
+            precondition(["smartDNS","multiVPNDNS","externalDNS","inspectAllDNS"].allSatisfy{ flags[$0] as? Bool == true })
         }
         print("Multi-VPN DNS default, restricted domains and saved preferences PASS")
         precondition(migrated[1].proxyDomains == ["corp.example"])

@@ -16,9 +16,9 @@ use std::{
     time::Instant,
 };
 
-mod fake;
+mod egress;
+pub(crate) mod fake;
 mod interfaces;
-mod mihomo;
 mod multi;
 
 struct Line {
@@ -122,11 +122,11 @@ struct Upstream {
 }
 impl Upstream {
     fn available(&self) -> bool {
-        self.extra.mihomo.is_some() || !self.extra.tunnels.is_empty() || !self.servers.is_empty()
+        self.extra.egress.is_some() || !self.extra.tunnels.is_empty() || !self.servers.is_empty()
     }
 }
 
-fn use_mihomo(lines: &Lines) -> bool {
+fn use_egress(lines: &Lines) -> bool {
     lines.iter().any(|l| l.dns.multi) && !lines.iter().any(|l| l.dns.native_only)
 }
 
@@ -239,7 +239,7 @@ fn protect(lines: &Lines, m: &Message, skip: Option<PushedRoute>) -> Result<()> 
 struct Health {
     pools: fake::Pools,
     preferences: Mutex<multi::Preferences>,
-    pending: mihomo::Pending,
+    pending: egress::Pending,
     failures: std::sync::atomic::AtomicUsize,
 }
 impl Health {
@@ -455,9 +455,9 @@ impl Server {
         while self.alive.load(Ordering::Acquire) {
             *beat.lock().unwrap() = Instant::now();
             if Instant::now() >= scan_at
-                && (self.base.extra.mihomo.is_some() || !self.base.extra.tunnels.is_empty())
+                && (self.base.extra.egress.is_some() || !self.base.extra.tunnels.is_empty())
             {
-                scan_at = Instant::now() + Duration::from_secs(300);
+                scan_at = Instant::now() + Duration::from_secs(60);
                 let (base, alive, pools) = (
                     self.base.clone(),
                     self.alive.clone(),
@@ -618,7 +618,7 @@ pub(super) fn supervise() {
             let mode = snapshot
                 .iter()
                 .any(|l| l.dns.multi)
-                .then(|| use_mihomo(&snapshot));
+                .then(|| use_egress(&snapshot));
             if let Some(prefer) = mode {
                 if Instant::now() >= scan_at || mode != last_mode {
                     detected = interfaces::Resolvers::discover(prefer);
@@ -626,6 +626,11 @@ pub(super) fn supervise() {
                 }
                 upstream.extra = detected.clone();
                 upstream.extra.exclude_managed(&snapshot);
+                if prefer {
+                    upstream
+                        .extra
+                        .follow_routes(&mut upstream.servers, upstream.index, &snapshot);
+                }
             }
             last_mode = mode;
             upstream
