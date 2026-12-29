@@ -4,6 +4,8 @@
 
 Intel 和 Apple Silicon Mac 均可打开 **RouteLoom-macOS-universal.dmg**，将 RouteLoom 拖到右侧的「应用程序」。ZIP 版包含相同的应用，二选一即可。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
 
+下表使用[默认构建配置](../config.json)。自定义版本请按 `uiExecutableName` 和 `executableName` 核对可执行文件。智能 DNS、Fake-IP 探测和路由管理由 Rust 网络助手执行，升级后请按提示更新助手。
+
 | 包内位置 | 用途 |
 | --- | --- |
 | Contents/MacOS/RouteLoomUI | 菜单栏和线路管理 |
@@ -13,7 +15,7 @@ Intel 和 Apple Silicon Mac 均可打开 **RouteLoom-macOS-universal.dmg**，将
 
 应用不从 PATH 查找 OpenVPN，也不回退到 Homebrew。引擎缺失时请重新安装完整应用。更新 Homebrew 不会更新内置版本，获取引擎修复请更新 RouteLoom。此构建未启用 PKCS#11 硬件令牌、外部插件和 DCO。
 
-系统助手的标识为 `org.routeloom.app.network`，与本机用户名无关。完整检查方式见 [设置与卸载](../README.md#cleanup)。
+系统助手默认标识为 `org.routeloom.app.network`，自定义版本使用 `helperName`。完整检查方式见 [设置与卸载](../README.md#cleanup)。
 
 ## OpenVPN 服务器连接从哪里出去？
 

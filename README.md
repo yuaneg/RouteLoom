@@ -25,7 +25,8 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 | 当前情况 | RouteLoom 的处理 |
 | --- | --- |
 | 目标 IP 已走开发 VPN | 沿用现有路由 |
-| 其他应用的 TUN 用更具体的网段抢走流量 | 尝试添加 `10.80.5.20/32`，只把这个 IP 指回开发 VPN |
+| 其他应用的 TUN 用更具体的网段抢走真实业务流量 | 尝试添加 `10.80.5.20/32`，只把这个 IP 指回开发 VPN |
+| 地址来自外部隧道 DNS，且属于该接口探测到的 Fake-IP 范围 | 保留代理的 DNS 回答，跳过该虚拟地址的 VPN 主机路由修复 |
 | 域名换了 IP，新地址在所有已授权网段之外 | 保留系统选路，不为它添加 VPN 路由 |
 
 浏览器拿到 IP 后，macOS 仍按路由表选择出口。修复只针对已授权的业务网段，不覆盖已有的单 IP 路由，也不抢占其他 RouteLoom 线路。每条隧道同时最多保留 128 条 DNS 修复路由。如果补过的路由被外部工具移除，下次解析时可以再次修复。[查看分流规则和排查示例](docs/routing.md#smart-dns)
@@ -54,9 +55,19 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 点击菜单栏图标可单独开关线路或全部断开。关闭窗口后仍会运行。修改账号时，先断开对应线路，再点击开关旁的铅笔图标。仅编辑页可删除线路，确认删除后会清理应用保存的副本和对应凭据，保留原始文件。
 
-## 🌐 DNS 模式与网络诊断
+## 🌐 智能 DNS 与网络诊断
 
-多 VPN 智能解析和 Fake-IP 探测自动开启。升级前手动关闭的线路也会在下次连接时启用。高级设置只保留「自动绕过系统代理」开关，仍可在「仅本线路解析」填写需要限制查询范围的域名。
+**升级到 v2.0.27 后，所有线路下次连接时自动使用多 VPN 智能解析和 Fake-IP 探测。** 旧版手动关闭的线路也会启用。普通域名可能发给参与解析的 VPN，请只连接可信线路。
+
+在「编辑线路 → 高级设置」中按用途填写下列项目。
+
+| 需求 | 操作 |
+| --- | --- |
+| 公司域名只允许指定 VPN 解析 | 在「仅本线路解析」填写 `corp.example`，包括子域名。确认目标线路在线 |
+| 浏览器访问内网站点时跳过系统代理 | 打开「自动绕过系统代理」，按需填写「额外域名」。留空使用 `*.300.cn` |
+| 检查内网服务的 TCP 端口 | 在「内网服务检测」填写如 `10.80.5.20:443`。只检测能否建立连接 |
+
+「自动绕过系统代理」是这里唯一的开关。关闭它不影响 DNS 或路由保护。
 
 **两条 VPN 都只下发全局 DNS，先连接哪一条？** 假设开发线负责 `10.80.0.0/16`，测试线负责 `10.90.0.0/16`，两条都下发了 DNS 服务器和 `DNSMODE full`。没有专用域名规则时，转发器会比较各条线路和主网络的 IPv4 答案。下面先以没有其他 TUN 的情况为例。
 
@@ -76,7 +87,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 **菜单栏 → 网络诊断…** 输入域名或 IPv4 地址，可对比线路分配的网段与 macOS 当前实际出口。诊断使用系统解析器，最多显示 8 个 IPv4 地址，不访问目标网站。显示的匹配 DNS 配置不能证明实际使用了哪台服务器。
 
-## 🟢 v2.0.21 · 菜单栏连接状态
+## 🟢 菜单栏连接状态
 
 至少一条线路已连接时，菜单栏图标变绿。没有线路连通时，图标恢复系统默认颜色，包括所有线路都在拨号或等待重连的情况。
 
@@ -96,7 +107,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 ## 🧭 工作原理
 
-**访问域名时，先查地址，再选出口。** 以下以开启智能 DNS 为例。假设开发线下发了 DNS 服务器 `10.80.1.53`、域名 `corp.example` 和路由 `10.80.0.0/16`。浏览器使用系统解析、直接联网时，访问代码仓库的过程如下。
+**访问域名时，先查地址，再选出口。** 假设开发线下发了 DNS 服务器 `10.80.1.53`、域名 `corp.example` 和路由 `10.80.0.0/16`。浏览器使用系统解析、直接联网时，访问代码仓库的过程如下。
 
 ```mermaid
 flowchart TD
@@ -314,7 +325,7 @@ git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.27 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 
@@ -326,6 +337,7 @@ open "$(python3 packaging/app_name.py).app"
 
 ## 🧪 测过哪些场景？
 
+v2.0.27 的自动测试覆盖随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
 
 [设计与权限边界](docs/设计与审查.md) · [历史兼容性测试](docs/OpenVPN兼容性测试.md) · [历史多线路测试](docs/多线路恢复与扩展测试.md)
 
