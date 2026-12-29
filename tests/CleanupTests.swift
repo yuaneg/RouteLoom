@@ -54,8 +54,8 @@ import Security
         precondition((try? Profile.parseDNSDomains("*.corp.example")) == nil)
         smart.multiVPNDNS=false
         let off=try JSONSerialization.jsonObject(with:smart.payload()) as! [String:Any]
-        precondition(off["multiVPNDNS"] as? Bool == false && off["dnsOnlyDomains"] == nil)
-        precondition(off["inspectAllDNS"] as? Bool == false && off["mihomoDNS"] as? Bool == false)
+        precondition(off["multiVPNDNS"] as? Bool == true && off["dnsOnlyDomains"] as? [String] == smart.dnsOnlyDomains)
+        precondition(off["inspectAllDNS"] as? Bool == true && off["mihomoDNS"] as? Bool == true)
         var legacy=Profile()
         legacy.inspectAllDNS=nil
         legacy.multiVPNDNS=nil
@@ -65,12 +65,14 @@ import Security
         let legacyData=try JSONEncoder().encode(Profile.Store(format:"RouteLoom/2", profiles:[legacy,custom]))
         var migrated=try Profile.Store.decode(legacyData)
         precondition(migrated[0].inspectAllDNS == true && migrated[0].proxyDomains == ["*.300.cn"])
-        precondition(migrated[0].multiVPNEnabled && migrated[1].multiVPNEnabled)
         var split=legacy,system=legacy
         split.inspectAllDNS=false
         system.smartDNS=false
         let previous=try Profile.Store.decode(JSONEncoder().encode(Profile.Store(format:"RouteLoom/2",profiles:[split,system,smart])))
-        precondition(previous.allSatisfy{ !$0.multiVPNEnabled })
+        for item in previous {
+            let flags=try JSONSerialization.jsonObject(with:item.payload()) as! [String:Any]
+            precondition(["smartDNS","multiVPNDNS","mihomoDNS","inspectAllDNS"].allSatisfy{ flags[$0] as? Bool == true })
+        }
         print("Multi-VPN DNS default, restricted domains and saved preferences PASS")
         precondition(migrated[1].proxyDomains == ["corp.example"])
         migrated[0].proxyDomains=[]
@@ -105,9 +107,9 @@ import Security
         let saved=try Profile.Store.decode(JSONEncoder().encode(store))
         precondition(saved.first?.id==items.first?.id)
         precondition(saved.first?.smartDNS==nil && saved.last?.smartDNS==true)
-        for (profile,expected) in zip(saved,[true,false,true]){
+        for profile in saved{
             let payload=try JSONSerialization.jsonObject(with:profile.payload()) as! [String:Any]
-            precondition(profile.smartDNSEnabled==expected && payload["smartDNS"] as? Bool == expected)
+            precondition(payload["smartDNS"] as? Bool == true)
         }
         precondition(Profile.folder.lastPathComponent==AppIdentity.folder)
         let fm=FileManager.default

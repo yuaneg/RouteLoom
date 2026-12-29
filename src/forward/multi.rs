@@ -127,6 +127,7 @@ impl Target {
 // Read unscoped IPv4 routes once per comparison. A tunnel's catch-all
 // must never outrank an explicit RouteLoom VPN grant.
 struct Paths {
+    pools: Vec<guard::Entry>,
     primary: u32,
     rows: Vec<guard::Entry>,
 }
@@ -137,6 +138,7 @@ impl Paths {
         if extra.mihomo.is_some_and(|p| p.tunnel == u32::MAX) {
             return Self {
                 primary: base.index,
+                pools: vec![],
                 rows: vec![(
                     PushedRoute {
                         net: Ip::UNSPECIFIED,
@@ -153,8 +155,18 @@ impl Paths {
         };
         Self {
             primary: base.index,
+            pools: vec![],
             rows,
         }
+    }
+    fn synthetic(&self, source: Source, ip: Ip) -> Option<PushedRoute> {
+        let (Source::Tunnel(i) | Source::Mihomo(i)) = source else {
+            return None;
+        };
+        self.pools
+            .iter()
+            .find(|(pool, iface)| *iface == i && pool.covers(ip))
+            .map(|(pool, _)| *pool)
     }
     fn match_source(&self, source: Source, ip: Ip) -> Option<u32> {
         let iface = match source {
@@ -179,6 +191,7 @@ struct Rank {
     own_route: bool,
     truncated: bool,
     positive: bool,
+    synthetic: bool,
     egress: Option<u32>,
     local: bool,
     order: std::cmp::Reverse<Source>,
@@ -192,6 +205,7 @@ fn rank(lines: &Lines, source: Source, message: &Message, paths: &Paths) -> Rank
         truncated: message.metadata.truncation,
         prefix: 0,
         own_route: false,
+        synthetic: false,
         egress: None,
         local: !matches!(source, Source::Vpn(_)),
         order: std::cmp::Reverse(source),
@@ -200,6 +214,10 @@ fn rank(lines: &Lines, source: Source, message: &Message, paths: &Paths) -> Rank
         result.positive = false;
         for ip in addresses(message) {
             result.positive = true;
+            if paths.synthetic(source, ip).is_some() {
+                result.synthetic |= paths.match_source(source, ip).is_some();
+                continue;
+            }
             if let Some((prefix, owner)) = route(lines, ip) {
                 let own = source == Source::Vpn(owner.grant);
                 if (prefix, own) > (result.prefix, result.own_route) {
@@ -218,7 +236,11 @@ fn reusable(rank: Rank) -> bool {
     rank.positive && (rank.own_route || (rank.local && rank.prefix == 0 && rank.egress.is_some()))
 }
 
-pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<Answer> {
+pub(super) fn resolve(
+    query: &Query<'_>,
+    lines: &Lines,
+    host: &str,
+) -> Option<(Answer, Option<PushedRoute>)> {
     let is_a = query.message.queries[0].query_type() == RecordType::A;
     let mut sources: Vec<_> = lines
         .iter()
@@ -236,7 +258,12 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
     if let Some(proxy) = base.extra.mihomo {
         sources.push(Target::Mihomo(proxy));
     }
-    let paths = Paths::read(base);
+    let mut paths = Paths::read(base);
+    paths.pools = query.health.pools.lock().unwrap().clone();
+    let selected = |source, answer: Answer| {
+        let skip = addresses(&answer.1).find_map(|ip| paths.synthetic(source, ip));
+        Some((answer, skip))
+    };
     let mut best = None;
     let mut complete = true;
     let preferred = query
@@ -278,7 +305,7 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
                 if score.local {
                     query.health.record(true);
                 }
-                return Some(answer);
+                return selected(source, answer);
             }
             if !proxy_mode || score.prefix > 0 {
                 best = Some((score, source, answer));
@@ -355,7 +382,7 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
     if proxy_mode && best.is_none() && !base.servers.is_empty() {
         let answer = Target::Native.ask(query);
         query.health.record(answer.is_some());
-        return answer;
+        return answer.map(|a| (a, None));
     }
     if let Some(ok) = external {
         query.health.record(ok);
@@ -370,7 +397,7 @@ pub(super) fn resolve(query: &Query<'_>, lines: &Lines, host: &str) -> Option<An
             .unwrap()
             .remember(lines, host, source, ttl, Instant::now());
     }
-    Some(answer)
+    selected(source, answer)
 }
 
 #[cfg(test)]

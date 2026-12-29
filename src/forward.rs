@@ -16,6 +16,7 @@ use std::{
     time::Instant,
 };
 
+mod fake;
 mod interfaces;
 mod mihomo;
 mod multi;
@@ -221,13 +222,14 @@ fn exchange(
     data[..2].copy_from_slice(&raw[..2]);
     Ok((data, m))
 }
-fn protect(lines: &Lines, m: &Message) -> Result<()> {
+fn protect(lines: &Lines, m: &Message, skip: Option<PushedRoute>) -> Result<()> {
     if m.metadata.response_code != ResponseCode::NoError {
         return Ok(());
     }
     let targets: BTreeSet<_> = multi::addresses(m).collect();
     let requests: Vec<_> = targets
         .into_iter()
+        .filter(|ip| !skip.is_some_and(|net| net.covers(*ip)))
         .filter_map(|ip| owner(lines, ip).map(|line| (line.grant, ip)))
         .take(16)
         .collect();
@@ -235,6 +237,7 @@ fn protect(lines: &Lines, m: &Message) -> Result<()> {
 }
 #[derive(Default)]
 struct Health {
+    pools: fake::Pools,
     preferences: Mutex<multi::Preferences>,
     pending: mihomo::Pending,
     failures: std::sync::atomic::AtomicUsize,
@@ -284,11 +287,11 @@ fn resolve(raw: &[u8], tcp: bool, base: &Upstream, health: &Arc<Health>) -> Resu
         base,
         health,
     };
-    let Some((bytes, m)) = query.answer(&lines, &host) else {
+    let Some(((bytes, m), skip)) = query.select(&lines, &host) else {
         return fail();
     };
     if !same(&lines, &LINES.lock().unwrap())
-        || (!m.metadata.truncation && protect(&lines, &m).is_err())
+        || (!m.metadata.truncation && protect(&lines, &m, skip).is_err())
     {
         return fail();
     }
@@ -305,7 +308,11 @@ struct Query<'a> {
     health: &'a Arc<Health>,
 }
 impl Query<'_> {
+    #[cfg(test)]
     fn answer(&self, lines: &Lines, host: &str) -> Option<Answer> {
+        self.select(lines, host).map(|(answer, _)| answer)
+    }
+    fn select(&self, lines: &Lines, host: &str) -> Option<(Answer, Option<PushedRoute>)> {
         let selected = choose(lines, host);
         if selected.is_none_or(|l| scope(l, host).is_none())
             && lines
@@ -318,7 +325,7 @@ impl Query<'_> {
             if selected.is_none() && !self.base.servers.is_empty() {
                 self.health.record(answer.is_some());
             }
-            answer
+            answer.map(|a| (a, None))
         }
     }
 
@@ -443,8 +450,24 @@ impl Server {
             revents: 0,
         });
         let mut workers = Workers::<32>::default();
+        let mut probes = Workers::<1>::default();
+        let mut scan_at = Instant::now();
         while self.alive.load(Ordering::Acquire) {
             *beat.lock().unwrap() = Instant::now();
+            if Instant::now() >= scan_at
+                && (self.base.extra.mihomo.is_some() || !self.base.extra.tunnels.is_empty())
+            {
+                scan_at = Instant::now() + Duration::from_secs(300);
+                let (base, alive, pools) = (
+                    self.base.clone(),
+                    self.alive.clone(),
+                    self.health.pools.clone(),
+                );
+                let _ = probes.dispatch(Box::new(move || {
+                    fake::scan(&base, &alive, &pools);
+                    Ok(())
+                }));
+            }
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
             if ready < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -509,7 +532,8 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release)
+        self.alive.store(false, Ordering::Release);
+        self.health.pools.lock().unwrap().clear();
     }
 }
 fn stalled(beat: Instant) -> bool {
@@ -543,6 +567,7 @@ fn start(config: Dns, base: Upstream) -> Result<Running> {
     let port = server.udp.local_addr()?.port();
     let alive = server.alive.clone();
     let health = server.health.clone();
+    manager::watch_pools(&health.pools);
     let beat = Arc::new(Mutex::new(Instant::now()));
     let clock = beat.clone();
     let worker = thread::Builder::new().spawn(move || server.run(clock))?;

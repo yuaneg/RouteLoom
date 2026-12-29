@@ -39,36 +39,9 @@ struct Editor:View{
                                 Text("留空默认使用 \(Profile.defaultProxyDomain)。填写其他域名将替换默认值，多个域名用逗号分隔。").font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
-                            Toggle(isOn:Binding(get:{draft.value.multiVPNEnabled},set:{ enabled in
-                                draft.value.multiVPNDNS=enabled
-                                if enabled { draft.value.smartDNS=true }
-                            })) {
-                                Label("多 VPN 智能解析",systemImage:"point.3.connected.trianglepath.dotted")
-                            }.toggleStyle(.switch)
-                            if draft.value.multiVPNEnabled {
-                                Text("按 IPv4 路由选择答案，优先使用 VPN 业务路由。未知域名可能同时发给主网络、VPN 和其他虚拟网卡的 DNS（含 Mihomo）。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                TextField("仅本线路解析（可选，如 corp.example）",text:$draft.dnsDomains)
-                                Text("包含子域名，多个域名用逗号分隔。线路在线时生效。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Picker("DNS 处理方式", selection: Binding(get: {
-                                    !draft.value.smartDNSEnabled ? 0 : (draft.value.inspectAllDNS == true ? 2 : 1)
-                                }, set: { mode in
-                                    draft.value.smartDNS = mode != 0
-                                    draft.value.inspectAllDNS = mode == 2
-                                })) {
-                                    Text("系统").tag(0)
-                                    Text("智能分域").tag(1)
-                                    Text("智能增强").tag(2)
-                                }.pickerStyle(.segmented)
-                                Text(!draft.value.smartDNSEnabled
-                                    ? "使用 macOS 独立解析器，遵循线路下发的分域或全局 DNS 设置。"
-                                    : draft.value.inspectAllDNS == true
-                                    ? "普通查询也可能通过共享转发器，绕过代理或交给下发 full 的 VPN。"
-                                    : "仅为线路下发的域名启用智能 DNS，不接管普通查询。其他线路的全局设置仍可能生效。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
+                            TextField("仅本线路解析（可选，如 corp.example）",text:$draft.dnsDomains)
+                            Text("包含子域名，多个域名用逗号分隔。线路在线时生效。")
+                                .font(.caption).foregroundStyle(.secondary)
                             Divider()
                             TextField("内网服务检测（可选，如 10.0.0.8:443）",text:Binding(
                                 get:{draft.value.healthTarget ?? ""},set:{draft.value.healthTarget=$0}))

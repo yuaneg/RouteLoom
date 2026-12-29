@@ -478,6 +478,7 @@ fn mihomo_negative_answers_are_final_unless_vpn_has_a_route() {
 #[test]
 fn other_ipv4_routes_select_the_corresponding_interface_dns() -> Result<()> {
     let mut paths = Paths {
+        pools: vec![],
         primary: 2,
         rows: vec![
             (
@@ -506,5 +507,64 @@ fn other_ipv4_routes_select_the_corresponding_interface_dns() -> Result<()> {
     assert!(score(&paths, Source::Native, Ip::from(B)) > proxy);
     paths.rows.clear();
     assert!(score(&paths, Source::Native, public) > score(&paths, Source::Mihomo(5), public));
+    Ok(())
+}
+
+#[test]
+fn synthetic_addresses_are_scoped_to_the_returning_interface() -> Result<()> {
+    let lines = vec![line("private.test", "10.1.0.0/16", false)];
+    let mut msg = Message::from_vec(&reply(RAW))?;
+    msg.answers[0].data = RData::A(hickory_proto::rr::rdata::A(Ip::from(A)));
+    let pool = PushedRoute::cidr("10.1.1.0/24")?;
+    let paths = Paths {
+        primary: 2,
+        pools: vec![(pool, 7)],
+        rows: vec![(pool, 7)],
+    };
+    for source in [Source::Mihomo(7), Source::Tunnel(7)] {
+        let score = rank(&lines, source, &msg, &paths);
+        assert_eq!(score.prefix, 0);
+        assert!(score.synthetic);
+    }
+    for source in [
+        Source::Tunnel(8),
+        Source::Native,
+        Source::Vpn(lines[0].grant),
+    ] {
+        let score = rank(&lines, source, &msg, &paths);
+        assert_eq!(score.prefix, 16);
+        assert!(!score.synthetic);
+    }
+    Ok(())
+}
+
+#[test]
+fn fake_private_pool_cannot_steal_a_real_vpn_answer() -> Result<()> {
+    let local = Mock::new(Reply::Ip(PUBLIC));
+    let proxy = Mock::new(Reply::Ip(A));
+    let vpn = Mock::new(Reply::Ip(B));
+    let lines = vec![
+        vpn.vpn("10.0.0.0/8", 2),
+        line("private.test", "10.1.1.0/24", false),
+    ];
+    let pool = PushedRoute::cidr("10.1.1.0/24")?;
+    let mut base = local.base();
+    base.extra.mihomo = Some(mihomo::Endpoint::mock(proxy.port));
+    let health = Arc::new(Health::default());
+    health.pools.lock().unwrap().push((pool, u32::MAX));
+    let q = Query {
+        raw: RAW,
+        message: &Message::from_vec(RAW)?,
+        base: &base,
+        health: &health,
+        tcp: false,
+    };
+    let ((_, m), skip) = q.select(&lines, HOST).unwrap();
+    assert_eq!(addresses(&m).next(), Some(Ip::from(B)));
+    assert_eq!(skip, None);
+    *vpn.result.lock().unwrap() = Reply::Error(3);
+    let ((_, m), skip) = q.select(&lines, HOST).unwrap();
+    assert_eq!(addresses(&m).next(), Some(Ip::from(A)));
+    assert_eq!(skip, Some(pool));
     Ok(())
 }

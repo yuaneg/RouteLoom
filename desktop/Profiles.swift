@@ -42,11 +42,8 @@ struct Profile: Codable,Identifiable {
     }
     // A missing field in an existing store denotes the original all-query policy.
     var inspectAllDNS:Bool? = false
-    var smartDNSEnabled:Bool { smartDNS ?? true }
     var multiVPNDNS:Bool? = true
     var dnsOnlyDomains:[String]?
-    // Existing system and explicitly split profiles keep their narrower scope.
-    var multiVPNEnabled:Bool { smartDNSEnabled && (multiVPNDNS ?? (inspectAllDNS != false)) }
     static func parseDNSDomains(_ text:String)throws->[String] {
         let domains=try parseDomains(text)
         guard domains.count<=16,!domains.contains(where:{$0.hasPrefix("*.")}) else {
@@ -94,7 +91,6 @@ struct Profile: Codable,Identifiable {
             guard store.format=="RouteLoom/2" else{throw Failure("线路格式不受支持")}
             return store.profiles.map { saved in
                 var p = saved
-                p.multiVPNDNS = p.multiVPNEnabled
                 if p.inspectAllDNS == nil {
                     p.inspectAllDNS = true
                     if p.proxyBypass != false { p.proxyDomains = p.effectiveProxyDomains }
@@ -121,11 +117,8 @@ struct Profile: Codable,Identifiable {
     func payload()throws->Data{
         var fields=try JSONSerialization.jsonObject(with:JSONEncoder().encode(self)) as! [String:Any]
         fields["proxyDomains"]=effectiveProxyDomains
-        fields["smartDNS"]=smartDNSEnabled
-        fields["multiVPNDNS"]=multiVPNEnabled
-        fields["mihomoDNS"]=multiVPNEnabled
-        fields["inspectAllDNS"]=multiVPNEnabled || inspectAllDNS == true
-        if !multiVPNEnabled { fields.removeValue(forKey:"dnsOnlyDomains") }
+        // Override legacy mode fields without discarding scoped DNS domains.
+        for key in ["smartDNS","multiVPNDNS","mihomoDNS","inspectAllDNS"] { fields[key]=true }
         if let credential {fields["secret"]=try Vault.read(credential)}
         if let keyCredential {fields["keyPassword"]=try Vault.read(keyCredential)}
         if dynamic,let prefixCredential {fields["otpPrefix"]=try Vault.read(prefixCredential)}
