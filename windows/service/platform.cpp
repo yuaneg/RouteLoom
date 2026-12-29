@@ -1,4 +1,5 @@
 #include "platform.h"
+#include <shellapi.h>
 #include "engine.h"
 #include <bcrypt.h>
 #include <wininet.h>

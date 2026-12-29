@@ -1,23 +1,11 @@
 #pragma once
 #include "lease.h"
 #include "routes.h"
-#include <functional>
-
-class RouteGuard : public QObject {
+class RouteGuard {
+ HANDLE pipe=INVALID_HANDLE_VALUE;
+ bool disabled=false;
+ bool start();
 public:
-    RouteGuard();
-    bool request(RouteLease::Request request);
-    void drop(int index, quint32 local);
-    bool available() const { return !disabled; }
-    std::function<void(RouteLease::Reply)> report;
-private:
-    QLocalServer server;
-    QPointer<QLocalSocket> worker;
-    QList<RouteLease::Request> waiting;
-    QTimer startup;
-    bool disabled = false;
-    quint32 pid = 0;
-    void start();
-    void accept();
-    void fail();
+ ~RouteGuard(){if(pipe!=INVALID_HANDLE_VALUE)CloseHandle(pipe);}
+ bool refine(Prefix target,const vector<Prefix>& grants,const vector<SystemRoute>& table,Ip local,Ip peer,unsigned index);
 };

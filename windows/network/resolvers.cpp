@@ -1,94 +1,20 @@
 #include "dns.h"
 #include "service/profile.h"
-#ifdef Q_OS_WIN
+
 #include <winsock2.h>
 #include <windows.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
-#endif
 
-bool validDnsDomain(const QString &domain) {
-    static const QRegularExpression pattern(
-        R"(^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$)");
-    return domain.size() <= 253 && pattern.match(domain).hasMatch();
-}
-
-QStringList dnsDomains(const QString &value) {
-    auto entries = value.toLower().split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
-    for (auto &entry : entries) if (entry.endsWith('.')) entry.chop(1);
-    entries.removeDuplicates();
-    return entries;
-}
-
-void DnsLine::observe(QByteArray option) {
-    auto words = option.simplified().split(' ');
-    auto kind = words.value(1);
-    int first = 2;
-    if (words.value(0) == "dns") {
-        if (kind == "server") {
-            kind = words.value(3);
-            first = 4;
-        } else if (kind != "search-domains") return;
-    } else if (words.value(0) != "dhcp-option") return;
-    if (kind == "DNSMODE") {
-        full = words.value(2).toLower() == "full";
-        return;
-    }
-    for (int i = first; i < words.size(); ++i) {
-        if (kind == "DNS" || kind == "address") {
-            quint32 ip;
-            if (servers.size() >= 3 || route_prefix("route " + words[i], &ip) != 32) continue;
-            if (!servers.contains(QHostAddress(ip))) servers << QHostAddress(ip);
-        } else if (kind == "DOMAIN" || kind == "DOMAIN-SEARCH" || kind == "ADAPTER_DOMAIN_SUFFIX"
-                   || kind == "resolve-domains" || kind == "search-domains") {
-            for (const auto &suffix : dnsDomains(QString::fromLatin1(words[i]))) {
-                if (validDnsDomain(suffix) && !domains.contains(suffix) && domains.size() < 16)
-                    domains << suffix;
-            }
-        }
-    }
-}
-
-int DnsLine::scope(const QString &name) const {
-    int best = 0;
-    auto match = [&](const QStringList &suffixes, int priority) {
-        for (const auto &suffix : suffixes)
-            if (name == suffix || name.endsWith("." + suffix))
-                best = qMax(best, priority + int(suffix.size()));
-    };
-    // Explicit user rules outrank even longer server-provided suffixes.
-    match(only, 256);
-    match(domains, 0);
-    return best;
-}
-
-Prefix fakeCandidate(quint32 ip, quint32 second) {
-    if (!ip || !second || ip == second) return {};
-    quint32 accepted = 0;
-    bool benchmark = (ip & 0xfffe0000u) == 0xc6120000u;
-    if (!benchmark && route_prefix("route " + QHostAddress(ip).toString().toLatin1(), &accepted) != 32)
-        return {};
-    Prefix pool = benchmark ? Prefix{0xc6120000u, 15} : Prefix{ip & 0xffffff00u, 24};
-    return pool.contains(second) ? pool : Prefix{};
-}
-
-Prefix fakePool(const QList<quint32> &answers) {
-    if (answers.size() < 4) return {};
-    auto pool = fakeCandidate(answers[0], answers[1]);
-    if (!pool.length) return {};
-    QSet<quint32> distinct;
-    for (auto address : answers) if (address && pool.contains(address)) distinct.insert(address);
-    return distinct.size() >= 4 ? pool : Prefix{};
-}
 
 // Only use DNS servers advertised on up interfaces. Never send a query to
 // the loopback relay itself or pick the VPN's own virtual adapter as primary.
 DnsSources systemResolvers() {
     DnsSources sources;
-#ifdef Q_OS_WIN
+
     ULONG size = 16384;
-    QByteArray bytes;
+    string bytes;
     ULONG rc = ERROR_BUFFER_OVERFLOW;
     const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW && size < 4000000; ++attempt) {
@@ -102,17 +28,17 @@ DnsSources systemResolvers() {
     for (auto item = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(bytes.data()); item; item = item->Next) {
         if (item->OperStatus != IfOperStatusUp || !item->IfIndex || item->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
             continue;
-        auto description = QString::fromWCharArray(item->Description).toLower();
-        if (description.contains("openvpn") || description.contains("ovpn-dco") ||
-            description.startsWith("tap-windows")) continue;
+        auto description = lower(text(item->Description));
+        if (has(description,"openvpn") || has(description,"ovpn-dco") ||
+            description.starts_with("tap-windows")) continue;
         MIB_IF_ROW2 row{};
         row.InterfaceIndex = item->IfIndex;
         bool physical = GetIfEntry2(&row) == NO_ERROR && row.InterfaceAndOperStatusFlags.HardwareInterface;
         DnsLine source;
         source.tunnel = item->IfType == IF_TYPE_TUNNEL || item->IfType == IF_TYPE_PPP ||
-            (!physical && (!item->FirstGatewayAddress || description.contains("tun")));
+            (!physical && (!item->FirstGatewayAddress || has(description,"tun")));
         source.index = int(item->IfIndex);
-        source.id = "system:" + QString::number(source.index);
+        source.id = "system:" + to_string(source.index);
         auto ipv4 = [](const SOCKET_ADDRESS &s) {
             return s.lpSockaddr && s.lpSockaddr->sa_family == AF_INET
                 ? ntohl(reinterpret_cast<sockaddr_in *>(s.lpSockaddr)->sin_addr.s_addr) : 0ul;
@@ -120,16 +46,16 @@ DnsSources systemResolvers() {
         for (auto p = item->FirstUnicastAddress; p; p = p->Next) {
             auto ip = ipv4(p->Address);
             if (ip && (ip >> 24) != 127 && p->DadState == IpDadStatePreferred) {
-                source.local = QHostAddress(quint32(ip));
+                source.local = Ip(Ip(ip));
                 break;
             }
         }
-        if (source.local.isNull()) continue;
+        if (source.local==0) continue;
         for (auto dns = item->FirstDnsServerAddress; dns && source.servers.size() < 3; dns = dns->Next) {
             auto ip = ipv4(dns->Address);
-            if (ip && (ip >> 24) != 127 && (ip >> 24) < 224) source.servers << QHostAddress(quint32(ip));
+            if (ip && (ip >> 24) != 127 && (ip >> 24) < 224) source.servers.push_back(ip);
         }
-        if (source.servers.isEmpty()) continue;
+        if (source.servers.empty()) continue;
         auto &metric = source.tunnel ? tunnelMetric : primaryMetric;
         if (item->Ipv4Metric >= metric) continue;
         if (!source.tunnel && !item->FirstGatewayAddress) continue;
@@ -141,8 +67,22 @@ DnsSources systemResolvers() {
         metric = item->Ipv4Metric;
         (source.tunnel ? tunnel : primary) = source;
     }
-    if (!tunnel.servers.isEmpty()) sources << tunnel;
-    if (!primary.servers.isEmpty()) sources << primary;
-#endif
+    if (!tunnel.servers.empty()) sources.push_back(tunnel);
+    if (!primary.servers.empty()) sources.push_back(primary);
+
     return sources;
 }
+void DnsLine::observe(string option){
+ auto v=split(option);auto kind=at(v,1);size_t first=2;
+ if(at(v,0)=="dns"){if(kind=="server"){kind=at(v,3);first=4;}else if(kind!="search-domains")return;}
+ else if(at(v,0)!="dhcp-option")return;
+ if(kind=="DNSMODE"){full=lower(at(v,2))=="full";return;}
+ for(size_t i=first;i<v.size();i++){
+ if(kind=="DNS"||kind=="address"){
+ auto r=parseRoute("route "+v[i]);if(r&&r->length==32&&servers.size()<3&&std::find(servers.begin(),servers.end(),r->base)==servers.end())servers.push_back(r->base);}
+ else if(kind=="DOMAIN"||kind=="DOMAIN-SEARCH"||kind=="ADAPTER_DOMAIN_SUFFIX"||kind=="resolve-domains"||kind=="search-domains"){
+ try{for(auto& d:domainsOf(v[i]))if(domains.size()<16&&std::find(domains.begin(),domains.end(),d)==domains.end())domains.push_back(d);}catch(const std::exception&){}}
+ }}
+int DnsLine::scope(const string& name)const{
+ int score=0;auto check=[&](auto& list,int priority){for(auto& d:list)if(name==d||name.ends_with("."+d))score=std::max(score,priority+int(d.size()));};
+ check(only,256);check(domains,0);return score;}

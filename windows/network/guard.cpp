@@ -1,21 +1,21 @@
 #include "guard.h"
-#include <QtConcurrent>
-#ifdef Q_OS_WIN
+
+
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #endif
 
 namespace {
-quint32 authorize(const QString &nonce) {
-#ifdef Q_OS_WIN
+DWORD authorize(const wstring &nonce) {
+
     // Fixed Program Files path. No executable or arguments come from a VPN.
     PWSTR folder = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &folder))) return 0;
     auto dir = std::wstring(folder) + L"\\RouteLoom";
     CoTaskMemFree(folder);
     auto file = dir + L"\\RouteLoomRoutes.exe";
-    auto args = nonce.toStdWString();
+    auto args = nonce;
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.lpFile = file.c_str();
@@ -31,94 +31,38 @@ quint32 authorize(const QString &nonce) {
     auto id = GetProcessId(info.hProcess);
     CloseHandle(info.hProcess);
     return id;
-#else
-    Q_UNUSED(nonce);
-    return 0;
-#endif
 }
 }
-
-RouteGuard::RouteGuard() {
-    startup.setSingleShot(true);
-    connect(&startup, &QTimer::timeout, this, &RouteGuard::fail);
-    server.setSocketOptions(QLocalServer::UserAccessOption);
-    connect(&server, &QLocalServer::newConnection, this, &RouteGuard::accept);
-}
-
-void RouteGuard::start() {
-    auto nonce = QUuid::createUuid().toString(QUuid::Id128);
-    if (!server.listen(QString::fromWCharArray(RouteLease::pipePrefix) + nonce)) return fail();
-    startup.start(90000);
-    auto *job = new QFutureWatcher<quint32>(this);
-    connect(job, &QFutureWatcher<quint32>::finished, this, [this,job] {
-        pid = job->result();
-        job->deleteLater();
-        if (!pid) return fail();
-        accept();
-    });
-    job->setFuture(QtConcurrent::run(authorize, nonce));
-}
-
-void RouteGuard::accept() {
-    if (!pid || disabled || worker) return;
-    while (auto *candidate = server.nextPendingConnection()) {
-#ifdef Q_OS_WIN
-        ULONG owner = 0;
-        if (!GetNamedPipeClientProcessId(reinterpret_cast<HANDLE>(candidate->socketDescriptor()), &owner)
-            || owner != pid) {
-            candidate->abort();
-            candidate->deleteLater();
-            continue;
-        }
-#endif
-        worker = candidate;
-        startup.stop();
-        server.close();
-        if (worker->state() != QLocalSocket::ConnectedState) return fail();
-        connect(worker, &QLocalSocket::disconnected, this, &RouteGuard::fail);
-        connect(worker, &QLocalSocket::readyRead, this, [this] {
-            RouteLease::Reply reply{};
-            while (worker && worker->bytesAvailable() >= qint64(sizeof(reply))) {
-                if (worker->read(reinterpret_cast<char *>(&reply), sizeof(reply)) != sizeof(reply)) return fail();
-                if (report) report(reply);
-            }
-        });
-        for (auto r : std::exchange(waiting, {})) request(r);
-        return;
-    }
-}
-
-void RouteGuard::fail() {
-    disabled = true;
-    startup.stop();
-    if (worker) {
-        worker->disconnect(this);
-        worker->deleteLater();
-        worker = nullptr;
-    }
-    server.close();
-    for (auto r : std::exchange(waiting, {}))
-        if (report) report({r.index, r.local, 5});
-}
-
-bool RouteGuard::request(RouteLease::Request r) {
-    if (disabled || !r.allowed()) return false;
-    if (worker) {
-        if (worker->bytesToWrite() >= 32768) return false;
-        return worker->write(reinterpret_cast<const char *>(&r), sizeof(r)) == sizeof(r);
-    }
-    if (waiting.size() >= 128) return false;
-    for (const auto &item : std::as_const(waiting))
-        if (item.index == r.index && item.local == r.local && item.target == r.target &&
-            item.prefix == r.prefix) return true;
-    waiting.push_back(r);
-    if (!server.isListening()) start();
-    return !disabled;
-}
-
-void RouteGuard::drop(int index, quint32 local) {
-    if (!index || !local) return;
-    RouteLease::Request r{quint32(index), local, 0, 0, 0, 0, 0};
-    waiting.removeIf([&](const auto &item) { return item.index == r.index && item.local == local; });
-    if (worker) worker->write(reinterpret_cast<const char *>(&r), sizeof(r));
-}
+bool RouteGuard::start(){
+ if(disabled)return false;
+ if(pipe!=INVALID_HANDLE_VALUE)return true;
+ disabled=true;
+ auto nonce=wide(randomId());
+ auto name=wstring(L"\\\\.\\pipe\\")+RouteLease::pipePrefix+nonce;
+ pipe=CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,PIPE_REJECT_REMOTE_CLIENTS|PIPE_NOWAIT,1,4096,4096,0,nullptr);
+ if(pipe==INVALID_HANDLE_VALUE)return false;
+ auto pid=authorize(nonce);if(!pid)return false;
+ for(int i=0;i<100;i++){
+ if(ConnectNamedPipe(pipe,nullptr)||GetLastError()==ERROR_PIPE_CONNECTED){
+ ULONG actual=0;if(!GetNamedPipeClientProcessId(pipe,&actual)||actual!=pid)return false;
+ disabled=false;return true;}
+ Sleep(30);}
+ return false;}
+bool RouteGuard::refine(Prefix target,const vector<Prefix>& grants,const vector<SystemRoute>& table,Ip local,Ip peer,unsigned index){
+ Prefix parent{};
+ for(auto r:grants)if(r.contains(target.base)&&r.length>parent.length)parent=r;
+ RouteLease::Request request{index,local,peer,parent.base,unsigned(parent.length),target.base,unsigned(target.length)};
+ if(!request.allowed())return false;
+ bool active=false,conflict=false;
+ for(auto& e:table){
+ if(e.own){active|=e.prefix==parent;if(e.prefix==target)return false;}
+ else if(e.prefix.contains(target.base)||target.contains(e.prefix.base)){
+ if(e.local||e.otherVpn||e.prefix.length>=target.length)return false;
+ conflict|=e.prefix.length>=parent.length;}}
+ if(!active||!conflict||!start())return false;
+ DWORD n=0;RouteLease::Reply reply{};
+ if(WriteFile(pipe,&request,sizeof request,&n,nullptr)&&n==sizeof request){
+ for(int i=0;i<60;i++){
+ if(ReadFile(pipe,&reply,sizeof reply,&n,nullptr)&&n==sizeof reply)return !reply.error&&reply.local==local&&reply.index==index;
+ Sleep(30);}}
+ disabled=true;return false;}
