@@ -84,8 +84,8 @@ Answer exchangeDns(const DnsLine &line, const string &q, bool stream) {
                 s.timeout(850);
                 auto source = endpoint(line.local, 0);
                 auto index = htonl(line.index);
-                if (setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (char *)&index, sizeof index) ||
-                    bind(s, (sockaddr *)&source, sizeof source) || !dial(s, endpoint(ip, 53), 850))
+                if ((index && setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (char *)&index, sizeof index)) ||
+                    bind(s, (sockaddr *)&source, sizeof source) || !dial(s, endpoint(ip, line.port), 850))
                     break;
                 if (!sendAll(s, tcp ? frame(q) : q))
                     break;
@@ -361,7 +361,7 @@ void DnsRelay::refresh(std::stop_token stop) {
     uint64_t nextProbe = 0;
     while (!stop.stop_requested()) {
         try {
-            auto sources = systemResolvers();
+            auto sources = discover();
             auto same = [](auto &l, auto &r) {
                 return l.id == r.id && l.local == r.local && l.servers == r.servers && l.tunnel == r.tunnel;
             };
@@ -390,14 +390,19 @@ void DnsRelay::refresh(std::stop_token stop) {
             Sleep(100);
     }
 }
-bool DnsRelay::join(DnsLine line) {
+unsigned short DnsRelay::port() const {
+    sockaddr_in address{};
+    int n = sizeof address;
+    return getsockname(tcp, (sockaddr *)&address, &n) ? 0 : ntohs(address.sin_port);
+}
+bool DnsRelay::join(DnsLine line, unsigned short requested) {
     std::lock_guard lifetime(lifecycle);
     std::lock_guard g(lock);
     if (workers.empty()) {
-        base = systemResolvers();
+        base = discover();
         if (base.empty())
             return false;
-        auto addr = endpoint(INADDR_LOOPBACK, 53);
+        auto addr = endpoint(INADDR_LOOPBACK, requested);
         auto open = [&](Socket &s, int type) {
             Socket fresh(socket(AF_INET, type, 0));
             BOOL on = TRUE;
@@ -407,6 +412,8 @@ bool DnsRelay::join(DnsLine line) {
             u_long mode = 1;
             ioctlsocket(fresh, FIONBIO, &mode);
             s.fd = std::exchange(fresh.fd, INVALID_SOCKET);
+            if (type == SOCK_STREAM)
+                addr.sin_port = htons(port());
             return true;
         };
         if (!open(tcp, SOCK_STREAM) || listen(tcp, 16) || !open(udp, SOCK_DGRAM)) {

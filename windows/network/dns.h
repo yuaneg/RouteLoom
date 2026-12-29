@@ -4,6 +4,7 @@ struct DnsLine {
     string id;
     Ip local = 0;
     int index = 0;
+    unsigned short port = 53;
     vector<Ip> servers;
     Strings only, domains;
     vector<Prefix> routes;
@@ -26,6 +27,7 @@ class DnsRelay {
     void shutdownRelay();
     std::map<string, DnsLine> lines;
     DnsSources base;
+    std::function<DnsSources()> discover;
     std::map<string, std::pair<string, uint64_t>> preferences;
     std::map<string, std::set<Ip>> targets;
     uint64_t revision = 0;
@@ -37,7 +39,9 @@ class DnsRelay {
 
   public:
     ~DnsRelay();
-    bool join(DnsLine);
+    explicit DnsRelay(std::function<DnsSources()> sources = systemResolvers) : discover(std::move(sources)) {}
+    bool join(DnsLine, unsigned short requested = 53);
+    unsigned short port() const;
     void leave(const string &);
     void update(DnsLine);
     vector<Prefix> pools();

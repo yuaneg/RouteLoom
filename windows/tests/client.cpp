@@ -11,6 +11,66 @@ template <class F> void reject(F f) {
     }
     throw std::runtime_error("Rejected input was accepted");
 }
+void testRelay(const string &request, const string &response) {
+    // Use only private test sockets. A truncated UDP reply must be retried
+    // over TCP, preserving the request and the original answer.
+    auto addr = endpoint(INADDR_LOOPBACK, 0);
+    Socket listener(socket(AF_INET, SOCK_STREAM, 0)), upstream(socket(AF_INET, SOCK_DGRAM, 0));
+    int len = sizeof addr;
+    require(!bind(listener, (sockaddr *)&addr, len) && !getsockname(listener, (sockaddr *)&addr, &len) &&
+                !listen(listener, 1) && !bind(upstream, (sockaddr *)&addr, len),
+            "DNS fixture");
+    auto frame = [](const string &b) { return string{char(b.size() >> 8), char(b.size())} + b; };
+    DnsLine source;
+    source.local = INADDR_LOOPBACK;
+    source.servers = {INADDR_LOOPBACK};
+    source.port = ntohs(addr.sin_port);
+    source.id = "test";
+    DnsRelay relay([source] { return DnsSources{source}; });
+    DnsLine line = source;
+    line.id = "vpn";
+    line.only = {"example.com"};
+    line.routes = {{ipv4("10.0.0.0"), 8}};
+    require(relay.join(line, 0) && relay.owner("www.example.com") == "vpn", "DNS relay startup");
+    auto clientAddress = endpoint(INADDR_LOOPBACK, relay.port());
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(4000);
+    upstream.timeout(4000);
+    require(dial(client, clientAddress, 1000) && sendAll(client, request), "DNS query");
+    sockaddr_in peer{};
+    char raw[1024];
+    auto n = recvfrom(upstream, raw, sizeof raw, 0, (sockaddr *)&peer, &len);
+    require(n > 0 && string(raw, n) == request, "DNS upstream");
+    auto truncated = request;
+    truncated[2] = char(0x83);
+    require(sendto(upstream, truncated.data(), int(truncated.size()), 0, (sockaddr *)&peer, len) > 0,
+            "DNS truncation");
+    auto answer = [&] {
+        require(ready(listener, 3000), "DNS TCP fallback");
+        Socket c(accept(listener, nullptr, nullptr));
+        c.timeout(2000);
+        auto expected = frame(request);
+        int count = recv(c, raw, int(expected.size()), MSG_WAITALL);
+        require(count > 0 && string(raw, count) == expected && sendAll(c, frame(response)),
+                "DNS TCP upstream");
+    };
+    answer();
+    n = recv(client, raw, sizeof raw, 0);
+    require(n > 0 && string(raw, n) == response, "UDP DNS answer");
+    require(relay.take("vpn") == vector<Ip>{ipv4("10.0.0.1")},
+            "Only authorized CNAME addresses produce leases");
+    Socket tcp(socket(AF_INET, SOCK_STREAM, 0));
+    tcp.timeout(4000);
+    require(dial(tcp, clientAddress, 1000) && sendAll(tcp, frame(request)), "DNS TCP query");
+    answer();
+    auto expected = frame(response);
+    n = recv(tcp, raw, int(expected.size()), MSG_WAITALL);
+    require(n > 0 && string(raw, n) == expected, "DNS TCP reply");
+    shutdown(tcp, SD_BOTH);
+    relay.leave("vpn");
+    require(relay.owner("www.example.com").empty(), "DNS teardown");
+}
+
 void testDns() {
     using namespace std::string_literals;
     auto request = "\x12\x34\x01\0\0\1\0\0\0\0\0\0\3www\7example\3com\0\0\1\0\1"s;
@@ -23,6 +83,7 @@ void testDns() {
     response += "\xc0\014\0\5\0\1\0\0\0\074\0\6\3vpn\xc0\020"s;
     response += "\3vpn\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\1"s;
     response += "\3bad\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\2"s;
+    testRelay(request, response);
     auto packet = inspect(response, request);
     require(packet.positive && packet.ips == vector<Ip>{ipv4("10.0.0.1")} && packet.ttl == 60,
             "CNAME ownership");

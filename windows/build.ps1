@@ -13,7 +13,11 @@ try {
         Get-Content target/native-build.log | Select-String 'error ' | Select-Object -First 10 | ForEach-Object { Write-Host "::error::$_" }
         throw 'C++ build failed'
     }
-    Invoke-BuildTool ctest @('--test-dir','target/windows-build','-C','Release','--output-on-failure')
+    ctest --test-dir target/windows-build -C Release --output-on-failure --timeout 60 | Tee-Object target/native-tests.log
+    if ($LASTEXITCODE) {
+        $log = (Get-Content target/native-tests.log | Select-Object -First 10) -join ' '
+        throw "Native tests failed. $log"
+    }
     foreach ($folder in 'target/winui-bin','target/windows-dist') {
         if (Test-Path $folder) { Remove-Item -LiteralPath $folder -Force -Recurse }
     }
