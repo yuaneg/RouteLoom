@@ -1,5 +1,15 @@
 name: Windows 11 x64 Qt
-on: [push, pull_request, workflow_dispatch]
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'windows/**'
+      - 'core/**'
+      - 'Cargo.*'
+      - 'VERSION'
+      - '.github/workflows/windows.yml'
 permissions:
   contents: read
 jobs:
@@ -20,9 +30,26 @@ jobs:
           arch: win64_msvc2022_64
           archives: qtbase
       - run: choco install nsis -y --no-progress
-      - run: ./windows/build.ps1
+      - name: Build and verify Windows installer
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Invalid release tag' }
+            $env:RELEASE_VERSION = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          try { ./windows/build.ps1 }
+          catch {
+            Write-Host "::error::Windows build failed at $($_.InvocationInfo.ScriptLineNumber) - $($_.Exception.Message)"
+            throw
+          }
       - name: Exercise installation, service handshake, repair and removal
-        run: ./windows/tests/installer.ps1 -DisposableRunner -VendorVersion '${{ matrix.openvpn }}'
+        shell: pwsh
+        run: |
+          try { ./windows/tests/installer.ps1 -DisposableRunner -VendorVersion '${{ matrix.openvpn }}' }
+          catch {
+            Write-Host "::error::Installer test failed at $($_.InvocationInfo.ScriptLineNumber) - $($_.Exception.Message)"
+            throw
+          }
       - name: Show installer diagnostics
         if: failure()
         run: Get-Content "$env:TEMP/RouteLoom-Setup.log" -ErrorAction SilentlyContinue

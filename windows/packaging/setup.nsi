@@ -3,6 +3,12 @@ Unicode true
 !include "x64.nsh"
 !include "LogicLib.nsh"
 Name "RouteLoom"
+VIProductVersion "${RELEASE_VERSION}.0"
+VIAddVersionKey "ProductName" "RouteLoom"
+VIAddVersionKey "FileDescription" "RouteLoom Windows x64 Setup"
+VIAddVersionKey "FileVersion" "${RELEASE_VERSION}.0"
+VIAddVersionKey "ProductVersion" "${RELEASE_VERSION}"
+VIAddVersionKey "LegalCopyright" "RouteLoom contributors"
 OutFile "..\..\target\RouteLoom-Windows-x64-Setup.exe"
 InstallDir "$PROGRAMFILES64\RouteLoom"
 RequestExecutionLevel admin
@@ -110,7 +116,7 @@ Section
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${APPKEY}" "DisplayName" "RouteLoom"
-  WriteRegStr HKLM "${APPKEY}" "DisplayVersion" "2.0.22.6"
+  WriteRegStr HKLM "${APPKEY}" "DisplayVersion" "${RELEASE_VERSION}"
   WriteRegStr HKLM "${APPKEY}" "DisplayIcon" "$INSTDIR\RouteLoom.exe,0"
   WriteRegStr HKLM "${APPKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

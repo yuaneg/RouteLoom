@@ -2,12 +2,14 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 function Invoke-BuildTool([string]$Tool, [string[]]$Arguments) {
     & $Tool @Arguments
-    if ($LASTEXITCODE) { throw "$Tool failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE) { throw "$Tool $($Arguments[0]) failed ($LASTEXITCODE)" }
 }
 try {
+    $version = if ($env:RELEASE_VERSION) { $env:RELEASE_VERSION } else { (Get-Content VERSION -Raw).Trim() }
+    if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid version $version" }
     Invoke-BuildTool cargo @('test','--locked','-p','routeloom-core','-p','routeloom-win')
     Invoke-BuildTool cargo @('build','--release','--locked','-p','routeloom-win')
-    Invoke-BuildTool cmake @('-S','windows','-B','target/windows-build','-A','x64',
+    Invoke-BuildTool cmake @('-S','windows','-B','target/windows-build','-G','Visual Studio 17 2022','-A','x64',
         "-DCORE_DIR=$PWD/target/release")
     Invoke-BuildTool cmake @('--build','target/windows-build','--config','Release','--parallel')
     Invoke-BuildTool ctest @('--test-dir','target/windows-build','-C','Release','--output-on-failure')
@@ -52,7 +54,12 @@ try {
     Copy-Item target/windows-build/Release/RouteLoomProvision.exe target/
     $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
     if (!(Test-Path $nsis)) { $nsis = (Get-Command makensis.exe -ErrorAction Stop).Source }
-    Invoke-BuildTool $nsis @('/WX','/INPUTCHARSET','UTF8','windows\packaging\setup.nsi')
+    Invoke-BuildTool $nsis @('/WX','/INPUTCHARSET','UTF8',"/DRELEASE_VERSION=$version",'windows\packaging\setup.nsi')
+    foreach ($exe in "$dist/RouteLoom.exe", 'target/RouteLoom-Windows-x64-Setup.exe') {
+        $v = (Get-Item $exe).VersionInfo
+        $actual = "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)"
+        if ($actual -ne "$version.0") { throw "Version mismatch in $exe ($actual)" }
+    }
     $hash = (Get-FileHash target/RouteLoom-Windows-x64-Setup.exe).Hash.ToLowerInvariant()
     "$hash  RouteLoom-Windows-x64-Setup.exe" | Set-Content target/RouteLoom-Windows-x64-Setup.sha256 -Encoding ascii
 } finally {

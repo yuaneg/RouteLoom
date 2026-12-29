@@ -1,6 +1,18 @@
 # RouteLoom · Windows 11 x64
 
-适用于 Intel 和 AMD 的 Windows 11 x64。先断开正在使用的 VPN，并从托盘退出 RouteLoom。运行新版安装包（本次修订为 `RouteLoom-Windows-x64-Setup.exe`），按提示授权安装网络组件。旧版安装中断后可直接重试，无需查明旧版本、卸载原有 OpenVPN、删除服务或清理注册表。首次安装可选择本地磁盘上的客户端目录。网络服务和路由助手保留在 Program Files 下。修复时沿用原目录，更改位置请先卸载。日常使用从桌面或开始菜单启动，无需以管理员身份运行客户端。
+适用于 Intel 和 AMD 的 Windows 11 x64。先断开正在使用的 VPN，并从托盘退出 RouteLoom。运行 [RouteLoom-Windows-x64-Setup.exe](https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-Windows-x64-Setup.exe)，按提示授权安装网络组件。旧版安装中断后可直接重试，无需查明旧版本、卸载原有 OpenVPN、删除服务或清理注册表。首次安装可选择本地磁盘上的客户端目录。网络服务和路由助手保留在 Program Files 下。修复时沿用原目录，更改位置请先卸载。日常使用从桌面或开始菜单启动，无需以管理员身份运行客户端。
+
+## 下载校验
+
+从[最新发行版](https://github.com/yuaneg/RouteLoom/releases/latest)下载安装程序和[同名校验文件](https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-Windows-x64-Setup.sha256)，在下载目录打开 PowerShell。以下命令返回 `True` 表示安装包与校验文件相符。
+
+```powershell
+$file = 'RouteLoom-Windows-x64-Setup.exe'
+$expected = (Get-Content 'RouteLoom-Windows-x64-Setup.sha256' -Raw).Split(' ')[0]
+(Get-FileHash $file -Algorithm SHA256).Hash -eq $expected
+```
+
+如需使用自动提权的路由修复助手，请使用默认安装目录。当前助手会核对客户端是否位于 `Program Files\RouteLoom`，自定义客户端路径会导致该项校验失败。
 
 ## 已有其他 OpenVPN 时
 
@@ -44,7 +56,7 @@
 
 构建脚本校验官方 MSI 的 SHA-256 和签名，提取引擎与驱动，再验证可执行文件和驱动目录签名。生成 `target/RouteLoom-Windows-x64-Setup.exe` 和同名的 `.sha256` 文件。RouteLoom 客户端和安装包本身未使用发行签名。
 
-CI 额外在一次性 Windows 环境执行 `windows/tests/installer.ps1`，覆盖全新安装、复用现有服务、引擎握手、重复安装及卸载。脚本会安装系统服务、驱动和作为对照的社区版 MSI，只适合干净的测试虚拟机。其调用的 `windows/tests/loopback.py` 需要 PATH 中的 openssl 命令行，用一次性测试证书和本地 OpenVPN 服务端验证完整的 TLS 连接和断开流程。
+[Windows 工作流](../.github/workflows/windows.yml) 分别用 OpenVPN 2.6.23 和 2.7.10 在一次性 Windows 环境执行 `windows/tests/installer.ps1`，覆盖全新安装、复用现有服务、引擎握手、重复安装及卸载。脚本会安装系统服务、驱动和作为对照的社区版 MSI，只适合干净的测试虚拟机。其调用的 `windows/tests/loopback.py` 需要 PATH 中的 openssl 命令行，用一次性测试证书和本地 OpenVPN 服务端验证完整的 TLS 连接和断开流程。
 
 ## 实机检查
 

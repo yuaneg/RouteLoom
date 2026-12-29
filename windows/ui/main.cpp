@@ -696,7 +696,7 @@ int main(int argc, char **argv) {
     app.setFont(font);
     app.setOrganizationName("RouteLoom");
     app.setApplicationName("RouteLoom");
-    app.setApplicationVersion("2.0.22");
+    app.setApplicationVersion(QStringLiteral(ROUTELOOM_VERSION));
     bool smoke = app.arguments().contains("--smoke-test");
     if (smoke) QStandardPaths::setTestModeEnabled(true);
     QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);

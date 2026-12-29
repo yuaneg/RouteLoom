@@ -1,16 +1,24 @@
 <div align="center">
   <img src="assets/RouteLoom.png" alt="RouteLoom 两条交织的线路" width="128">
   <h1>RouteLoom · 免费开源的 OpenVPN 客户端</h1>
-  <p>导入 .ovpn 文件，在 Mac 菜单栏一键连接。支持 TOTP 动态口令、多线路并发和智能 DNS 动态路由修复。</p>
-  <p><a href="LICENSE">MIT 开源协议</a> · Intel / Apple Silicon · macOS 14 及以上</p>
-  <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest">📦 下载 macOS 版（DMG）</a> · <a href="https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml">🛠️ 构建记录</a> · <a href="#从源码构建">从源码构建</a></p>
+  <p>导入 OpenVPN 配置，在 Mac 菜单栏或 Windows 系统托盘管理多条 VPN 线路。</p>
+  <p><a href="https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-macOS-universal.dmg">下载 macOS 版</a> · <a href="https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-Windows-x64-Setup.exe">下载 Windows 版</a> · <a href="https://github.com/yuaneg/RouteLoom/releases/latest">发行说明与校验文件</a></p>
 </div>
 
-**Windows 11 x64 预览版**　[Qt 6 界面、安装与构建说明](windows/README.md) · [Windows 构建流程](.github/workflows/windows.yml)。内置 OpenVPN 2.7.10 引擎，可复用兼容的交互服务或使用专用服务，无需卸载已有 OpenVPN。支持系统托盘、线路卡片、自动 TOTP、健康检查、重连、多线路 DNS、Fake-IP 识别、私网路由修复和出口诊断。Windows 网络行为及限制见安装说明。
+RouteLoom 是免费开源的 OpenVPN 客户端，支持多线路并发、TOTP 动态验证码、智能 DNS 和断线重连。两端都内置 OpenVPN，请自备可信的 `.ovpn` 或 `.conf` 文件和登录凭据。
 
-代码按平台拆分。[公共 Rust 包](core/src/lib.rs)提供配置识别、TOTP、重连判断和 IPv4 路由计算，[Windows](windows/) 使用 C++ Qt 6 和独立 Rust DLL，[macOS](macos/) 保留 Swift 界面、内置引擎与网络助手。以下功能及构建说明适用于 macOS。
+| 系统 | 安装包 | 安装与使用 |
+| --- | --- | --- |
+| macOS 13 及以上，Intel 或 Apple Silicon | [通用 DMG](https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-macOS-universal.dmg) · [SHA-256](https://github.com/yuaneg/RouteLoom/releases/latest/download/dmg-SHA256SUMS.txt) | [安装到应用程序并授权网络助手](#安装与导入) |
+| Windows 11 x64，Intel 或 AMD | [安装程序](https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-Windows-x64-Setup.exe) · [SHA-256](https://github.com/yuaneg/RouteLoom/releases/latest/download/RouteLoom-Windows-x64-Setup.sha256) | [安装、导入与排障](windows/README.md) |
 
-RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` profile, connect from the menu bar, and automatically generate TOTP codes for two-factor authentication (2FA). Smart DNS checks IPv4 routes after resolving a hostname and can repair conflicts with other VPN tunnels.
+**Windows 用户**请先断开 VPN 并从托盘退出 RouteLoom。无需卸载其他 OpenVPN。安装程序会复用兼容的交互服务，必要时创建独立服务。安装器和客户端尚未签名。macOS 版采用 ad-hoc 签名，未经 Apple 公证。
+
+[公共 Rust 代码](core/src/lib.rs)负责配置识别、TOTP、错误分类和部分 IPv4 路由计算。[Windows 客户端](windows/) 使用 Qt 6 和 Rust DLL，[macOS 客户端](macos/) 使用 Swift 和 Rust。两端分别打包，网络权限、驱动和凭据按平台管理。
+
+RouteLoom is an open-source OpenVPN client for macOS 13+ and Windows 11 x64. Both packages include OpenVPN and support concurrent connections, TOTP and split DNS.
+
+以下菜单栏、钥匙串和网络助手说明适用于 macOS。Windows 的对应操作见 [Windows 指南](windows/README.md)。
 
 ## 用 RouteLoom 连接 OpenVPN
 
@@ -39,8 +47,8 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 > **v2.0 独立安装** 🔐 首次打开时线路列表为空。不会读取或迁移 1.x 的配置、钥匙串、授权和路由记录。请重新导入原始配置并授权。旧版遗留的公网单主机规则不再生效。
 
-1. 准备运行 macOS 14 或更高版本的 Intel 或 Apple Silicon Mac。首次启用网络助手仍需管理员授权。
-2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-universal.dmg**，两种芯片共用同一个安装包。若发布页只有 `arm64` 版，该版本仅适用于 Apple Silicon，Intel 用户可先[从源码构建](#从源码构建)。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
+1. 准备运行 macOS 13 或更高版本的 Intel 或 Apple Silicon Mac。首次启用网络助手仍需管理员授权。
+2. 从 [Releases](https://github.com/yuaneg/RouteLoom/releases/latest) 下载 **RouteLoom-macOS-universal.dmg**，两种芯片共用同一个安装包。双击打开磁盘镜像，将左侧的 RouteLoom 拖到右侧的「应用程序」文件夹。复制完成后推出镜像，从「应用程序」启动。发布包使用 ad-hoc 签名，未经 Apple 公证，macOS 可能阻止启动。也可审阅源码后自行构建。
 3. 首次打开应用时，按 macOS 提示安装网络助手。每个 Mac 用户首次启用时需管理员确认一次。取消后仍能管理线路，下次连接会再次提示。请只导入可信来源的配置。
 4. 在菜单栏选择“导入线路”。只选一个可信的 `.ovpn` 或 `.conf` 文件。证书和密钥可以内嵌，也可以使用相对路径或绝对路径。外部文件导入时必须可读，单个最大 4 MiB，拒绝符号链接。
 5. 根据配置选择证书、静态密码或 TOTP，点击“导入并连接”。支持加密私钥、PKCS#12 和静态挑战 SCRV1。
@@ -307,6 +315,8 @@ END_ROUTELOOM
 
 ## 从源码构建
 
+Windows 构建使用 Visual Studio 2022 和 Qt 6.8.3，在 PowerShell 中运行 `.\windows\build.ps1`，详见 [Windows 构建依赖](windows/README.md#从源码构建)。以下命令用于 macOS。
+
 ### 自定义应用名称
 
 修改仓库根目录的 [config.json](config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
@@ -333,13 +343,17 @@ git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.30 ./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.31 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 
 制作安装镜像需要 Python 3 和 venv。构建应用后运行 `./build-dmg.sh`，脚本会在临时虚拟环境中安装 dmgbuild，退出时清理该环境。
 
-向 main 推送或提交 Pull Request 时，GitHub Actions 运行单元测试、构建并校验应用。维护者推送形如 `v1.0.0` 的新版本标签时，工作流在校验通过后自动发布。若已从相同标签在本地构建并发布，则保留现有附件。引擎版本不变时，手动发布的版本可能在说明中链接[对应的引擎源码](docs/engine.md)。
+### 双平台发布
+
+[GitHub Actions](https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml) 在 `main` 推送、面向 `main` 的拉取请求和手动运行时构建两个平台，产物可从对应运行页面下载。只有推送 `v主版本.次版本.修订号` 格式的标签才会发布 Release。
+
+本地构建默认使用 [VERSION](VERSION)。维护者更新该文件和 macOS Cargo 包版本、提交并确认主分支构建通过后，从同一提交推送新标签。标签版本写入 macOS 应用、Windows 客户端及安装程序。两个平台的构建、测试和 SHA-256 校验均成功后才发布，已发布的同名版本不会被覆盖。
 
 <a id="tests"></a>
 

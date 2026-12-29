@@ -2,6 +2,12 @@
 
 [返回首页](../README.md) · [下载应用](https://github.com/yuaneg/RouteLoom/releases/latest)
 
+## Windows 11 x64
+
+[Windows 安装包](../windows/README.md)包含 Qt 客户端、Rust 动态库、OpenVPN 2.7.10 x64 及 DCO 和 TAP 驱动。客户端安装位置可选。网络组件保留在 `Program Files\RouteLoom` 下。兼容的现有服务可直接复用，旧版或已停止的服务保留原状。卸载会保留共享驱动和用户配置。
+
+## macOS 13 及以上
+
 Intel 和 Apple Silicon Mac 均可打开 **RouteLoom-macOS-universal.dmg**，将 RouteLoom 拖到右侧的「应用程序」。ZIP 版包含相同的应用，二选一即可。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
 
 下表使用[默认构建配置](../config.json)。自定义版本请按 `uiExecutableName` 和 `executableName` 核对可执行文件。智能 DNS、Fake-IP 探测和路由管理由 Rust 网络助手执行，升级后请按提示更新助手。

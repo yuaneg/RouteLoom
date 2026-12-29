@@ -34,7 +34,11 @@ def settings():
 def render(c, target):
     desktop = ROOT / "macos" / "desktop"
     info = plistlib.loads((desktop/"Info.plist").read_bytes())
-    info.update(CFBundleIdentifier=c["bundleId"], CFBundleExecutable=c["uiExecutableName"],
+    version = (ROOT / "VERSION").read_text().strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise SystemExit("Invalid VERSION")
+    info.update(CFBundleVersion=version, CFBundleShortVersionString=version,
+                CFBundleIdentifier=c["bundleId"], CFBundleExecutable=c["uiExecutableName"],
                 CFBundleName=c["appName"], CFBundleDisplayName=c["appName"],
                 NetworkHelperLabel=c["helperName"], ClientExecutable=c["executableName"],
                 ProfileDirectory=c["dataFolder"])

@@ -1,6 +1,6 @@
 [package]
 name = "routeloom"
-version = "2.0.22"
+version = "2.0.31"
 edition = "2021"
 license = "MIT"
 [dependencies]
