@@ -2,6 +2,7 @@
 // The result is scoped to the current listener and external interface.
 use super::*;
 use hickory_proto::rr::{Name, RecordType};
+use std::sync::atomic::AtomicU32;
 
 pub(super) type Pools = Arc<Mutex<Vec<guard::Entry>>>;
 
@@ -33,16 +34,15 @@ impl Passive {
             self.pending = true;
             return;
         }
-        if known.is_none() && !ip.is_private() {
+        if !PushedRoute::host(ip).allowed() {
             return;
         }
         if let Some((i, old, t)) = self.sample {
             if i == iface
                 && old != ip
                 && now.duration_since(t) < Duration::from_secs(15)
-                && ((old.is_private()
-                    && ip.is_private()
-                    && u32::from(old) >> 8 == u32::from(ip) >> 8)
+                && ((u32::from(old) >> 8 == u32::from(ip) >> 8
+                    && (ip.is_private() || u32::from(old).abs_diff(u32::from(ip)) <= 4))
                     || (known.is_some() && !old.is_private() && !ip.is_private()))
             {
                 self.pending = true;
@@ -112,6 +112,10 @@ fn passive_hints_are_scoped_rate_limited_and_periodically_revalidated() -> Resul
     p.finish(at(374));
     p.observe(7, Ip::new(198, 18, 0, 8), None, at(400));
     assert!(p.begin(at(400)));
+    p.finish(at(401));
+    p.observe(7, Ip::new(198, 99, 7, 1), None, at(440));
+    p.observe(7, Ip::new(198, 99, 7, 2), None, at(441));
+    assert!(p.begin(at(442)));
     Ok(())
 }
 
@@ -121,7 +125,7 @@ fn infer(samples: [Option<Ip>; 5]) -> Option<PushedRoute> {
     let a = samples[0]?;
     let b = samples[1]?;
     let benchmark = matches!(a.octets(), [198, 18 | 19, ..]);
-    if !benchmark && !a.is_private() {
+    if !benchmark && !PushedRoute::host(a).allowed() {
         return None;
     }
     let pool = if benchmark {
@@ -130,7 +134,7 @@ fn infer(samples: [Option<Ip>; 5]) -> Option<PushedRoute> {
             prefix: 15,
         }
     } else {
-        // Never extrapolate an arbitrary private allocation beyond one /24.
+        // Never extrapolate a custom allocation beyond one /24.
         PushedRoute {
             net: Ip::from(u32::from(a) & 0xffffff00),
             prefix: 24,
@@ -247,7 +251,7 @@ fn rejects_wildcard_and_noisy_or_incomplete_evidence() {
     let net = infer([sample(1), sample(2), sample(3), sample(4), None]).unwrap();
     assert!(net.covers(sample(77).unwrap()));
     assert!(!net.covers(Ip::new(10, 42, 8, 1)));
-    assert!(infer([1, 2, 3, 4, 5].map(|i| Some(Ip::new(8, 8, 8, i)))).is_none());
+    assert!(infer([1, 2, 3, 4, 5].map(|i| Some(Ip::new(127, 8, 8, i)))).is_none());
 }
 
 #[test]
@@ -284,6 +288,7 @@ pub(crate) struct Watch {
     exclusions: Arc<Mutex<Vec<PushedRoute>>>,
     wake: std::sync::mpsc::SyncSender<()>,
     force: Arc<AtomicBool>,
+    own: Arc<AtomicU32>,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -297,31 +302,47 @@ fn verified(
     rows: &[guard::Entry],
     pushed: &[PushedRoute],
     reserved: &[Ip],
+    own: u32,
 ) -> Vec<PushedRoute> {
     let mut out = vec![];
     for &(pool, iface) in pools {
-        // A random answer and a catch-all route are not evidence that the
-        // entire private subnet belongs to this interface. Require an exact
-        // route and preserve explicit corporate destinations and VPN DNS.
-        if pool.prefix != 24
-            || !pool.net.is_private()
-            || !rows.contains(&(pool, iface))
-            || reserved.iter().any(|ip| pool.covers(*ip))
-            || pushed
-                .iter()
-                .any(|r| r.prefix >= pool.prefix && pool.covers(r.net))
-            || !pushed
-                .iter()
-                .any(|r| r.prefix < pool.prefix && r.covers(pool.net))
-            || rows
-                .iter()
-                .any(|(r, i)| *i != iface && r.prefix >= pool.prefix && pool.covers(r.net))
-        {
+        if iface == own || iface == 0 {
             continue;
         }
-        out.push(pool);
+        // Predict the longest match after releasing our lease. A competing
+        // interface (including an equal prefix) cannot prove proxy ownership.
+        for &route in pushed.iter().filter(|r| r.allowed()) {
+            let (wide, overlap) = if route.prefix < pool.prefix {
+                (route, pool)
+            } else {
+                (pool, route)
+            };
+            if !wide.covers(overlap.net) {
+                continue;
+            }
+            let Some(best) = rows
+                .iter()
+                .filter(|(r, i)| *i == iface && r.prefix <= overlap.prefix && r.covers(overlap.net))
+                .map(|(r, _)| r.prefix)
+                .max()
+            else {
+                continue;
+            };
+            let mut keep: Vec<_> = reserved.iter().copied().map(PushedRoute::host).collect();
+            keep.extend(
+                rows.iter()
+                    .filter(|(r, i)| {
+                        *i != own
+                            && *i != iface
+                            && r.prefix >= best
+                            && (r.covers(overlap.net) || overlap.covers(r.net))
+                    })
+                    .map(|(r, _)| *r),
+            );
+            out.extend(without(vec![overlap], &keep));
+        }
     }
-    out.sort_unstable_by_key(|r| r.net);
+    out.sort_unstable_by_key(|r| (r.net, r.prefix));
     out.dedup();
     out
 }
@@ -332,15 +353,17 @@ impl Watch {
         let state = Self {
             wake,
             force: Arc::default(),
+            own: Arc::default(),
             alive: Arc::new(true.into()),
             exclusions: Arc::default(),
         };
-        if !enabled || !pushed.iter().any(|r| r.private() && r.prefix < 24) {
+        if !enabled || !pushed.iter().any(|r| r.allowed()) {
             return state;
         }
         let alive = state.alive.clone();
         let output = state.exclusions.clone();
         let force = state.force.clone();
+        let current_interface = state.own.clone();
         let mut reserved = dns.servers.clone();
         reserved.extend([ip, gw]);
         let pushed = pushed.to_vec();
@@ -353,6 +376,7 @@ impl Watch {
                 let pools = Pools::default();
                 let mut initial = Some(ready);
                 while alive.load(Ordering::Acquire) {
+                    let own = current_interface.load(Ordering::Acquire);
                     let mut base = primary();
                     base.extra = interfaces::Resolvers::discover(true);
                     base.extra.exclude_managed(&vec![]);
@@ -361,11 +385,11 @@ impl Watch {
                     // Never probe a VPN-provided DNS through the preflight path.
                     base.extra
                         .tunnels
-                        .retain(|_, v| !v.iter().any(|ip| reserved.contains(ip)));
+                        .retain(|i, v| *i != own && !v.iter().any(|ip| reserved.contains(ip)));
                     base.extra.egress = base
                         .extra
                         .egress
-                        .filter(|ep| !reserved.contains(&ep.server));
+                        .filter(|ep| ep.tunnel != own && !reserved.contains(&ep.server));
                     if force.swap(false, Ordering::AcqRel)
                         || previous.as_ref() != Some(&base)
                         || Instant::now() >= next
@@ -379,7 +403,7 @@ impl Watch {
                     }
                     if let Ok(rows) = guard::paths() {
                         *output.lock().unwrap() =
-                            verified(&pools.lock().unwrap(), &rows, &pushed, &reserved);
+                            verified(&pools.lock().unwrap(), &rows, &pushed, &reserved, own);
                     }
                     if let Some(ready) = initial.take() {
                         let _ = ready.send(());
@@ -393,6 +417,11 @@ impl Watch {
             });
         let _ = rx.recv_timeout(Duration::from_millis(850));
         state
+    }
+    pub(crate) fn set_interface(&self, own: u32) {
+        if self.own.swap(own, Ordering::AcqRel) != own {
+            self.notify(false);
+        }
     }
     pub(crate) fn notify(&self, force: bool) {
         if force {
@@ -412,7 +441,7 @@ fn startup_order_keeps_real_routes_and_recovers_when_proxy_leaves() -> Result<()
     let ip = Ip::new(10, 42, 7, 1);
     let evidence = [(pool, 7)];
     let calc = |rows: &[guard::Entry], samples: &[guard::Entry]| {
-        let blocked = verified(samples, rows, &[broad], &[]);
+        let blocked = verified(samples, rows, &[broad], &[], 4);
         prioritize(vec![broad], &blocked, &[])
     };
     assert_eq!(calc(&[], &[]), vec![broad]);
@@ -423,7 +452,43 @@ fn startup_order_keeps_real_routes_and_recovers_when_proxy_leaves() -> Result<()
     assert!(first.iter().any(|r| r.covers(Ip::new(10, 42, 8, 1))));
     assert_eq!(calc(&[], &evidence), vec![broad]);
     assert_eq!(calc(&[(pool, 8)], &evidence), vec![broad]);
-    assert!(verified(&evidence, &evidence, &[broad], &[ip]).is_empty());
-    assert!(verified(&evidence, &evidence, &[broad, PushedRoute::host(ip)], &[]).is_empty());
+    let blocked = verified(&evidence, &evidence, &[broad], &[ip], 4);
+    assert!(!blocked.iter().any(|r| r.covers(ip)));
+    assert!(blocked.iter().any(|r| r.covers(pool.net)));
+    for route in [
+        pool,
+        PushedRoute::host(ip),
+        PushedRoute::cidr("10.42.7.0/25")?,
+    ] {
+        assert_eq!(
+            verified(&evidence, &[(pool, 7), (route, 4)], &[route], &[], 4),
+            vec![route]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_fake_ip_wins_over_pushed_public_host_only_with_matching_exit() -> Result<()> {
+    let pool = infer([1, 2, 3, 4, 5].map(|i| Some(Ip::new(198, 99, 7, i)))).unwrap();
+    assert_eq!(pool, PushedRoute::cidr("198.99.7.0/24")?);
+    let host = PushedRoute::host(Ip::new(198, 99, 7, 25));
+    let other = PushedRoute::host(Ip::new(198, 99, 8, 25));
+    let half = PushedRoute::cidr("128.0.0.0/1")?;
+    let calc = |rows: &[guard::Entry]| {
+        let plan = vec![host, other];
+        let exclude = verified(&[(pool, 7)], rows, &plan, &[], 4);
+        without(plan, &exclude)
+    };
+    assert_eq!(calc(&[(half, 7), (host, 4)]), vec![other]);
+    assert_eq!(calc(&[(half, 7)]), vec![other]);
+    for rows in [
+        vec![],
+        vec![(half, 8)],
+        vec![(half, 7), (pool, 8)],
+        vec![(half, 7), (half, 8)],
+    ] {
+        assert_eq!(calc(&rows), vec![host, other]);
+    }
     Ok(())
 }

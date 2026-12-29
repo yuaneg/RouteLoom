@@ -148,9 +148,8 @@ fn bridge(
             let mut plan = route_plan_in(&dir, &profile.id, &pushed, ip, gw, state.local.clone())?;
             if !state.pools.is_empty() {
                 let trimmed = without(plan.routes.clone(), &state.pools);
-                if trimmed.len() <= 128 {
-                    plan.routes = trimmed;
-                }
+                ensure!(trimmed.len() <= 128, "排除 Fake-IP 后分流规则超过 128 条");
+                plan.routes = trimmed;
             }
             Ok(plan)
         };
@@ -178,6 +177,7 @@ fn bridge(
             Ok(network)
         })?;
         drop(lock);
+        watch.set_interface(network.as_ref().map_or(0, |n| network::index(&n.name)));
         let ips = plan.as_slice();
         let mut last = std::time::Instant::now();
         let mut changed = || -> Result<bool> {
@@ -196,7 +196,20 @@ fn bridge(
         session.established = true;
         let Some(network) = network else {
             event("noRoutes", "无匹配路由");
+            // Without a helper lease there are no status notifications.
+            let notices = network::route_socket().filter(|s| s.set_nonblocking(true).is_ok());
+            watch.notify(false);
             while !stopped() && !changed()? {
+                if let Some(socket) = &notices {
+                    let mut data = [0; 4096];
+                    for _ in 0..64 {
+                        let Ok(n) = socket.recv(&mut data) else { break };
+                        if network::route_change(&data[..n]) {
+                            watch.notify(false);
+                            break;
+                        }
+                    }
+                }
                 ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
                 thread::sleep(Duration::from_millis(300))
             }

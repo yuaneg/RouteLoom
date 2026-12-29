@@ -87,7 +87,7 @@ RouteLoom is a free, open-source OpenVPN client for macOS. Import an `.ovpn` pro
 
 **哪些 DNS 能看到域名？** 未指定归属的域名可能同时发给主网络、VPN 和其他已识别的虚拟网卡 DNS。对敏感域名，在对应线路的「仅本线路解析」中填写 `corp.example`，其子域名也生效。该线路在线且共享转发器正常时，查询失败也不会转给其他线路或本机。代理例外列表和专用 DNS 域名分别设置。
 
-**Fake-IP 保护如何工作？** 发现可用的外部隧道 DNS 后，后台会查询随机的 `.invalid` 域名，并按需用几个公开网站交叉验证。匹配的虚拟地址不参与 VPN 路由学习。仅在确认同一外部隧道拥有对应网段时，才会撤回 RouteLoom 自己添加的冲突修复路由。[探测范围与限制](docs/routing.md#fake-ip)
+**Fake-IP 保护如何工作？** 发现可用的外部隧道 DNS 后，后台会查询随机的 `.invalid` 域名，并按需用几个公开网站交叉验证。匹配的虚拟地址不参与 VPN 路由学习。v2.0.30 起，如果让出冲突地址后会走返回答案的外部隧道，RouteLoom 会拆分或撤回自己的 VPN 路由，包括 VPN 明确下发的单个 /32。代理退出后重新规划。[探测范围与限制](docs/routing.md#fake-ip)
 
 **菜单栏 → 网络诊断…** 输入域名或 IPv4 地址，可对比线路分配的网段与 macOS 当前实际出口。诊断使用系统解析器，最多显示 8 个 IPv4 地址，不访问目标网站。显示的匹配 DNS 配置不能证明实际使用了哪台服务器。
 
@@ -329,7 +329,7 @@ git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.29 ./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.30 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 
@@ -341,7 +341,7 @@ open "$(python3 packaging/app_name.py).app"
 
 ## 🧪 测过哪些场景？
 
-v2.0.29 的自动测试覆盖网络通知过滤、被动探测限频、代理先开、后开和退出时的模拟选路、随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
+v2.0.30 的自动测试覆盖自定义公网地址池与 VPN 单条 /32 冲突、网络通知过滤、被动探测限频、代理先开、后开和退出时的模拟选路、随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
 
 [设计与权限边界](docs/设计与审查.md) · [历史兼容性测试](docs/OpenVPN兼容性测试.md) · [历史多线路测试](docs/多线路恢复与扩展测试.md)
 
