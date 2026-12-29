@@ -32,9 +32,9 @@ def settings():
 
 
 def render(c, target):
-    desktop = ROOT / "macos" / "desktop"
+    desktop = ROOT / "desktop"
     info = plistlib.loads((desktop/"Info.plist").read_bytes())
-    version = (ROOT / "VERSION").read_text().strip()
+    version = (ROOT.parent / "VERSION").read_text().strip()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise SystemExit("Invalid VERSION")
     info.update(CFBundleVersion=version, CFBundleShortVersionString=version,

@@ -1,9 +1,0 @@
-[package]
-name = "routeloom-core"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-
-[dependencies]
-anyhow = "1"
-ring = "0.17"

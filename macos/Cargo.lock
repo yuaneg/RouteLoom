@@ -501,26 +501,8 @@ dependencies = [
  "hickory-proto",
  "libc",
  "ring",
- "routeloom-core",
  "serde_json",
  "socket2",
-]
-
-[[package]]
-name = "routeloom-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ring",
-]
-
-[[package]]
-name = "routeloom-win"
-version = "0.1.0"
-dependencies = [
- "hickory-proto",
- "once_cell",
- "routeloom-core",
 ]
 
 [[package]]

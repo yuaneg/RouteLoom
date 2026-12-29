@@ -4,7 +4,6 @@ version = "2.0.31"
 edition = "2021"
 license = "MIT"
 [dependencies]
-routeloom-core = { path = "../core" }
 anyhow = "1"
 libc = "0.2"
 ring = "0.17"

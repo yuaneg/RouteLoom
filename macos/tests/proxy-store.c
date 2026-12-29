@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #define RL_ID "test.proxy"
-#include "../macos/src/proxy_store.c"
+#include "../src/proxy_store.c"
 static void prepare(SCPreferencesRef prefs, CFStringRef id, CFArrayRef entries) {
     CFStringRef path=proxy_path(id);
     CFMutableDictionaryRef cfg=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
