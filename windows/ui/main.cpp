@@ -5,6 +5,12 @@ static QLabel *label(QString value, QString style = {}) {
     auto *l = new QLabel(value);
     l->setTextFormat(Qt::PlainText);
     l->setObjectName(style);
+    if (style == "brand" || style == "heading") {
+        auto font = l->font();
+        font.setPointSizeF(QFontInfo(font).pointSizeF() + (style == "brand" ? 6 : 2));
+        font.setWeight(QFont::DemiBold);
+        l->setFont(font);
+    }
     return l;
 }
 
@@ -578,16 +584,15 @@ public:
         setMinimumWidth(480);
         setObjectName("panel");
         qApp->setStyleSheet(R"(
-            QWidget { color:#182335; font:13px "Microsoft YaHei UI"; }
+            QWidget { color:#182335; }
             QWidget#panel, QDialog { background:#f4f6fa; }
             QScrollArea, QScrollArea > QWidget > QWidget { background:transparent; }
-            QLabel#brand { font:bold 23px "Segoe UI"; }
             QLabel#muted { color:#647184; }
-            QLabel#heading { font-size:16px; font-weight:600; }
             QFrame#card { background:white; border:1px solid #e1e6ed; border-radius:17px; }
             QLineEdit, QComboBox { background:white; border:1px solid #d9dee7; border-radius:6px; padding:7px; }
             QPushButton { background:white; border:1px solid #dce1e9; border-radius:15px; padding:7px 14px; }
             QPushButton#link, QPushButton#pencil { background:#e1edff; color:#0968d7; border:none; }
+            QPushButton#link { border-radius:14px; }
             QPushButton#pencil { font:17px "Segoe UI Symbol"; padding:0; }
             QPushButton#action { background:#1477ed; color:white; border:none; padding:9px 18px; }
             QPushButton#danger { color:#cb3440; }
@@ -598,6 +603,9 @@ public:
             QMenu::item:selected { background:#e1edff; }
             QMenu::item:disabled { color:#8e99aa; }
         )");
+        // Installing the style sheet resets Qt's separate Windows menu font.
+        // Apply the panel's font afterwards, including newly created submenus.
+        QApplication::setFont(QApplication::font(), "QMenu");
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(22,14,22,16);
         layout->setSpacing(13);
@@ -664,6 +672,16 @@ public:
         connect(&clock,&QTimer::timeout,this,[this] { for (auto *c : cards) c->tick(); });
         clock.start(1000);
     }
+    bool checkMenuFonts() {
+        menuItems();
+        auto popups = menu.findChildren<QMenu *>();
+        popups.append(&menu);
+        for (auto *popup : popups) {
+            popup->ensurePolished();
+            if (popup->font() != font()) return false;
+        }
+        return true;
+    }
     ~Window() override {
         if (!smoke) applyBypass({});
         tray.hide();
@@ -672,6 +690,10 @@ public:
 };
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    // Keep the Windows UI font and size, with smoother outlines on scaled displays.
+    auto font = app.font();
+    font.setHintingPreference(QFont::PreferNoHinting);
+    app.setFont(font);
     app.setOrganizationName("RouteLoom");
     app.setApplicationName("RouteLoom");
     app.setApplicationVersion("2.0.22");
@@ -690,6 +712,19 @@ int main(int argc, char **argv) {
     app.setWindowIcon(icon.isNull() ? app.style()->standardIcon(QStyle::SP_ComputerIcon) : icon);
     Window window;
     window.show();
-    if (smoke) QTimer::singleShot(150, &app, &QCoreApplication::quit);
+    if (smoke) {
+        if (!window.checkMenuFonts()) {
+            qCritical("Tray menu font differs from the main window");
+            return 3;
+        }
+        // Allow slow desktops to expose the native window before declaring success.
+        QTimer::singleShot(5000, &app, [] { QCoreApplication::exit(2); });
+        auto *probe = new QTimer(&window);
+        QObject::connect(probe, &QTimer::timeout, &window, [&window] {
+            if (window.isVisible() && window.windowHandle() && window.windowHandle()->isExposed())
+                QCoreApplication::quit();
+        });
+        probe->start(150);
+    }
     return app.exec();
 }

@@ -3,7 +3,7 @@ Unicode true
 !include "x64.nsh"
 !include "LogicLib.nsh"
 Name "RouteLoom"
-OutFile "../../target/RouteLoom-Windows-x64-Setup.exe"
+OutFile "..\..\target\RouteLoom-Windows-x64-Setup.exe"
 InstallDir "$PROGRAMFILES64\RouteLoom"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
@@ -11,12 +11,16 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "RouteLoom.ico"
 !define MUI_WELCOMEPAGE_TEXT "安装 RouteLoom 和 Windows 11 x64 网络组件。将复用正在运行的兼容 OpenVPN 服务，必要时安装独立的 RouteLoom 服务，补充缺少的 DCO 和 TAP 虚拟网卡。不会卸载或覆盖现有 OpenVPN。$\r$\n$\r$\n请先断开 VPN 连接，并从系统托盘退出 RouteLoom。"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择客户端安装位置。网络服务和路由助手将安装在受保护的 Program Files 目录中。"
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+!define APPKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom"
+Var Previous
 Var Report
 Var Result
 Var Details
@@ -30,13 +34,17 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
+  ReadRegStr $Previous HKLM "${APPKEY}" "InstallLocation"
+  ${If} $Previous != ""
+    StrCpy $INSTDIR "$Previous"
+  ${EndIf}
 FunctionEnd
 
 !macro Provision task label
   StrCpy $Stage "${label}"
   DetailPrint "$Stage"
   retry_${task}:
-  nsExec::ExecToStack '"$PLUGINSDIR\RouteLoomProvision.exe" ${task}'
+  nsExec::ExecToStack '"$PLUGINSDIR\RouteLoomProvision.exe" ${task} "$INSTDIR"'
   Pop $Result
   Pop $Details
   DetailPrint "$Details"
@@ -76,40 +84,53 @@ FunctionEnd
   SetShellVarContext all
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  File /oname=RouteLoomProvision.exe "../../target/RouteLoomProvision.exe"
+  File /oname=RouteLoomProvision.exe "..\..\target\RouteLoomProvision.exe"
   StrCpy $Report "$TEMP\RouteLoom-Setup.log"
   FileOpen $0 "$Report" a
   FileSeek $0 0 END
-  FileWrite $0 "$\r$\n--- RouteLoom Win11 x64 setup r3 ---$\r$\n"
+  FileWrite $0 "$\r$\n--- RouteLoom Win11 x64 setup r6 ---$\r$\n"
   FileClose $0
 !macroend
 
 Section
-  ; A service executable must never be installed under a caller-supplied /D path.
-  StrCpy $INSTDIR "$PROGRAMFILES64\RouteLoom"
+  ${If} $Previous != ""
+  ${AndIf} $Previous != $INSTDIR
+    MessageBox MB_ICONSTOP "更改安装位置前请先卸载旧版本。" /SD IDOK
+    SetErrorLevel 1603
+    Quit
+  ${EndIf}
   !insertmacro SetupTools
   !insertmacro Provision prepare "检查现有 RouteLoom"
   SetOutPath "$INSTDIR"
-  File /r "../../target/windows-dist/*"
+  File /r /x engine /x RouteLoomRoutes.exe "..\..\target\windows-dist\*"
+  SetOutPath "$PROGRAMFILES64\RouteLoom"
+  File "..\..\target\windows-dist\RouteLoomRoutes.exe"
+  SetOutPath "$PROGRAMFILES64\RouteLoom\engine"
+  File /r "..\..\target\windows-dist\engine\*"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom" "DisplayName" "RouteLoom"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom" "DisplayVersion" "2.0.22.3"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom" "DisplayIcon" "$INSTDIR\RouteLoom.exe,0"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKLM "${APPKEY}" "DisplayName" "RouteLoom"
+  WriteRegStr HKLM "${APPKEY}" "DisplayVersion" "2.0.22.6"
+  WriteRegStr HKLM "${APPKEY}" "DisplayIcon" "$INSTDIR\RouteLoom.exe,0"
+  WriteRegStr HKLM "${APPKEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   !insertmacro Provision install "配置 OpenVPN 网络组件"
+  CreateShortcut "$DESKTOP\RouteLoom.lnk" "$INSTDIR\RouteLoom.exe"
   CreateShortcut "$SMPROGRAMS\RouteLoom.lnk" "$INSTDIR\RouteLoom.exe"
 SectionEnd
 
 Section "Uninstall"
   SetRegView 64
-  StrCmp $INSTDIR "$PROGRAMFILES64\RouteLoom" +2
+  ReadRegStr $Previous HKLM "${APPKEY}" "InstallLocation"
+  StrCmp $INSTDIR "$Previous" +2
   Abort
   !insertmacro SetupTools
   !insertmacro Provision remove "移除 RouteLoom 专用服务"
+  Delete "$DESKTOP\RouteLoom.lnk"
   Delete "$SMPROGRAMS\RouteLoom.lnk"
-  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RouteLoom"
-  !include "../../target/windows-uninstall.nsh"
+  DeleteRegKey HKLM "${APPKEY}"
+  !include "..\..\target\windows-uninstall.nsh"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
+  RMDir "$PROGRAMFILES64\RouteLoom"
 SectionEnd

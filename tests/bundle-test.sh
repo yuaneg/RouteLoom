@@ -20,7 +20,7 @@ for exe in "$bin/$ui" "$bin/$client" "$bin/openvpn"; do
 
   for cpu in arm64 x86_64; do
     lipo "$exe" -verify_arch "$cpu"
-    otool -arch "$cpu" -l "$exe" | awk '$1=="minos" {found=1; if ($2+0>14) exit 1} END {if(!found)exit 1}'
+    otool -arch "$cpu" -l "$exe" | awk '$1=="minos" {found=1; if ($2+0>13) exit 1} END {if(!found)exit 1}'
     otool -arch "$cpu" -L "$exe" | awk 'NR>1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print "Unexpected dependency:",$1; exit 1}'
   done
 done

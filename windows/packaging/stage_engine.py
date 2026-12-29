@@ -54,7 +54,9 @@ def removal_script(dist, dest):
     for path in sorted(dist.rglob("*"), reverse=True):
         relative = str(path.relative_to(dist)).replace("/", "\\").replace("$", "$$")
         action = "RMDir" if path.is_dir() else "Delete"
-        lines.append(f'{action} "$INSTDIR\\{relative}"\n')
+        fixed = path.relative_to(dist).parts[0] in ("engine", "RouteLoomRoutes.exe")
+        root = r"$PROGRAMFILES64\RouteLoom" if fixed else "$INSTDIR"
+        lines.append(f'{action} "{root}\\{relative}"\n')
     dest.write_text("".join(lines), encoding="utf-8")
 
 

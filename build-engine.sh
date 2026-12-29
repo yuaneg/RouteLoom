@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-export MACOSX_DEPLOYMENT_TARGET=14.0 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export MACOSX_DEPLOYMENT_TARGET=13.0 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(dirname "$0")"
 mkdir -p target/sources
 cache="$PWD/target/sources"

@@ -1,6 +1,6 @@
 # RouteLoom · Windows 11 x64
 
-适用于 Intel 和 AMD 的 Windows 11 x64。先断开正在使用的 VPN，并从托盘退出 RouteLoom。运行新版安装包（本次修订为 `RouteLoom-Windows-x64-Setup-r3.exe`），按提示授权安装网络组件。旧版安装中断后可直接重试，无需查明旧版本、卸载原有 OpenVPN、删除服务或清理注册表。日常使用从开始菜单启动，无需以管理员身份运行客户端。
+适用于 Intel 和 AMD 的 Windows 11 x64。先断开正在使用的 VPN，并从托盘退出 RouteLoom。运行新版安装包（本次修订为 `RouteLoom-Windows-x64-Setup.exe`），按提示授权安装网络组件。旧版安装中断后可直接重试，无需查明旧版本、卸载原有 OpenVPN、删除服务或清理注册表。首次安装可选择本地磁盘上的客户端目录。网络服务和路由助手保留在 Program Files 下。修复时沿用原目录，更改位置请先卸载。日常使用从桌面或开始菜单启动，无需以管理员身份运行客户端。
 
 ## 已有其他 OpenVPN 时
 

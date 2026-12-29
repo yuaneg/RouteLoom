@@ -20,6 +20,9 @@ try {
     Copy-Item -LiteralPath $payload -Destination $dist
     Copy-Item windows/packaging/licenses $dist -Recurse
     Invoke-BuildTool windeployqt @('--release','--no-translations','--no-compiler-runtime',"$dist/RouteLoom.exe")
+    if (Get-ChildItem $dist -Filter 'libgcc*.dll') {
+        throw 'Unexpected MinGW runtime in MSVC package. Check the Qt kit and PATH.'
+    }
     # Include the app-local Visual C++ runtime for PCs without Visual Studio.
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -48,7 +51,8 @@ try {
     Invoke-BuildTool "$dist/engine/bin/openvpn.exe" @('--version')
     Copy-Item target/windows-build/Release/RouteLoomProvision.exe target/
     $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-    Invoke-BuildTool $nsis @('/WX','/INPUTCHARSET','UTF8','windows/packaging/setup.nsi')
+    if (!(Test-Path $nsis)) { $nsis = (Get-Command makensis.exe -ErrorAction Stop).Source }
+    Invoke-BuildTool $nsis @('/WX','/INPUTCHARSET','UTF8','windows\packaging\setup.nsi')
     $hash = (Get-FileHash target/RouteLoom-Windows-x64-Setup.exe).Hash.ToLowerInvariant()
     "$hash  RouteLoom-Windows-x64-Setup.exe" | Set-Content target/RouteLoom-Windows-x64-Setup.sha256 -Encoding ascii
 } finally {

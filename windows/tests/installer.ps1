@@ -7,11 +7,16 @@ param(
 # Installs real device drivers and a vendor MSI fixture. Only use a fresh VM.
 $ErrorActionPreference = 'Stop'
 $base = Join-Path $env:ProgramFiles 'RouteLoom'
+$client = $base
+$custom = Join-Path $env:ProgramFiles 'RouteLoom Test Client'
+$links = @('CommonDesktopDirectory','CommonPrograms') | ForEach-Object {
+    Join-Path ([Environment]::GetFolderPath($_)) 'RouteLoom.lnk'
+}
 $standard = 'OpenVPNServiceInteractive'
 $privateName = 'OpenVPNServiceInteractive-RouteLoom'
 $vendorKey = 'HKLM:\SOFTWARE\OpenVPN'
 $ownKey = 'HKLM:\SOFTWARE\OpenVPN-RouteLoom'
-if (!$DisposableRunner -or (Test-Path $base) -or (Test-Path $vendorKey) -or
+if (!$DisposableRunner -or (Test-Path $custom) -or ((Test-Path $links) -contains $true) -or (Test-Path $base) -or (Test-Path $vendorKey) -or
     (Test-Path $ownKey) -or (Get-Service $standard,$privateName -ErrorAction SilentlyContinue)) {
     throw 'Installer tests require a clean disposable Windows x64 runner'
 }
@@ -22,7 +27,13 @@ function Invoke-Installer([string]$Path, [string]$Options = '/S') {
 }
 
 function Test-InstalledEngine {
-    Invoke-Installer "$base\RouteLoom.exe" '--smoke-test'
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($link in $links) {
+        if (!(Test-Path $link) -or $shell.CreateShortcut($link).TargetPath -ne "$client\RouteLoom.exe") {
+            throw "Invalid shortcut: $link"
+        }
+    }
+    Invoke-Installer "$client\RouteLoom.exe" '--smoke-test'
     $env:ROUTELOOM_TEST_INSTALLED = '1'
     try {
         & ./target/windows-build/Release/client_tests.exe installedService | Out-Host
@@ -50,8 +61,10 @@ function Test-Setup([ValidateSet('clean','stopped','legacy','reuse')][string]$Sc
             throw "Unexpected vendor engine version $($version.FileVersion)"
         }
     }
+    $client = if ($Scenario -eq 'stopped') { $custom } else { $base }
     foreach ($pass in 1,2) {
-        Invoke-Installer $setup
+        if ($pass -eq 1) { Invoke-Installer $setup "/S /D=$client" }
+        else { Invoke-Installer $setup }
         $svc = Get-Service $privateName -ErrorAction SilentlyContinue
         if ($Scenario -eq 'reuse') {
             if ($svc -or (Test-Path $ownKey)) { throw 'Expected reuse of running OpenVPN' }
@@ -73,15 +86,18 @@ function Test-Setup([ValidateSet('clean','stopped','legacy','reuse')][string]$Sc
         if ($pass -eq 2 -and $current -ne $first) { throw 'Repair changed the VPN adapters' }
         $first = $current
     }
-    Set-Content "$base\unrelated.txt" 'preserve'
-    Invoke-Installer "$base\Uninstall.exe"
-    if ((Test-Path "$base\RouteLoom.exe") -or (Test-Path $ownKey) -or
+    Set-Content "$client\unrelated.txt" 'preserve'
+    Invoke-Installer "$client\Uninstall.exe"
+    if ((Test-Path "$client\RouteLoom.exe") -or (Test-Path $ownKey) -or
         (Get-Service $privateName -ErrorAction SilentlyContinue)) {
         throw 'Uninstall left RouteLoom installed'
     }
-    if ((Get-Content "$base\unrelated.txt") -ne 'preserve') { throw 'Uninstall removed an unrelated file' }
-    Remove-Item "$base\unrelated.txt"
-    Remove-Item $base
+    if ((Get-Content "$client\unrelated.txt") -ne 'preserve') { throw 'Uninstall removed an unrelated file' }
+    Remove-Item "$client\unrelated.txt"
+    Remove-Item $client
+    if (((Test-Path $links) -contains $true) -or (Test-Path "$base\RouteLoomRoutes.exe") -or (Test-Path "$base\engine")) {
+        throw 'Uninstall left shortcuts or network components'
+    }
     if ($Scenario -ne 'clean') {
         $after = Get-CimInstance Win32_Service -Filter "Name='$standard'"
         if (!$after -or $after.ProcessId -ne $vendor.ProcessId -or $after.PathName -ne $vendor.PathName -or

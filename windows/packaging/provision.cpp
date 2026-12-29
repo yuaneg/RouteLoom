@@ -40,9 +40,8 @@ static wstring programFiles() {
 
 // A running client or a redirected installation directory must be detected
 // before stopping the service, replacing elevated executables or uninstalling.
-static void checkLocation(const wstring &root, bool checkClient) {
-    const auto base = root + L"\\RouteLoom";
-    for (auto subdir : {L"", L"\\licenses", L"\\platforms", L"\\tls", L"\\engine",
+static void checkLocation(const wstring &base, bool checkClient) {
+    for (auto subdir : {L"", L"\\generic", L"\\imageformats", L"\\networkinformation", L"\\styles", L"\\licenses", L"\\platforms", L"\\tls", L"\\engine",
                         L"\\engine\\ssl", L"\\engine\\ssl\\modules", L"\\engine\\bin", L"\\engine\\drivers",
                         L"\\engine\\drivers\\dco", L"\\engine\\drivers\\tap"}) {
         auto flags = GetFileAttributesW((base + subdir).c_str());
@@ -289,14 +288,23 @@ static void checkDrivers(const wstring &dir) {
     }
 }
 
-static void configure(const wstring &action) {
+static void configure(const wstring &action, const wstring &client) {
     const auto root = programFiles();
     const auto dir = root + OpenVpn::engineDir;
     const auto command = L"\"" + dir + LR"(\bin\openvpnserv.exe" -instance interactive -RouteLoom)";
     const bool install = action == L"install";
     const bool remove = action == L"remove";
     if (!install && !remove && action != L"prepare") fail("Arguments", ERROR_INVALID_PARAMETER);
-    checkLocation(root, !install);
+    if (client.size() <= 3 || client[1] != L':' || client[2] != L'\\' ||
+        GetDriveTypeW(client.substr(0, 3).c_str()) != DRIVE_FIXED)
+        fail("InvalidClientDir", ERROR_INVALID_NAME);
+    for (auto pos = client.find(L'\\', 3); pos != wstring::npos; pos = client.find(L'\\', pos + 1)) {
+        auto flags = GetFileAttributesW(client.substr(0, pos).c_str());
+        if (flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+            fail("UnsafeClientDir", ERROR_CANT_ACCESS_FILE);
+    }
+    checkLocation(root + L"\\RouteLoom", false);
+    checkLocation(client, !install);
     Service manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | (install ? SC_MANAGER_CREATE_SERVICE : 0))};
     if (!manager.h) fail("OpenServiceManager");
     Service svc{OpenServiceW(manager.h, OpenVpn::local.service, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG |
@@ -339,7 +347,8 @@ static void configure(const wstring &action) {
 
 int wmain(int argc, wchar_t **argv) {
     try {
-        configure(argc == 2 ? argv[1] : L"");
+        if (argc != 3) fail("Arguments", ERROR_INVALID_PARAMETER);
+        configure(argv[1], argv[2]);
         return 0;
     } catch (const Failure &err) {
         printf("%s failed (Win32 %lu / 0x%08lX)\n", err.stage, err.code, err.code);

@@ -1,0 +1,16 @@
+# Keep source files consistent across macOS and Windows checkouts.
+* text=auto eol=lf
+
+# Unix launchers must keep LF in their shebangs.
+*.sh      text eol=lf
+*.command text eol=lf
+
+# Use native line endings for Windows scripts in the working tree.
+*.ps1     text eol=crlf
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+
+# Never convert packaged images or icons.
+*.png     binary
+*.jpg     binary
+*.ico     binary

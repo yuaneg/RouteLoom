@@ -307,7 +307,7 @@ struct Panel:View{
                             let on=vpn.indices.allSatisfy{vpn.lines[$0].desired}
                             Button{vpn.all(!on)}label:{
                                 Label(on ? "全部断开":"全部连接",systemImage:on ? "power":"bolt.fill")
-                            }.controlSize(.large).buttonBorderShape(.capsule)
+                            }.controlSize(.large).connectionButtonShape()
                         }
                     }.padding(.horizontal,22).padding(.bottom,18)
                     if !vpn.failure.isEmpty{Text(vpn.failure).foregroundStyle(.red)}
@@ -335,7 +335,7 @@ struct Panel:View{
                             VStack(spacing:14){
                                 ForEach(vpn.indices,id:\.self){i in LineCard(vpn:vpn,i:i)}
                             }.padding(.horizontal,22).padding(.top,6).padding(.bottom,18)
-                        }.scrollBounceBehavior(.basedOnSize)
+                        }.bounceWhenScrollable()
                     }
                 }.padding(.top,13)
                 .background(LinearGradient(colors:[Color.accentColor.opacity(0.065),.clear],startPoint:.topLeading,endPoint:.center)
@@ -461,7 +461,11 @@ struct Panel:View{
         }
         menu.minimumWidth=240
         if !vpn.indices.isEmpty{
-            menu.addItem(.sectionHeader(title:"我的线路"))
+            if #available(macOS 14, *) {
+                menu.addItem(.sectionHeader(title:"我的线路"))
+            } else {
+                menu.addItem(NSMenuItem(title:"我的线路", action:nil, keyEquivalent:""))
+            }
             for i in vpn.indices {
                 let entry=add("","",#selector(change(_:)))
                 entry.tag=i
@@ -532,5 +536,25 @@ struct Panel:View{
         app.setActivationPolicy(.accessory)
         app.delegate=delegate
         withExtendedLifetime(delegate){app.run()}
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func connectionButtonShape() -> some View {
+        if #available(macOS 14, *) {
+            self.buttonBorderShape(.capsule)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func bounceWhenScrollable() -> some View {
+        if #available(macOS 13.3, *) {
+            self.scrollBounceBehavior(.basedOnSize)
+        } else {
+            self
+        }
     }
 }
