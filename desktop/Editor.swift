@@ -24,7 +24,7 @@ struct Editor:View{
                         TextField("用户名",text:$draft.value.username)
                         Picker("认证方式",selection:$draft.value.dynamic){
                             Text("静态密码").tag(false);Text("动态验证码 TOTP").tag(true)
-                        }.pickerStyle(.segmented).onChange(of:draft.value.dynamic){_,_ in draft.secret=""}
+                        }.pickerStyle(.segmented).onChange(of:draft.value.dynamic){_ in draft.secret=""}
                         SecureField(draft.value.dynamic ? "Base32 密钥（非六位验证码）":"密码",text:$draft.secret)
                         Text(draft.index==nil ? "密码或 TOTP 密钥保存在本机钥匙串。":"留空保留原密码。更换账号、配置或认证方式时需重新填写。").font(.caption).foregroundStyle(.secondary)
                     }
@@ -57,7 +57,7 @@ struct Editor:View{
                         Label("高级设置",systemImage:"slider.horizontal.3")
                     }
                 }.padding(3)
-            }.scrollBounceBehavior(.basedOnSize)
+            }.bounceWhenScrollable()
             if !draft.error.isEmpty{Text(draft.error).foregroundStyle(.red).lineLimit(2)}
             HStack{
                 if let i=draft.index{

@@ -5,7 +5,7 @@ name=$(python3 packaging/app_name.py)
 id=$(python3 packaging/app_name.py bundleId)
 client=$(python3 packaging/app_name.py executableName)
 ui=$(python3 packaging/app_name.py uiExecutableName)
-export MACOSX_DEPLOYMENT_TARGET=14.0
+export MACOSX_DEPLOYMENT_TARGET=13.0
 if [[ ! -f target/engine/openvpn || build-engine.sh -nt target/engine/openvpn ]] || ! lipo target/engine/openvpn -verify_arch arm64 || ! lipo target/engine/openvpn -verify_arch x86_64; then
   ./build-engine.sh
 fi
@@ -36,7 +36,7 @@ mkdir -p "$app/Resources/Licenses"
 cp target/engine/licenses/* "$app/Resources/Licenses/"
 cp LICENSE "$app/Resources/Licenses/RouteLoom.txt"
 for cpu in arm64 x86_64; do
-  swiftc -target "${cpu}-apple-macos14.0" -parse-as-library -O desktop/App.swift desktop/NetworkStatus.swift desktop/Updates.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "$stage/ui-$cpu"
+  swiftc -target "${cpu}-apple-macos13.0" -parse-as-library -O desktop/App.swift desktop/NetworkStatus.swift desktop/Updates.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "$stage/ui-$cpu"
 done
 lipo -create "$stage"/ui-{arm64,x86_64} -output "$app/MacOS/$ui"
 codesign --force --deep --sign - "$bundle"
