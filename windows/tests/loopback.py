@@ -38,7 +38,7 @@ def test(folder, engine, tests, wine):
         f"<key>\n{(folder / 'client.key').read_text()}</key>\n",
         encoding="ascii",
     )
-    command = (["wine"] if wine else []) + [str(tests), "loopbackTls", "-o", "result.txt,txt"]
+    command = (["wine"] if wine else []) + [str(tests), "loopbackTls"]
     log = folder / "server.log"
     with log.open("wb") as output, subprocess.Popen(
         [str(engine), "--config", "server.conf"], cwd=folder, stdin=subprocess.DEVNULL,
@@ -52,11 +52,9 @@ def test(folder, engine, tests, wine):
                 time.sleep(0.05)
             result = subprocess.run(command, cwd=folder, timeout=40,
                                     env={**os.environ, "ROUTELOOM_TEST_LOOPBACK": "1"})
-            report = (folder / "result.txt").read_text(encoding="utf-8")
-            print(report)
             result.check_returncode()
-            if "PASS   : ClientTests::loopbackTls()" not in report or b"Peer Connection Initiated" not in log.read_bytes():
-                raise RuntimeError("Missing TLS or Qt success indication")
+            if b"Peer Connection Initiated" not in log.read_bytes():
+                raise RuntimeError("Missing TLS session")
         except Exception:
             print(log.read_text(errors="replace")[-1600:])
             raise

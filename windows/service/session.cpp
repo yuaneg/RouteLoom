@@ -1,462 +1,444 @@
 #include "session.h"
-#include <QtConcurrent>
-
-Session::Session(QObject *parent, Engine engine) : QObject(parent), engine(std::move(engine)) {
-    // clear() and the authenticated handshake remove the file explicitly.
-    runtime.setAutoRemove(false);
-    for (auto *timer : {&deadline, &retry, &otpWait, &probeTimer}) timer->setSingleShot(true);
-    connect(&listener, &QTcpServer::newConnection, this, &Session::accept);
-    connect(&retry, &QTimer::timeout, this, &Session::launch);
-    connect(&deadline, &QTimer::timeout, this, [this] { lost("引擎响应超时"); });
-    connect(&otpWait, &QTimer::timeout, this, &Session::authorize);
-    connect(&poll, &QTimer::timeout, this, &Session::check);
-    connect(&monitor, &QTimer::timeout, this, &Session::checkRoutes);
-    connect(&probeTimer, &QTimer::timeout, this, [this] { probeDone(false); });
-    connect(&probe, &QTcpSocket::connected, this, [this] { probeDone(true); });
-    connect(&probe, &QTcpSocket::errorOccurred, this, [this] { probeDone(false); });
+#include <winrt/base.h>
+Management::~Management() {
+    if (channel.fd != INVALID_SOCKET)
+        sendAll(channel, "signal SIGTERM\n");
+    if (!runtime.empty())
+        DeleteFileW(runtime.c_str());
 }
-
-Session::~Session() { clear(); }
-
-void Session::setStatus(QString message) {
-    status = std::move(message);
-    emit changed();
-}
-
-void Session::clear() {
-    ++generation;
-    if (engine.guard) engine.guard->drop(dns.index, dns.local.toIPv4Address());
-    if (forwarding && engine.resolver) engine.resolver->leave(dns.id);
-    forwarding = false;
-    dns = {};
-    for (auto *timer : {&deadline, &retry, &otpWait, &poll, &probeTimer, &monitor}) timer->stop();
-    checking = false;
-    probe.abort();
-    if (socket) {
-        socket->disconnect(this);
-        if (ready) { socket->write("signal SIGTERM\n"); socket->flush(); }
-        socket->disconnectFromHost();
-        socket->deleteLater();
-        socket = nullptr;
-    }
-    while (listener.hasPendingConnections()) listener.nextPendingConnection()->deleteLater();
-    listener.close();
-    if (!runtime.fileName().isEmpty()) runtime.remove();
-    token.fill(0);
-    pid = 0;
-    online = ready = pending = false;
-    health = {};
-    gateway = 0;
-    failures = 0;
-    address.clear();
-    peer.clear();
-    grants.clear();
-    filters.clear();
-    noPull = false;
-    excluded.clear();
-}
-
-void Session::start() {
-    if (wanted) return;
-    wanted = true;
-    delay = 3;
-    repairAttempts = 0;
-    established = false;
-    extra.clear();
-    learnedDns.clear();
-    launch();
-}
-
-void Session::stop(QString message) {
-    wanted = false;
-    clear();
-    setStatus(message);
-}
-
-void Session::reconnect() {
-    clear();
-    wanted = true;
-    setStatus("正在重新连接");
-    retry.start(1500);
-}
-
-void Session::lost(QString message) {
-    if (!wanted) return;
-    if (cause == 1) return stop("身份验证失败，请检查账号、密码和验证码");
-    if (cause == 2) return stop("配置或证书验证失败");
-    if (!profile.automatic || (!established && cause != 3)) return stop(message);
-    clear();
-    setStatus(message + QString("，%1 秒后重试").arg(delay));
-    retry.start(delay * 1000);
-    delay = qMin(delay * 2, 60);
-}
-
-QStringList Session::proxyRules() const {
-    if (!online || !profile.bypass) return {};
-    auto rules = profile.bypassDomains.isEmpty() ? QStringList{"*.300.cn"} : profile.bypassDomains.split(',');
-    for (const auto &domain : dns.only + dns.domains)
-        rules << domain << "*." + domain;
-    for (auto grant : grants) {
-        // WinINet accepts wildcard IPv4 strings, not CIDR prefixes.
-        if (grant.length % 8) continue;
-        auto octets = QHostAddress(grant.base).toString().split('.');
-        for (int n = grant.length / 8; n < 4; ++n) octets[n] = "*";
-        rules << octets.join('.');
-    }
-    return rules;
-}
-
-void Session::grant(QByteArray option) {
-    quint32 base = 0;
-    int length = route_prefix(option, &base);
-    Prefix value{base, length};
-    if (length > 0 && grants.size() < 128 && !grants.contains(value)) grants.append(value);
-}
-
-// Management logs PUSH_REPLY before the engine applies its pull filters.
-// Never re-create a route or resolver the profile explicitly filtered out.
-bool Session::acceptsPush(const QByteArray &option) const {
-    if (noPull) return false;
-    for (const auto &filter : filters)
-        if (option.startsWith(filter.prefix)) return filter.accept;
-    return true;
-}
-
-void Session::launch() {
-    if (!wanted) return;
-    clear();
-    cause = 0;
-    sent = received = 0;
-    auto error = credentialsError(profile);
-    if (!error.isEmpty()) return stop(error);
-    Profile effective = profile;
-    if (!learnedDns.isEmpty()) effective.dns = learnedDns;
-    auto data = effective.config(error);
-    if (!error.isEmpty()) return stop(error);
-    int flags = profile_flags(data);
-    if ((flags & 2) && (profile.user.isEmpty() || (profile.dynamic ? profile.seed : profile.password).isEmpty()))
-        return stop("请先填写用户名及密码或动态口令密钥");
-    dns.id = profile.id;
-    dns.only = dnsDomains(profile.domains);
-    bool compatible = true;
-    static const QRegularExpression rule(
-        R"rx(^pull-filter\s+(accept|ignore|reject)\s+(?:"([^"\\]*)"|'([^'\\]*)'|([^\s"'\\]+))(?:\s+[#;].*)?$)rx");
-    for (const auto &raw : data.split('\n')) {
-        const auto option = raw.simplified();
-        if (option == "route-nopull" || option.startsWith("route-nopull ")) noPull = true;
-        if (option.startsWith("pull-filter ")) {
-            auto m = rule.match(QString::fromUtf8(raw));
-            if (!m.hasMatch() || filters.size() >= 128) {
-                noPull = true;
-                compatible = false;
-            } else {
-                filters.append(PullRule{(m.captured(2) + m.captured(3) + m.captured(4)).toUtf8(),
-                                        m.captured(1) == "accept"});
+void Management::command(string line) { require(sendAll(channel, line + "\n"), "管理连接中断"); }
+void Management::open(const string &config, std::stop_token stop) {
+    auto address = endpoint(INADDR_LOOPBACK, 0);
+    int n = sizeof address;
+    require(!bind(server, (sockaddr *)&address, n) && !listen(server, 4) &&
+                !getsockname(server, (sockaddr *)&address, &n),
+            "无法监听本地管理端口");
+    auto token = randomId() + randomId();
+    runtime = storage() / ("session-" + randomId() + ".ovpn");
+    storeFile(runtime, config);
+    auto launch = startEngine(runtime, ntohs(address.sin_port), token);
+    require(launch.pid != 0, launch.error);
+    auto until = GetTickCount64() + 15000;
+    while (GetTickCount64() < until && !stop.stop_requested()) {
+        if (!ready(server, 100))
+            continue;
+        sockaddr_in peer{};
+        int bytes = sizeof peer;
+        Socket candidate(accept(server, (sockaddr *)&peer, &bytes));
+        if (candidate.fd == INVALID_SOCKET ||
+            !ownsConnection(launch.pid, ntohs(peer.sin_port), ntohs(address.sin_port)))
+            continue;
+        channel.fd = std::exchange(candidate.fd, INVALID_SOCKET);
+        channel.timeout(1000);
+        command(token);
+        while (GetTickCount64() < until && !stop.stop_requested()) {
+            if (!ready(channel, 100))
+                continue;
+            char b[4096];
+            int size = recv(channel, b, sizeof b, 0);
+            if (size <= 0)
+                break;
+            input.append(b, size);
+            require(input.size() <= 131072 && !has(input, "ERROR:"), "管理通道认证失败");
+            if (has(input, "SUCCESS: password is correct")) {
+                DeleteFileW(runtime.c_str());
+                return;
             }
         }
-        if (option.startsWith("route ")) grant(option);
-        if (option.startsWith("route-gateway "))
-            gateway = QHostAddress(QString::fromLatin1(option.split(' ').value(1))).toIPv4Address();
-        if (option.startsWith("dns ") || option.startsWith("dhcp-option ")) dns.observe(option);
-        // Retain native handling when the profile requires a particular DNS
-        // transport, a firewall rule or a customized pull filter.
-        if (option.startsWith("block-outside-dns") || option.startsWith("dns server -128 ")
-            || (option.startsWith("dns ") && (option.contains(" transport ") || option.contains(" dnssec ")))
-            || (profile.dns.isEmpty() && option.startsWith("pull-filter ")
-                && (option.contains("dns") || option.contains("dhcp-option")))) compatible = false;
-    }
-    if (compatible && engine.resolver && engine.resolver->join(dns)) {
-        forwarding = true;
-        excluded = engine.resolver->pools();
-        // OpenVPN 2.7 prioritizes the lowest server ID. The service restores
-        // Windows NRPT state when this process disconnects or crashes.
-        data += "dns server -128 address 127.0.0.1\n";
-    }
-    auto dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/run";
-    QDir().mkpath(dir);
-    runtime.setFileTemplate(dir + "/session-XXXXXX.ovpn");
-    data += extra;
-    extra.clear();
-    if (!runtime.open() || runtime.write(data) != data.size() || !runtime.flush())
-        return stop("无法生成临时连接配置");
-    runtime.close();
-    if (!listener.listen(QHostAddress::LocalHost, 0)) return stop("无法监听本地管理端口");
-    token = QUuid::createUuid().toByteArray(QUuid::Id128) + QUuid::createUuid().toByteArray(QUuid::Id128);
-    auto *job = new QFutureWatcher<Launch>(this);
-    connect(job, &QFutureWatcher<Launch>::finished, this, [this, job, current = generation] {
-        auto result = job->result();
-        job->deleteLater();
-        if (current != generation) return;
-        if (!result.pid) return stop(result.error);
-        pid = result.pid;
-        accept();
-    });
-    deadline.start(25000);
-    setStatus("正在启动 OpenVPN");
-    job->setFuture(QtConcurrent::run(engine.launch, runtime.fileName(), listener.serverPort(), token));
-}
-
-void Session::accept() {
-    if (!pid || socket) return;
-    while (auto *candidate = listener.nextPendingConnection()) {
-        if (!engine.owns(pid, candidate->peerPort(), listener.serverPort())) {
-            candidate->abort();
-            candidate->deleteLater();
-            continue;
-        }
-        listener.close();
-        socket = candidate;
-        socket->setReadBufferSize(256 * 1024);
-        connect(socket, &QTcpSocket::readyRead, this, &Session::read);
-        connect(socket, &QTcpSocket::disconnected, this, [this] { lost("引擎已退出"); });
-        command(token);
-        token.fill(0);
-        read();
         break;
     }
+    throw std::runtime_error("引擎管理通道连接超时");
 }
-
-void Session::command(QByteArray data) {
-    if (socket) socket->write(data + '\n');
+Cause classify(const string &line) {
+    if (has(line, "AUTH_FAILED") || has(line, "auth-failure") ||
+        line.starts_with(">PASSWORD:Verification Failed"))
+        return Cause::auth;
+    for (auto e : {
+             "VERIFY ERROR",
+             "VERIFY X509NAME ERROR",
+             "VERIFY KU ERROR",
+             "VERIFY EKU ERROR",
+             "Data channel cipher negotiation failed",
+             "certificate verify failed",
+             "Options error",
+             "Cannot load",
+             "AUTH: Received control message: AUTH_PENDING_FAILED",
+             "TLS Error: TLS handshake failed due to certificate",
+         })
+        if (has(line, e))
+            return Cause::config;
+    for (auto e : {
+             "Connection reset",
+             "Cannot assign requested address",
+             "Can't assign requested address",
+             "Network dropped connection",
+             "TCP: connect to",
+             "Connection refused",
+             "Connection timed out",
+             "Network is unreachable",
+             "No route to host",
+             "Network is down",
+             "RESOLVE: Cannot resolve host address",
+             "Inactivity timeout (--ping-restart)",
+             "TLS Error: TLS key negotiation failed to occur within",
+             "[soft,ping-restart]",
+             "[soft,connection-reset]",
+             "[soft,connection_timeout]",
+             "[soft,connection-failed]",
+             "[soft,network-unreachable]",
+             "Broken pipe",
+             "Operation timed out",
+             "Host is down",
+         })
+        if (has(line, e))
+            return Cause::network;
+    return Cause::unknown;
 }
-
-void Session::read() {
-    while (socket && socket->canReadLine()) line(socket->readLine().trimmed());
-    if (socket && socket->bytesAvailable() > 128*1024) stop("管理消息过长");
+void Session::status(string message) {
+    std::lock_guard g(lock);
+    state.status = message;
 }
-
-void Session::authorize() {
-    if (!pending || !socket) return;
-    if (profile.seed.isEmpty()) {
-        if (staticChallenge) {
-            deadline.stop();
-            setStatus("等待二次验证码");
-            emit challenge(profile.name);
-            return;
-        }
-        return respond({});
-    }
-    auto now = engine.now();
-    QSettings settings;
-    const auto key = profile.settingsKey() + "counter";
-    int code = next_code(profile.seed.toUtf8(), now, settings.value(key, -1).toLongLong());
-    if (code == -2) {
-        setStatus("等待下一轮动态口令");
-        otpWait.start(500);
+void Session::start() {
+    if (snapshot().active)
         return;
+    if (worker.joinable())
+        worker.join();
+    {
+        std::lock_guard g(lock);
+        state = {};
+        state.active = true;
+        state.status = "正在连接";
+        answer.reset();
     }
-    if (code < 0) return stop("动态口令密钥无效");
-    settings.setValue(key, now / 30);
-    settings.sync();
-    if (settings.status() != QSettings::NoError) return stop("无法保存动态口令计数");
-    respond(QByteArray::number(code).rightJustified(6, '0'));
+    restart = false;
+    worker = std::jthread([this, p = profile](std::stop_token token) { run(p, token); });
 }
-
-void Session::respond(QByteArray answer) {
-    if (!socket || !pending) return;
-    if (answer.size() > 128 || answer.contains('\r') || answer.contains('\n') || answer.contains('\0')
-        || (staticChallenge && answer.isEmpty())) return stop("二次验证已取消或格式错误");
-    pending = false;
-    QByteArray password = profile.password.toUtf8();
-    if (staticChallenge) password = "SCRV1:" + password.toBase64() + ":" + answer.toBase64();
-    else password += answer;
-    command("username \"Auth\" " + quoteField(profile.user.toUtf8()));
-    command("password \"Auth\" " + quoteField(password));
-    deadline.start(120000);
-    setStatus("正在验证身份");
-}
-
-void Session::line(const QByteArray &event) {
-    if (!ready) {
-        if (event.contains("SUCCESS: password is correct")) {
-            ready = true;
-            runtime.remove();
-            command("state on\nlog on all\nbytecount 5\nhold release");
-            setStatus("正在连接");
-            deadline.start(120000);
-        } else if (event.contains("ERROR:")) stop("管理通道认证失败");
-        return;
-    }
-    const auto kind = event_kind(event);
-    if (kind && cause != 1 && cause != 2) cause = kind;
-    if (event.contains("All ovpn-dco adapters") || event.contains("All TAP-Windows")
-        || event.contains("There are no available TAP-Windows"))
-        return stop("虚拟网卡不足，请在设置中添加网卡");
-    if (event.startsWith(">PASSWORD:Verification Failed") || kind == 1) {
-        cause = 1; return lost({});
-    }
-    if (event.startsWith(">PASSWORD:Need 'Auth'")) {
-        if (pending) return;
-        staticChallenge = event.contains(" SC:");
-        pending = true;
-        return authorize();
-    }
-    if (event.startsWith(">PASSWORD:Need 'Private Key'")) {
-        if (profile.keyPassword.isEmpty()) return stop("需要私钥密码");
-        return command("password \"Private Key\" " + quoteField(profile.keyPassword.toUtf8()));
-    }
-    if (event.startsWith(">PASSWORD:Need")) return stop("不支持的身份验证方式");
-    const QByteArray marker = ",PUSH: Received control message: 'PUSH_REPLY,";
-    auto push = event.startsWith(">LOG:") ? event.indexOf(marker) : -1;
-    if (push >= 0) {
-        auto options = event.mid(push + marker.size()).split(',');
-        for (auto option : options) {
-            if (option.endsWith(39)) option.chop(1);
-            if (!acceptsPush(option)) continue;
-            option = option.simplified();
-            if (option.startsWith("route ")) grant(option);
-            if (option.startsWith("route-gateway "))
-                gateway = QHostAddress(QString::fromLatin1(option.simplified().split(' ').value(1))).toIPv4Address();
-            if (profile.dns.isEmpty()) dns.observe(option);
+void Session::run(Profile p, std::stop_token stop) {
+    int delay = 3, attempts = 0;
+    bool established = false;
+    string extra, learned;
+    while (!stop.stop_requested()) {
+        Cause cause = Cause::unknown;
+        string error;
+        try {
+            connectOnce(p, stop, cause, established, extra, attempts, learned);
+        } catch (std::exception const &e) {
+            error = e.what();
+        } catch (...) {
+            error = "系统调用失败";
+            cause = Cause::config;
         }
-        if (!forwarding && profile.dns.isEmpty() && !dns.only.isEmpty() &&
-            learnedDns.isEmpty() && !dns.servers.isEmpty()) {
-            learnedDns = dns.servers.first().toString();
-            reconnect();
-            return setStatus("已获取 VPN DNS，正在应用专用域名");
+        if (relay)
+            relay->leave(p.id);
+        {
+            std::lock_guard g(lock);
+            if (state.online)
+                delay = 3;
+            state = {};
+            state.active = true;
+            state.status = error;
+            answer.reset();
         }
+        if (stop.stop_requested())
+            break;
+        bool retry = restart.exchange(false);
+        if (!retry && (cause == Cause::auth || cause == Cause::config || !p.automatic ||
+                       (!established && cause != Cause::network)))
+            break;
+        auto seconds = retry ? 1 : delay;
+        status((retry ? "正在重新连接" : error) + "，" + to_string(seconds) + " 秒后重试");
+        for (int i = 0; i < 10 * seconds && !stop.stop_requested() && !restart; i++)
+            Sleep(100);
+        restart = false;
+        if (!retry)
+            delay = std::min(60, delay * 2);
     }
-    if (event.startsWith(">STATE:")) {
-        auto fields = event.split(',');
-        if (fields.value(1) == "CONNECTED" && fields.value(2) == "SUCCESS") {
-            if (!dns.only.isEmpty() && dns.servers.isEmpty())
-                return stop("未获取分流 DNS，请在高级设置中填写服务器地址");
-            online = established = true;
-            address = QString::fromLatin1(fields.value(3));
-            peer = QHostAddress(QString::fromLatin1(fields.value(4)));
-            dns.local = QHostAddress(address);
-            dns.index = localInterface(dns.local);
-            dns.routes = grants;
-            if (forwarding && engine.resolver) engine.resolver->update(dns);
-            delay = 3;
-            cause = failures = 0;
-            deadline.start(45000);
-            duration.start();
-            poll.start(10000);
-            if (profile.repair) monitor.start(2000);
-            setStatus("已连接");
-        } else if (fields.value(1) == "RECONNECTING") {
-            if (!cause) cause = 3;
-            lost("隧道中断");
-        } else if (fields.value(1) == "EXITING") lost("连接已结束");
-    } else if (online && event.startsWith("Auth read bytes,")) {
-        auto count = event.mid(16).toULongLong();
-        if (count > health.authenticated) health.alive(duration.elapsed());
-        health.authenticated = count;
-    } else if (event.startsWith(">BYTECOUNT:") && online) {
-        auto counts = event.mid(11).split(',');
-        if (counts.value(0).toULongLong() > received) health.alive(duration.elapsed());
-        received = counts.value(0).toULongLong();
-        sent = counts.value(1).toULongLong();
-        deadline.start(45000);
-        emit changed();
-    } else if (event.startsWith(">FATAL:")) lost("引擎启动失败，请检查配置和驱动");
+    std::lock_guard g(lock);
+    state.active = false;
+    if (stop.stop_requested())
+        state.status = "已断开";
 }
-
-void Session::routeResult(RouteLease::Reply reply) {
-    if (!online || reply.index != quint32(dns.index) || reply.local != dns.local.toIPv4Address()) return;
-    if (reply.error) setStatus("已连接，部分路由冲突");
-    else if (status.contains("路由冲突")) setStatus("已连接");
-}
-
-void Session::excludePools(QList<Prefix> pools) {
-    if (excluded == pools) return;
-    excluded = std::move(pools);
-    if (engine.guard) engine.guard->drop(dns.index,dns.local.toIPv4Address());
-}
-
-bool Session::refine(Prefix target, const QList<SystemRoute> &table) {
-    if (!engine.guard || !engine.guard->available() || !dns.index) return false;
-    for (const auto &pool : std::as_const(excluded))
-        if (pool.contains(target.base) || target.contains(pool.base)) return false;
-    Prefix parent{};
-    for (const auto &grant : std::as_const(grants))
-        if (grant.contains(target.base) && grant.length > parent.length) parent = grant;
-    RouteLease::Request r{quint32(dns.index), dns.local.toIPv4Address(), peer.toIPv4Address(),
-                          parent.base, quint32(parent.length), target.base, quint32(target.length)};
-    if (!r.allowed()) return false;
-    bool active = false, conflict = false;
-    for (const auto &entry : table) {
-        if (entry.own) {
-            active |= entry.prefix == parent;
-            if (entry.prefix == target) return false;
-        } else if (entry.prefix.contains(target.base) || target.contains(entry.prefix.base)) {
-            if (entry.local || entry.otherVpn || entry.prefix.length >= target.length) return false;
-            conflict |= entry.prefix.length >= parent.length;
+static Strings bypassRules(const Profile &p, const DnsLine &dns) {
+    if (!p.bypass)
+        return {};
+    Strings rules = p.bypassDomains.empty() ? Strings{"*.300.cn"} : split(p.bypassDomains, ',');
+    for (auto &s : rules)
+        s = trim(s);
+    for (auto &list : {dns.only, dns.domains})
+        for (auto &d : list) {
+            rules.push_back(d);
+            rules.push_back("*." + d);
         }
-    }
-    return active && conflict && engine.guard->request(r);
+    for (auto prefix : dns.routes)
+        if (!(prefix.length % 8)) {
+            auto parts = split(ipText(prefix.base), '.');
+            for (int i = prefix.length / 8; i < 4; i++)
+                parts[i] = "*";
+            rules.push_back(join(parts, '.'));
+        }
+    return rules;
 }
-
-void Session::protectAddress(quint32 ip) {
-    if (!online || !profile.repair || !dns.index) return;
-    auto via = bestInterface(ip);
-    if (!via || via == dns.index) return;
-    refine({ip,32},routeTable(dns.local));
-}
-
-void Session::checkRoutes() {
-    if (!online) return;
-    if (profile.repair && !grants.isEmpty()) {
-        auto table = routeTable(dns.local);
-        auto plan = repairs(grants, table, peer.toIPv4Address());
-        plan.removeIf([&](Prefix p) {
-            for (auto pool : std::as_const(excluded))
-                if (pool.contains(p.base) || p.contains(pool.base)) return true;
-            return refine(p,table);
-        });
-        if (!plan.isEmpty()) {
-            if (repairAttempts >= 2 || (engine.guard && !engine.guard->available()))
-                setStatus("已连接，部分路由冲突");
-            else {
-                ++repairAttempts;
-                for (auto prefix : plan) {
-                    auto entry = prefix.directive();
-                    if (!extra.contains(entry) && extra.count('\n') < 128) extra += entry;
+void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &established, string &extra,
+                          int &attempts, string &learned) {
+    status("正在启动引擎");
+    cause = Cause::config;
+    if (!learned.empty())
+        p.dns = learned;
+    auto data = p.config();
+    DnsLine dns;
+    dns.id = p.id;
+    dns.only = domainsOf(p.domains);
+    Ip gateway = 0, peer = 0;
+    bool noPull = false, compatible = true;
+    vector<std::pair<string, bool>> filters;
+    auto observe = [&](string option, bool pushed) {
+        if (pushed) {
+            if (noPull)
+                return;
+            for (auto &[prefix, accept] : filters)
+                if (option.starts_with(prefix)) {
+                    if (!accept)
+                        return;
+                    break;
                 }
-                reconnect();
-                return setStatus("正在重连以恢复业务路由");
+        }
+        std::replace(option.begin(), option.end(), '\t', ' ');
+        auto words = split(option);
+        if (at(words, 0) == "route-nopull")
+            noPull = true;
+        if (!pushed && at(words, 0) == "pull-filter") {
+            static const std::regex syntax(
+                R"rx(^pull-filter\s+(accept|ignore|reject)\s+(?:"([^"\\]*)"|'([^'\\]*)'|([^\s"'\\]+))(?:\s+[#;].*)?$)rx");
+            std::smatch m;
+            if (option.size() > 2048 || !std::regex_match(option, m, syntax) || filters.size() >= 128) {
+                compatible = false;
+                noPull = true;
+            } else
+                filters.emplace_back(m[2].str() + m[3].str() + m[4].str(), m[1] == "accept");
+            if (p.dns.empty() && (has(option, "dns") || has(option, "dhcp-option")))
+                compatible = false;
+        }
+        if (option.starts_with("block-outside-dns") || option.starts_with("dns server -128 ") ||
+            (option.starts_with("dns ") && (has(option, " transport ") || has(option, " dnssec "))))
+            compatible = false;
+        if (auto r = parseRoute(option);
+            r && dns.routes.size() < 128 &&
+            std::find(dns.routes.begin(), dns.routes.end(), *r) == dns.routes.end())
+            dns.routes.push_back(*r);
+        if (at(words, 0) == "route-gateway")
+            gateway = ipv4(at(words, 1));
+        if (!pushed || p.dns.empty())
+            dns.observe(option);
+    };
+    for (auto &line : split(data, '\n'))
+        observe(line, false);
+    bool smart = compatible && relay && relay->join(dns);
+    if (smart)
+        data += "dns server -128 address 127.0.0.1\n";
+    data += extra;
+    if (prepare)
+        prepare(data);
+    Management m;
+    m.open(data, stop);
+    cause = Cause::unknown;
+    m.command("state on\nlog on all\nbytecount 5\nhold release");
+    status("正在连接");
+    RouteGuard guard;
+    GatewayHealth health;
+    bool online = false;
+    int failures = 0;
+    uint64_t deadline = GetTickCount64() + 120000, check = 0, monitor = 0;
+    auto authorize = [&](bool challenge) {
+        string code;
+        if (!p.seed.empty()) {
+            auto prev = std::strtoll(readKey(p.key(), L"counter", "-1").c_str(), nullptr, 10);
+            for (;;) {
+                if (stop.stop_requested() || restart)
+                    return;
+                auto now = std::time(nullptr), step = now / 30;
+                code = otp(p.seed, step);
+                if (now % 30 < 25 && step > prev && (prev < 0 || otp(p.seed, prev) != code)) {
+                    writeKey(p.key(), L"counter", to_string(step));
+                    break;
+                }
+                status("等待下一轮动态口令");
+                Sleep(250);
+            }
+        } else if (challenge) {
+            status("等待二次验证码");
+            while (!stop.stop_requested() && !restart) {
+                {
+                    std::lock_guard g(lock);
+                    state.challenge = true;
+                    if (answer) {
+                        code = *answer;
+                        answer.reset();
+                        state.challenge = false;
+                        break;
+                    }
+                }
+                Sleep(100);
+            }
+            cause = Cause::auth;
+            require(!code.empty() && code.size() <= 128 && code.find_first_of("\r\n\0", 0, 3) == string::npos,
+                    "验证码已取消或格式错误");
+            cause = Cause::unknown;
+        }
+        string password = challenge ? "SCRV1:" + base64(p.password) + ":" + base64(code) : p.password + code;
+        m.command("username \"Auth\" " + quoteField(p.user));
+        m.command("password \"Auth\" " + quoteField(password));
+        deadline = GetTickCount64() + 120000;
+        status("正在验证");
+    };
+    while (!stop.stop_requested() && !restart) {
+        auto now = GetTickCount64();
+        if (now > deadline) {
+            cause = Cause::network;
+            throw std::runtime_error("连接超时");
+        }
+        if (ready(m.channel, 120)) {
+            char b[8192];
+            int n = recv(m.channel, b, sizeof b, 0);
+            require(n > 0, "引擎已退出");
+            m.input.append(b, n);
+        }
+        require(m.input.size() < 131072, "管理消息过长");
+        while (has(m.input, "\n")) {
+            auto end = m.input.find('\n');
+            auto line = trim(m.input.substr(0, end));
+            m.input.erase(0, end + 1);
+            auto kind = classify(line);
+            if (kind != Cause::unknown)
+                cause = kind;
+            require(kind != Cause::auth, "身份验证失败，请检查凭据");
+            require(kind != Cause::config, "配置或证书验证失败");
+            if (has(line, "All ovpn-dco adapters") || has(line, "All TAP-Windows") ||
+                has(line, "There are no available TAP-Windows")) {
+                cause = Cause::config;
+                throw std::runtime_error("虚拟网卡不足，请在设置中添加网卡");
+            }
+            if (line.starts_with(">PASSWORD:Need 'Auth'"))
+                authorize(has(line, " SC:"));
+            else if (line.starts_with(">PASSWORD:Need 'Private Key'")) {
+                if (p.keyPassword.empty()) {
+                    cause = Cause::auth;
+                    throw std::runtime_error("需要私钥密码");
+                }
+                m.command("password \"Private Key\" " + quoteField(p.keyPassword));
+            } else if (line.starts_with(">PASSWORD:Need")) {
+                cause = Cause::auth;
+                throw std::runtime_error("不支持的身份验证方式");
+            }
+            if (auto pos = line.find("PUSH_REPLY,"); pos != string::npos) {
+                auto push = line.substr(pos + 11);
+                if (push.ends_with('\''))
+                    push.pop_back();
+                for (auto &option : split(push, ','))
+                    observe(option, true);
+                if (!smart && p.dns.empty() && !dns.only.empty() && !dns.servers.empty()) {
+                    learned = ipText(dns.servers[0]);
+                    restart = true;
+                    return;
+                }
+            }
+            if (line.starts_with(">STATE:")) {
+                auto v = split(line, ',');
+                if (at(v, 1) == "CONNECTED" && at(v, 2) == "SUCCESS") {
+                    if (!dns.only.empty() && dns.servers.empty()) {
+                        cause = Cause::config;
+                        throw std::runtime_error("未获取专用 DNS，请填写服务器地址");
+                    }
+                    online = established = true;
+                    cause = Cause::unknown;
+                    deadline = now + 45000;
+                    monitor = now + 2000;
+                    check = now + 10000;
+                    dns.local = ipv4(at(v, 3));
+                    peer = ipv4(at(v, 4));
+                    dns.index = localInterface(dns.local);
+                    if (smart)
+                        relay->update(dns);
+                    std::lock_guard g(lock);
+                    state.status = "已连接";
+                    state.online = true;
+                    state.smart = smart;
+                    state.started = now;
+                    state.address = at(v, 3);
+                    state.network = dns;
+                    state.rules = bypassRules(p, dns);
+                } else if (at(v, 1) == "RECONNECTING") {
+                    cause = Cause::network;
+                    throw std::runtime_error("隧道中断");
+                } else if (at(v, 1) == "EXITING")
+                    throw std::runtime_error("连接结束");
+            }
+            if (online && line.starts_with(">BYTECOUNT:")) {
+                auto v = split(line.substr(11), ',');
+                auto rx = strtoull(at(v, 0).c_str(), nullptr, 10);
+                std::lock_guard g(lock);
+                if (rx > state.received)
+                    health.alive(now);
+                state.received = rx;
+                state.sent = strtoull(at(v, 1).c_str(), nullptr, 10);
+                deadline = now + 45000;
+            }
+            if (online && line.starts_with("Auth read bytes,")) {
+                auto n = strtoull(line.c_str() + 16, nullptr, 10);
+                if (n > health.authenticated)
+                    health.alive(now);
+                health.authenticated = n;
+            }
+            require(!line.starts_with(">FATAL:"), "引擎启动失败，请检查配置和驱动");
+        }
+        if (!online)
+            continue;
+        if (now >= check) {
+            check = now + 10000;
+            m.command("status");
+            if (gateway && dns.index) {
+                health.observe(gatewayEcho(dns.local, gateway, dns.index), now);
+                require(!health.lost(now), "网关持续超时");
+            }
+            if (!p.probe.empty()) {
+                auto v = split(p.probe, ':');
+                auto ip = ipv4(v[0]);
+                Socket s(socket(AF_INET, SOCK_STREAM, 0));
+                auto addr = endpoint(dns.local, 0);
+                bool ok = dns.index && bestInterface(ip) == dns.index &&
+                          !bind(s, (sockaddr *)&addr, sizeof addr) &&
+                          dial(s, endpoint(ip, std::stoi(v[1])), 2000);
+                failures = ok ? 0 : failures + 1;
+                require(failures < 3, "内网检测连续失败");
             }
         }
+        if (p.repair && dns.index && now >= monitor) {
+            monitor = now + 5000;
+            auto table = routeTable(dns.local);
+            auto plan = repairs(dns.routes, table, peer);
+            auto pools = smart ? relay->pools() : vector<Prefix>{};
+            if (smart)
+                for (auto ip : relay->take(p.id))
+                    if (bestInterface(ip) != dns.index)
+                        plan.push_back({ip, 32});
+            bool unresolved = false;
+            for (auto r : plan) {
+                if (std::any_of(pools.begin(), pools.end(),
+                                [&](auto pool) { return pool.contains(r.base) || r.contains(pool.base); }))
+                    continue;
+                if (guard.refine(r, dns.routes, table, dns.local, peer, dns.index))
+                    continue;
+                unresolved = true;
+                auto rule = r.directive();
+                if (attempts < 2 && !has(extra, rule) && std::count(extra.begin(), extra.end(), '\n') < 128 &&
+                    std::find(dns.routes.begin(), dns.routes.end(), r) != dns.routes.end()) {
+                    extra += rule;
+                    restart = true;
+                }
+            }
+            if (restart)
+                ++attempts;
+            if (unresolved)
+                status("已连接，部分路由冲突");
+        }
     }
-}
-
-void Session::check() {
-    if (!online) return;
-    QHostAddress local(address);
-    command("status");
-    if (gateway && dns.index) {
-        auto *task = new QFutureWatcher<int>(this);
-        connect(task,&QFutureWatcher<int>::finished,this,[this,task,current=generation] {
-            auto result = task->result();
-            task->deleteLater();
-            if (current != generation || !online) return;
-            health.observe(result,duration.elapsed());
-            if (health.lost(duration.elapsed())) lost("隧道网关连续超时且没有 VPN 回包");
-        });
-        task->setFuture(QtConcurrent::run(gatewayEcho,local.toIPv4Address(),gateway,dns.index));
-    }
-    if (profile.probe.isEmpty() || checking) return;
-    auto target = profile.probe.split(':');
-    auto ip = QHostAddress(target.first()).toIPv4Address();
-    bool inside = false;
-    for (auto grant : std::as_const(grants)) inside |= grant.contains(ip);
-    if (!inside || !dns.index || bestInterface(ip) != dns.index)
-        return setStatus("已连接，检测地址不在本线路内");
-    checking = true;
-    if (!probe.bind(local, 0)) return probeDone(false);
-    probeTimer.start(4000);
-    probe.connectToHost(QHostAddress(target.first()), target.last().toUShort());
-}
-
-void Session::probeDone(bool ok) {
-    if (!checking) return;
-    checking = false;
-    probeTimer.stop();
-    probe.abort();
-    if (ok) {
-        health.alive(duration.elapsed());
-        if (status.contains("内网服务") || status.contains("检测地址")) setStatus("已连接");
-        failures = 0;
-    } else if (++failures >= 3) setStatus("已连接，内网服务异常");
 }

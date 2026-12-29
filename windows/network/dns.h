@@ -1,33 +1,45 @@
 #pragma once
 #include "routes.h"
-struct DnsLine{
- string id;Ip local=0;int index=0;vector<Ip> servers;Strings only,domains;vector<Prefix> routes;
- bool full=false,tunnel=false;Prefix synthetic{};
- void observe(string);
- int scope(const string&)const;
+struct DnsLine {
+    string id;
+    Ip local = 0;
+    int index = 0;
+    vector<Ip> servers;
+    Strings only, domains;
+    vector<Prefix> routes;
+    bool full = false, tunnel = false;
+    Prefix synthetic{};
+    void observe(string);
+    int scope(const string &) const;
 };
-using DnsSources=vector<DnsLine>;
+using DnsSources = vector<DnsLine>;
 DnsSources systemResolvers();
-struct Packet{string name;unsigned kind=0,ttl=300;bool positive=false,truncated=false;vector<Ip> ips;};
-Packet inspect(const string& bytes,const string& request={});
-class DnsRelay{
- std::mutex lock;
- std::map<string,DnsLine> lines;
- DnsSources base;
- std::map<string,std::pair<string,uint64_t>> preferences;
- std::map<string,std::set<Ip>> targets;
- uint64_t revision=0;
- Socket udp{INVALID_SOCKET},tcp{INVALID_SOCKET};
- vector<std::jthread> workers;
- void serve(std::stop_token,bool);
- string resolve(const string&,bool);
- void refresh(std::stop_token);
-public:
- ~DnsRelay();
- bool join(DnsLine);
- void leave(const string&);
- void update(DnsLine);
- vector<Prefix> pools();
- vector<Ip> take(const string&);
- string owner(const string&);
+struct Packet {
+    string name;
+    unsigned kind = 0, ttl = 300;
+    bool positive = false, truncated = false;
+    vector<Ip> ips;
+};
+Packet inspect(const string &bytes, const string &request = {});
+class DnsRelay {
+    std::mutex lock;
+    std::map<string, DnsLine> lines;
+    DnsSources base;
+    std::map<string, std::pair<string, uint64_t>> preferences;
+    std::map<string, std::set<Ip>> targets;
+    uint64_t revision = 0;
+    Socket udp{INVALID_SOCKET}, tcp{INVALID_SOCKET};
+    vector<std::jthread> workers;
+    void serve(std::stop_token, bool);
+    string resolve(const string &, bool);
+    void refresh(std::stop_token);
+
+  public:
+    ~DnsRelay();
+    bool join(DnsLine);
+    void leave(const string &);
+    void update(DnsLine);
+    vector<Prefix> pools();
+    vector<Ip> take(const string &);
+    string owner(const string &);
 };

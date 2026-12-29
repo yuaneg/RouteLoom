@@ -2,10 +2,15 @@
 #include "lease.h"
 #include "routes.h"
 class RouteGuard {
- HANDLE pipe=INVALID_HANDLE_VALUE;
- bool disabled=false;
- bool start();
-public:
- ~RouteGuard(){if(pipe!=INVALID_HANDLE_VALUE)CloseHandle(pipe);}
- bool refine(Prefix target,const vector<Prefix>& grants,const vector<SystemRoute>& table,Ip local,Ip peer,unsigned index);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    bool disabled = false;
+    bool start();
+
+  public:
+    ~RouteGuard() {
+        if (pipe != INVALID_HANDLE_VALUE)
+            CloseHandle(pipe);
+    }
+    bool refine(Prefix target, const vector<Prefix> &grants, const vector<SystemRoute> &table, Ip local,
+                Ip peer, unsigned index);
 };
