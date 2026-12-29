@@ -1,0 +1,109 @@
+name: Publish verified release
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag matching a successful main build (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: release-${{ inputs.tag || github.ref_name }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Select a verified build of the tagged commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq '.object')
+          if [[ $(jq -r .type <<<"$ref") == tag ]]; then
+            ref=$(gh api "$repo/git/tags/$(jq -r .sha <<<"$ref")" --jq '.object')
+          fi
+          sha=$(jq -er 'select(.type == "commit") | .sha' <<<"$ref")
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Recovery may use only a successful push to main in this repository.
+            # Never accept a PR artifact, arbitrary run ID or a different commit.
+            version=$(gh api "$repo/contents/VERSION?ref=$sha" --jq .content | base64 --decode)
+            test "v$version" = "$RELEASE_TAG"
+            runs=$(gh api "$repo/actions/workflows/release.yml/runs?event=push&branch=main&status=success&head_sha=$sha")
+            run=$(jq -er --arg commit "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              [.workflow_runs[] | select(.head_sha == $commit and .event == "push"
+                and .head_branch == "main" and .head_repository.full_name == $repo
+                and .conclusion == "success")][0].id // empty' <<<"$runs")
+          else
+            test "$GITHUB_SHA" = "$sha"
+            run="$GITHUB_RUN_ID"
+          fi
+          [[ "$run" =~ ^[0-9]+$ ]]
+          echo "Using $GITHUB_REPOSITORY run $run at $sha"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run }}
+          name: RouteLoom-macOS-universal
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run }}
+          name: RouteLoom-Windows-x64
+      - name: Verify release files
+        run: |
+          set -euo pipefail
+          sed -i 's/\r$//' RouteLoom-Windows-x64-Setup.sha256
+          sha256sum --strict -c dmg-SHA256SUMS.txt SHA256SUMS.txt engine-SHA256SUMS.txt RouteLoom-Windows-x64-Setup.sha256
+          test -s RouteLoom-Windows-x64-Setup.exe
+          test -s RouteLoom-macOS-universal.dmg
+      - name: Publish both platforms in one release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' | grep -qx false; then
+            echo "Release already published. Keeping existing assets."
+            exit 0
+          fi
+          python3 - <<'PYTHON'
+          import os, plistlib, zipfile
+          with zipfile.ZipFile("RouteLoom-macOS-universal.zip") as z:
+              info, = [n for n in z.namelist() if n.endswith(".app/Contents/Info.plist")
+                       and n.count("/") == 2]
+              app = plistlib.loads(z.read(info))
+          if "v" + app["CFBundleShortVersionString"] != os.environ["RELEASE_TAG"]:
+              raise SystemExit("Application version does not match release tag")
+          with open("app-name.txt", "w", encoding="utf-8") as out:
+              out.write(app["CFBundleDisplayName"])
+          PYTHON
+          APP_NAME=$(cat app-name.txt)
+          cat > notes.md <<'NOTES'
+          ## 选择安装包
+
+          - **Windows 11 x64（Intel / AMD）** 下载 `RouteLoom-Windows-x64-Setup.exe`。先断开 VPN 并从托盘退出 RouteLoom。可以保留已有的 OpenVPN，安装时按提示授权网络组件。客户端和安装器未签名。
+          - **macOS 13 及以上（Intel / Apple Silicon）** 下载 `RouteLoom-macOS-universal.dmg`，将应用拖到「应用程序」。ZIP 包含同一应用。使用 ad-hoc 签名，未经 Apple 公证。
+
+          两端均内置 OpenVPN，支持多线路、TOTP 和智能 DNS。请仅导入可信配置。Windows 的校验值见同名 .sha256 文件，macOS 镜像的校验值见 dmg-SHA256SUMS.txt。
+          NOTES
+          echo >> notes.md
+          echo "[安装说明](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/README.md) · [Windows 使用与排障](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/windows/README.md)" >> notes.md
+          gh release create "$RELEASE_TAG" \
+            RouteLoom-Windows-x64-Setup.exe RouteLoom-Windows-x64-Setup.sha256 \
+            RouteLoom-macOS-universal.dmg dmg-SHA256SUMS.txt RouteLoom-macOS-universal.zip SHA256SUMS.txt \
+            RouteLoom-engine-sources.tar.gz engine-SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$APP_NAME $RELEASE_TAG" \
+            --notes-file notes.md --generate-notes

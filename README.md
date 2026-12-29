@@ -351,9 +351,11 @@ open "$(python3 packaging/app_name.py).app"
 
 ### 双平台发布
 
-[GitHub Actions](https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml) 在 `main` 推送、面向 `main` 的拉取请求和手动运行时构建两个平台，产物可从对应运行页面下载。只有推送 `v主版本.次版本.修订号` 格式的标签才会发布 Release。
+[GitHub Actions](https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml) 在 `main` 推送、面向 `main` 的拉取请求和手动运行时构建两个平台，产物可从对应运行页面下载。推送 `v主版本.次版本.修订号` 格式的标签会自动发布 Release。
 
 本地构建默认使用 [VERSION](VERSION)。维护者更新该文件和 macOS Cargo 包版本、提交并确认主分支构建通过后，从同一提交推送新标签。标签版本写入 macOS 应用、Windows 客户端及安装程序。两个平台的构建、测试和 SHA-256 校验均成功后才发布，已发布的同名版本不会被覆盖。
+
+如果标签构建因运行机器不足而中断，可在 [Publish verified release](https://github.com/yuaneg/RouteLoom/actions/workflows/publish.yml) 中选择 `main`，输入已有标签后运行。恢复流程只接受同一仓库、同一提交且版本号匹配的成功 `main` 推送构建，重新校验两个平台的附件后发布。若构建产物已过期，请重跑原标签的构建任务。
 
 <a id="tests"></a>
 
