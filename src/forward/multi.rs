@@ -323,6 +323,20 @@ pub(super) fn resolve(
             complete = false;
             return;
         };
+        if let Source::Tunnel(i) | Source::Egress(i) = source {
+            let m = &answer.1;
+            if is_a && !m.metadata.truncation && m.metadata.response_code == ResponseCode::NoError {
+                let known = paths
+                    .pools
+                    .iter()
+                    .find(|(_, iface)| *iface == i)
+                    .map(|(r, _)| *r);
+                let mut hints = query.health.passive.lock().unwrap();
+                if let Some(ip) = addresses(m).next() {
+                    hints.observe(i, ip, known, Instant::now());
+                }
+            }
+        }
         let score = rank(lines, source, &answer.1, &paths);
         // In proxy mode only a routed VPN answer may replace Egress,
         // including when Egress returns NXDOMAIN or an empty answer.

@@ -35,6 +35,26 @@ struct Line {
 type Lines = Vec<Arc<Line>>;
 static LINES: Mutex<Lines> = Mutex::new(Vec::new());
 static CHANGE: Condvar = Condvar::new();
+static DIRTY: AtomicBool = AtomicBool::new(false);
+// Three unused bits in the lease status byte carry coalesced change counters.
+// The helper and the per-line planners run in separate processes.
+static REVISION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(super) fn network_changed() {
+    let lines = LINES.lock().unwrap();
+    if !lines.is_empty() {
+        DIRTY.store(true, Ordering::Release);
+        CHANGE.notify_one();
+    }
+}
+pub(super) fn revision() -> u8 {
+    REVISION.load(Ordering::Acquire)
+}
+fn publish_change() {
+    let _ = REVISION.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        Some((old & POOL_CHANGED) | (old.wrapping_add(16) & NETWORK_CHANGED))
+    });
+}
+
 pub(super) struct Lease(Arc<Line>);
 impl Lease {
     pub(super) fn status(&self) -> u8 {
@@ -237,6 +257,7 @@ fn protect(lines: &Lines, m: &Message, skip: Option<PushedRoute>) -> Result<()> 
 }
 #[derive(Default)]
 struct Health {
+    passive: Mutex<fake::Passive>,
     pools: fake::Pools,
     preferences: Mutex<multi::Preferences>,
     pending: egress::Pending,
@@ -450,23 +471,30 @@ impl Server {
             revents: 0,
         });
         let mut workers = Workers::<32>::default();
-        let mut probes = Workers::<1>::default();
-        let mut scan_at = Instant::now();
         while self.alive.load(Ordering::Acquire) {
             *beat.lock().unwrap() = Instant::now();
-            if Instant::now() >= scan_at
-                && (self.base.extra.egress.is_some() || !self.base.extra.tunnels.is_empty())
+            if (self.base.extra.egress.is_some() || !self.base.extra.tunnels.is_empty())
+                && self.health.passive.lock().unwrap().begin(Instant::now())
             {
-                scan_at = Instant::now() + Duration::from_secs(60);
-                let (base, alive, pools) = (
-                    self.base.clone(),
-                    self.alive.clone(),
-                    self.health.pools.clone(),
-                );
-                let _ = probes.dispatch(Box::new(move || {
-                    fake::scan(&base, &alive, &pools);
-                    Ok(())
-                }));
+                let (base, alive, health) =
+                    (self.base.clone(), self.alive.clone(), self.health.clone());
+                if thread::Builder::new()
+                    .name("dns-verify".into())
+                    .spawn(move || {
+                        let before = health.pools.lock().unwrap().clone();
+                        fake::scan(&base, &alive, &health.pools);
+                        if alive.load(Ordering::Acquire) && before != *health.pools.lock().unwrap()
+                        {
+                            *health.preferences.lock().unwrap() = multi::Preferences::default();
+                            REVISION.fetch_xor(POOL_CHANGED, Ordering::AcqRel);
+                            manager::invalidate();
+                        }
+                        health.passive.lock().unwrap().finish(Instant::now());
+                    })
+                    .is_err()
+                {
+                    self.health.passive.lock().unwrap().finish(Instant::now());
+                }
             }
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 250) };
             if ready < 0 {
@@ -591,8 +619,8 @@ pub(super) fn supervise() {
     let mut fallback = Vec::new();
     let mut retry_at = Instant::now();
     let mut scan_at = Instant::now();
-    let mut detected = interfaces::Resolvers::default();
-    let mut last_mode = None;
+    let mut cached = Upstream::default();
+    let mut last_lines = Vec::new();
     loop {
         let mut lines = LINES.lock().unwrap();
         while lines.is_empty() {
@@ -602,7 +630,8 @@ pub(super) fn supervise() {
             fallback.clear();
             retry_at = Instant::now();
             prev = None;
-            last_mode = None;
+            last_lines.clear();
+            cached = Upstream::default();
             lines = CHANGE.wait(lines).unwrap();
         }
         let snapshot = lines.clone();
@@ -611,30 +640,29 @@ pub(super) fn supervise() {
             retry_at = Instant::now() + Duration::from_secs(30);
             drop(running.take());
         }
+        let event = DIRTY.swap(false, Ordering::AcqRel);
         let base = if Instant::now() < retry_at || !snapshot.iter().any(|l| l.dns.enhanced) {
+            scan_at = retry_at;
             Upstream::default()
         } else {
-            let mut upstream = primary();
-            let mode = snapshot
-                .iter()
-                .any(|l| l.dns.multi)
-                .then(|| use_egress(&snapshot));
-            if let Some(prefer) = mode {
-                if Instant::now() >= scan_at || mode != last_mode {
-                    detected = interfaces::Resolvers::discover(prefer);
-                    scan_at = Instant::now() + Duration::from_secs(5);
-                }
-                upstream.extra = detected.clone();
-                upstream.extra.exclude_managed(&snapshot);
-                if prefer {
+            if event || Instant::now() >= scan_at || !same(&last_lines, &snapshot) {
+                let mut upstream = primary();
+                if use_egress(&snapshot) {
+                    upstream.extra = interfaces::Resolvers::discover(true);
+                    upstream.extra.exclude_managed(&snapshot);
                     upstream
                         .extra
                         .follow_routes(&mut upstream.servers, upstream.index, &snapshot);
                 }
+                cached = upstream;
+                last_lines = snapshot.clone();
+                scan_at = Instant::now() + fake::FALLBACK;
             }
-            last_mode = mode;
-            upstream
+            cached.clone()
         };
+        if event {
+            publish_change();
+        }
         let desired = registration(&snapshot, &base).map(|cfg| (cfg, base));
         if desired != prev
             || desired.is_some()
@@ -684,7 +712,7 @@ pub(super) fn supervise() {
             line.status.store(state, Ordering::Release);
         }
         let lines = LINES.lock().unwrap();
-        if same(&snapshot, &lines) {
+        if same(&snapshot, &lines) && !DIRTY.load(Ordering::Acquire) {
             drop(CHANGE.wait_timeout(lines, Duration::from_secs(1)).unwrap());
         }
     }

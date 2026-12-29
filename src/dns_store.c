@@ -56,10 +56,11 @@ SCDynamicStoreRef rl_watch_network(void) {
         CFSTR("State:/Network/Global/DNS")
     };
     const void *patterns[] = {
-        CFSTR("State:/Network/Interface/(utun|tun|tap)[0-9]+/(IPv4|IPv6|Link)")
+        CFSTR("State:/Network/Interface/[^/]+/(IPv4|IPv6|Link)"),
+        CFSTR("State:/Network/Service/[^/]+/(DNS|IPv4)")
     };
     CFArrayRef exact = CFArrayCreate(NULL, keys, 3, &kCFTypeArrayCallBacks);
-    CFArrayRef regex = CFArrayCreate(NULL, patterns, 1, &kCFTypeArrayCallBacks);
+    CFArrayRef regex = CFArrayCreate(NULL, patterns, 2, &kCFTypeArrayCallBacks);
     Boolean ok = SCDynamicStoreSetNotificationKeys(store, exact, regex) &&
         SCDynamicStoreSetDispatchQueue(store, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
     CFRelease(exact);

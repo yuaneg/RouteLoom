@@ -78,19 +78,7 @@ struct PathWatch {
 }
 impl PathWatch {
     fn new(peer: Ip) -> Option<Self> {
-        let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_INET) };
-        let events = if fd >= 0 {
-            let s = unsafe { Sock::from_raw_fd(fd) };
-            if s.set_nonblocking(true).is_ok()
-                && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } >= 0
-            {
-                Some(s)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let events = network::route_socket().filter(|s| s.set_nonblocking(true).is_ok());
         let now = Instant::now();
         Some(Self {
             peer,
@@ -121,19 +109,7 @@ impl PathWatch {
             let mut b = [0u8; 2048];
             for _ in 0..128 {
                 match events.recv(&mut b) {
-                    Ok(n) if n >= 4 => {
-                        // Darwin rt_msghdr: skip GET queries and cloned host entries.
-                        match b[3] as i32 {
-                            libc::RTM_ADD | libc::RTM_DELETE | libc::RTM_CHANGE if n >= 12 => {
-                                let flags = i32::from_ne_bytes(b[8..12].try_into().unwrap());
-                                refresh |= flags & libc::RTF_WASCLONED == 0;
-                            }
-                            libc::RTM_NEWADDR | libc::RTM_DELADDR | libc::RTM_IFINFO => {
-                                refresh = true
-                            }
-                            _ => (),
-                        }
-                    }
+                    Ok(n) if n >= 4 => refresh |= network::route_change(&b[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     _ => {
                         refresh = true;

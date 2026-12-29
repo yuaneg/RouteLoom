@@ -568,3 +568,21 @@ fn fake_private_pool_cannot_steal_a_real_vpn_answer() -> Result<()> {
     assert_eq!(skip, Some(pool));
     Ok(())
 }
+
+#[test]
+fn only_external_answers_request_background_validation() {
+    let local = Mock::new(Reply::Ip(PUBLIC));
+    let proxy = Mock::new(Reply::Ip(PUBLIC));
+    let vpn = Mock::new(Reply::Ip([198, 18, 1, 2]));
+    let lines = vec![vpn.vpn("10.1.0.0/16", 1)];
+    let health = Arc::new(Health::default());
+    let now = Instant::now();
+    health.passive.lock().unwrap().finish(now);
+    via_proxy(&lines, &proxy, &local, &health).unwrap();
+    assert!(!health.passive.lock().unwrap().begin(Instant::now()));
+    *proxy.result.lock().unwrap() = Reply::Ip([198, 18, 1, 3]);
+    via_proxy(&lines, &proxy, &local, &health).unwrap();
+    assert!(health.passive.lock().unwrap().begin(Instant::now()));
+    assert!(health.pools.lock().unwrap().is_empty());
+    assert_eq!(local.count(), 0);
+}

@@ -5,6 +5,116 @@ use hickory_proto::rr::{Name, RecordType};
 
 pub(super) type Pools = Arc<Mutex<Vec<guard::Entry>>>;
 
+pub(super) const FALLBACK: Duration = Duration::from_secs(300);
+
+// Ordinary answers can request validation but never authorize route edits.
+// Keep at most one sample, no domain names, and cap rechecks on noisy DNS.
+#[derive(Default)]
+pub(super) struct Passive {
+    sample: Option<(u32, Ip, Instant)>,
+    pending: bool,
+    running: bool,
+    last: Option<Instant>,
+    last_hint: Option<Instant>,
+}
+impl Passive {
+    pub(super) fn observe(&mut self, iface: u32, ip: Ip, known: Option<PushedRoute>, now: Instant) {
+        if self.pending
+            || self.running
+            || known.is_some_and(|p| p.covers(ip))
+            || ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            return;
+        }
+        if matches!(ip.octets(), [198, 18 | 19, ..]) {
+            self.pending = true;
+            return;
+        }
+        if known.is_none() && !ip.is_private() {
+            return;
+        }
+        if let Some((i, old, t)) = self.sample {
+            if i == iface
+                && old != ip
+                && now.duration_since(t) < Duration::from_secs(15)
+                && ((old.is_private()
+                    && ip.is_private()
+                    && u32::from(old) >> 8 == u32::from(ip) >> 8)
+                    || (known.is_some() && !old.is_private() && !ip.is_private()))
+            {
+                self.pending = true;
+                self.sample = None;
+                return;
+            }
+        }
+        self.sample = Some((iface, ip, now));
+    }
+    pub(super) fn begin(&mut self, now: Instant) -> bool {
+        if self.running {
+            return false;
+        }
+        if let Some(last) = self.last {
+            let age = now.duration_since(last);
+            if age < FALLBACK {
+                if !self.pending
+                    || self
+                        .last_hint
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(30))
+                {
+                    return false;
+                }
+                self.last_hint = Some(now);
+            }
+        }
+        self.running = true;
+        self.pending = false;
+        self.sample = None;
+        true
+    }
+    pub(super) fn finish(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.running = false;
+    }
+}
+
+#[test]
+fn passive_hints_are_scoped_rate_limited_and_periodically_revalidated() -> Result<()> {
+    let mut p = Passive::default();
+    let now = Instant::now();
+    let at = |secs| now + Duration::from_secs(secs);
+    assert!(p.begin(now));
+    assert!(!p.begin(at(1)));
+    p.finish(now);
+    let addr = |i| Ip::new(10, 42, 5, i);
+    p.observe(7, addr(1), None, at(1));
+    p.observe(8, addr(2), None, at(2));
+    p.observe(8, addr(2), None, at(3));
+    assert!(!p.pending);
+    p.observe(8, addr(3), None, at(4));
+    assert!(p.begin(at(5)));
+    p.finish(at(6));
+    p.observe(8, Ip::new(198, 18, 0, 1), None, at(7));
+    assert!(!p.begin(at(8)));
+    assert!(p.begin(at(35)));
+    p.finish(at(36));
+    let pool = Some(PushedRoute::cidr("10.42.5.0/24")?);
+    p.observe(8, addr(4), pool, at(37));
+    assert!(!p.pending);
+    p.observe(8, Ip::new(1, 1, 1, 1), pool, at(71));
+    p.observe(8, Ip::new(8, 8, 8, 8), pool, at(72));
+    assert!(p.begin(at(72)));
+    p.finish(at(73));
+    assert!(!p.begin(at(372)));
+    assert!(p.begin(at(373)));
+    p.finish(at(374));
+    p.observe(7, Ip::new(198, 18, 0, 8), None, at(400));
+    assert!(p.begin(at(400)));
+    Ok(())
+}
+
 fn infer(samples: [Option<Ip>; 5]) -> Option<PushedRoute> {
     // Two independent nonexistent names plus at least two public names.
     // A captive portal returning the same IP for everything is not a pool.
@@ -172,10 +282,13 @@ fn probes_synthetic_dns_without_system_resolver() -> Result<()> {
 pub(crate) struct Watch {
     alive: Arc<AtomicBool>,
     exclusions: Arc<Mutex<Vec<PushedRoute>>>,
+    wake: std::sync::mpsc::SyncSender<()>,
+    force: Arc<AtomicBool>,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        let _ = self.wake.try_send(());
     }
 }
 
@@ -215,7 +328,10 @@ fn verified(
 
 impl Watch {
     pub(crate) fn start(enabled: bool, pushed: &[PushedRoute], dns: &Dns, ip: Ip, gw: Ip) -> Self {
+        let (wake, events) = std::sync::mpsc::sync_channel(1);
         let state = Self {
+            wake,
+            force: Arc::default(),
             alive: Arc::new(true.into()),
             exclusions: Arc::default(),
         };
@@ -224,6 +340,7 @@ impl Watch {
         }
         let alive = state.alive.clone();
         let output = state.exclusions.clone();
+        let force = state.force.clone();
         let mut reserved = dns.servers.clone();
         reserved.extend([ip, gw]);
         let pushed = pushed.to_vec();
@@ -249,13 +366,16 @@ impl Watch {
                         .extra
                         .egress
                         .filter(|ep| !reserved.contains(&ep.server));
-                    if previous.as_ref() != Some(&base) || Instant::now() >= next {
+                    if force.swap(false, Ordering::AcqRel)
+                        || previous.as_ref() != Some(&base)
+                        || Instant::now() >= next
+                    {
                         if previous.as_ref() != Some(&base) {
                             output.lock().unwrap().clear();
                         }
                         scan(&base, &alive, &pools);
                         previous = Some(base);
-                        next = Instant::now() + Duration::from_secs(60);
+                        next = Instant::now() + FALLBACK;
                     }
                     if let Ok(rows) = guard::paths() {
                         *output.lock().unwrap() =
@@ -264,11 +384,21 @@ impl Watch {
                     if let Some(ready) = initial.take() {
                         let _ = ready.send(());
                     }
-                    thread::sleep(Duration::from_secs(5));
+                    if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                        events.recv_timeout(next.saturating_duration_since(Instant::now()))
+                    {
+                        break;
+                    }
                 }
             });
         let _ = rx.recv_timeout(Duration::from_millis(850));
         state
+    }
+    pub(crate) fn notify(&self, force: bool) {
+        if force {
+            self.force.store(true, Ordering::Release);
+        }
+        let _ = self.wake.try_send(());
     }
     pub(crate) fn pools(&self) -> Vec<PushedRoute> {
         self.exclusions.lock().unwrap().clone()

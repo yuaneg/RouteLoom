@@ -249,6 +249,7 @@ fn bridge(
             }
         };
         let mut flags = *status;
+        watch.notify(false);
         let mut health = Status::Online;
         report(flags, health);
         let mut fds = [s.as_raw_fd(), tun.as_raw_fd(), lease.as_raw_fd()].map(|fd| libc::pollfd {
@@ -278,8 +279,14 @@ fn bridge(
                 use std::io::Read;
                 let mut status = [0];
                 (&*lease).read_exact(&mut status)?;
+                let delta = flags ^ status[0];
                 flags = status[0];
-                report(flags, health);
+                if delta & (NETWORK_CHANGED | POOL_CHANGED) != 0 {
+                    watch.notify(delta & POOL_CHANGED != 0);
+                }
+                if delta & !(NETWORK_CHANGED | POOL_CHANGED) != 0 {
+                    report(flags, health);
+                }
             }
             if fds[0].revents & 1 != 0 {
                 let n = from_vpn

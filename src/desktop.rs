@@ -58,6 +58,8 @@ const DNS_PENDING: u8 = 4;
 const DNS_FALLBACK: u8 = 8;
 const DNS_FAILED: u8 = 12;
 const DNS_MASK: u8 = 12;
+const NETWORK_CHANGED: u8 = 0x30;
+const POOL_CHANGED: u8 = 0x40;
 fn serve_one(mut s: UnixStream) -> Result<()> {
     use std::io::Read;
     let uid = peer(&s)?;
@@ -138,7 +140,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
             let flags = || {
                 let proxy_pending = lease.is_some() && PROXY_STATE.lock().unwrap().retry;
                 let dns_state = forward.as_ref().map_or(0, forward::Lease::status);
-                dns_state | if proxy_pending { PROXY_PENDING } else { 0 }
+                dns_state | forward::revision() | if proxy_pending { PROXY_PENDING } else { 0 }
             };
             let initial = flags();
             if s.write_all(&[READY | initial]).is_ok() {
