@@ -22,6 +22,10 @@ try {
     Copy-Item target/winui-bin $dist -Recurse
     Get-ChildItem $dist -Recurse -Filter '*.pdb' | Remove-Item
     Copy-Item -LiteralPath 'target/windows-build/Release/RouteLoomRoutes.exe','assets/RouteLoom.png','LICENSE','windows/README.md' -Destination $dist
+    if (!(Test-Path "$dist/Microsoft.UI.Xaml.dll")) { throw 'Missing self-contained WinUI runtime' }
+    if (Get-ChildItem $dist -Recurse -Include 'Qt6*.dll','routeloom_win.dll','qwindows.dll') {
+        throw 'Unexpected legacy dependency in Windows payload'
+    }
     # Include the app-local Visual C++ runtime for PCs without Visual Studio.
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

@@ -38,7 +38,12 @@ class Session {
   public:
     Profile profile;
     explicit Session(Profile p, DnsRelay *dns = nullptr) : relay(dns), profile(std::move(p)) {}
-    ~Session() { stop(); }
+    ~Session() { shutdown(); }
+    void shutdown() {
+        stop();
+        if (worker.joinable())
+            worker.join();
+    }
     Snapshot snapshot() const {
         std::lock_guard g(lock);
         return state;

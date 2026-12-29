@@ -1,4 +1,4 @@
-#include "Controls.h"
+#include "Profiles.h"
 #include "Editor.h"
 #include <future>
 #include "Updates.h"
@@ -9,28 +9,6 @@ static void show() {
     ShowWindow(panel, SW_RESTORE);
     SetForegroundWindow(panel);
 }
-struct ProfileCard {
-    Line session;
-    TextBlock status = label("", 13), stats = label("", 12);
-    ToggleSwitch toggle;
-    PasswordBox code;
-    StackPanel challenge = stack(8, true);
-    Button edit{nullptr}, retry{nullptr};
-    bool updating = false;
-    void refresh(const Snapshot &state) {
-        updating = true;
-        toggle.IsOn(state.active);
-        retry.Visibility(state.active ? Visibility::Visible : Visibility::Collapsed);
-        edit.IsEnabled(!state.active);
-        status.Text(wide(state.status + (state.online ? "   ·   " + state.address : "")));
-        stats.Visibility(state.online ? Visibility::Visible : Visibility::Collapsed);
-        if (state.online)
-            stats.Text(wide(elapsed(state.started) + "      ↓ " + traffic(state.received) + "      ↑ " +
-                            traffic(state.sent) + (state.smart ? "      智能 DNS" : "")));
-        challenge.Visibility(state.challenge ? Visibility::Visible : Visibility::Collapsed);
-        updating = false;
-    }
-};
 struct App : ApplicationT<App, IXamlMetadataProvider> {
     XamlTypeInfo::XamlControlsXamlMetaDataProvider metadata;
     IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const &name) {
@@ -38,8 +16,8 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     }
     IXamlType GetXamlType(hstring const &name) { return metadata.GetXamlType(name); }
     com_array<XmlnsDefinition> GetXmlnsDefinitions() { return metadata.GetXmlnsDefinitions(); }
-    Window window{nullptr};
     DnsRelay relay;
+    Window window{nullptr};
     vector<Line> lines;
     vector<std::shared_ptr<ProfileCard>> cards;
     StackPanel body{nullptr};
@@ -69,6 +47,10 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     }
     void toggle(Line line, bool on) {
         if (on) {
+            if (line == editing) {
+                notify("请先保存或取消当前编辑");
+                return;
+            }
             auto &p = line->profile;
             if (!p.certOnly && (p.user.empty() || (p.password.empty() && p.seed.empty()))) {
                 show();
@@ -142,10 +124,22 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         cards.push_back(c);
         c->session = line;
         auto info = stack(5);
-        info.Children().Append(label(line->profile.name, 17, true));
+        auto &p = line->profile;
+        auto name = label(p.name, 17, true);
+        name.MaxLines(1);
+        name.TextTrimming(TextTrimming::CharacterEllipsis);
+        info.Children().Append(name);
+        auto auth = label(p.certOnly ? "客户端证书" : p.dynamic ? "动态验证码 · TOTP" : "静态密码", 13);
+        auth.Opacity(.68);
+        info.Children().Append(auth);
         c->stats.Opacity(.7);
-        info.Children().Append(c->status);
-        info.Children().Append(c->stats);
+        auto identity = stack(12, true);
+        identity.Children().Append(profileIcon(p.certOnly  ? L"\uE73E"
+                                               : p.dynamic ? L"\uE823"
+                                                           : L"\uE72E",
+                                               p.dynamic));
+        identity.Children().Append(info);
+        info.MaxWidth(188);
         auto actions = stack(7, true);
         c->edit = button("编辑", [this, line] { edit(line); });
         c->retry = button("重连", [line] { line->reconnect(); });
@@ -160,7 +154,17 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             actions.Children().Append(b);
         actions.Children().Append(c->toggle);
         auto inner = stack(8);
-        inner.Children().Append(row(info, actions));
+        inner.Children().Append(row(identity, actions));
+        c->indicator.Width(8);
+        c->indicator.Height(8);
+        c->indicator.CornerRadius({4, 4, 4, 4});
+        c->indicator.VerticalAlignment(VerticalAlignment::Center);
+        auto state = stack(8, true);
+        state.Children().Append(c->indicator);
+        state.Children().Append(c->status);
+        c->status.MaxWidth(370);
+        inner.Children().Append(state);
+        inner.Children().Append(c->stats);
         c->code.PlaceholderText(L"二次验证码");
         c->code.Width(175);
         c->challenge.Children().Append(c->code);
@@ -184,13 +188,19 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         count.Opacity(.68);
         brand.Children().Append(count);
         all = button("全部连接", [this] { changeAll(!allOn()); }, true);
-        all.IsEnabled(!lines.empty());
-        body.Children().Append(row(brand, all));
-        body.Children().Append(row(label("我的线路", 16, true), button("＋  导入线路", [this] { edit(); })));
+        auto heading = stack(13, true);
+        heading.Children().Append(productIcon());
+        heading.Children().Append(brand);
+        all.Visibility(lines.empty() ? Visibility::Collapsed : Visibility::Visible);
+        body.Children().Append(row(heading, all));
+        if (!lines.empty())
+            body.Children().Append(
+                row(label("我的线路", 16, true), button("＋  导入线路", [this] { edit(); })));
         if (lines.empty()) {
             auto empty = stack(12);
             empty.Padding({8, 30, 8, 30});
             empty.HorizontalAlignment(HorizontalAlignment::Center);
+            empty.Children().Append(profileIcon(L"\uE774"));
             empty.Children().Append(label("导入 OpenVPN 配置，添加第一条线路", 15));
             auto start = button("选择 .ovpn 文件", [this] { edit(); }, true);
             start.HorizontalAlignment(HorizontalAlignment::Center);
@@ -321,6 +331,9 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                 if (s.challenge && !IsWindowVisible(panel))
                     show();
             }
+            if (!count && !editing &&
+                std::any_of(lines.begin(), lines.end(), [](auto &l) { return l->snapshot().challenge; }))
+                home();
             if (!smoke && lastRules != rules) {
                 applyBypass(rules);
                 lastRules = rules;
@@ -328,7 +341,9 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             for (auto &c : cards)
                 c->refresh(c->session->snapshot());
             if (count) {
-                count.Text(wide("已连接 " + to_string(n) + " / " + to_string(lines.size()) + " 条线路"));
+                count.Text(wide(lines.empty() ? "OpenVPN"
+                                              : "已连接 " + to_string(n) + " / " + to_string(lines.size()) +
+                                                    " 条线路"));
                 all.Content(box_value(hstring(allOn() ? L"全部断开" : L"全部连接")));
             }
             if (versionQuery.valid() && versionQuery.wait_for(0s) == std::future_status::ready) {
@@ -400,6 +415,8 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         timer.Stop();
         for (auto &l : lines)
             l->stop();
+        for (auto &line : lines)
+            line->shutdown();
         cards.clear();
         lines.clear();
         if (!smoke) {
@@ -410,6 +427,17 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     }
     static LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
         auto app = reinterpret_cast<App *>(ref);
+        if (msg == WM_GETMINMAXINFO) {
+            auto result = DefSubclassProc(hwnd, msg, w, l);
+            auto limits = reinterpret_cast<MINMAXINFO *>(l);
+            limits->ptMinTrackSize = {MulDiv(500, GetDpiForWindow(hwnd), 96),
+                                      MulDiv(350, GetDpiForWindow(hwnd), 96)};
+            return result;
+        }
+        if (msg == WM_CLOSE && !app->quitting && !app->trayAdded && !app->smoke) {
+            app->quit();
+            return 0;
+        }
         if (msg == WM_CLOSE && !app->quitting && app->trayAdded) {
             ShowWindow(hwnd, SW_HIDE);
             return 0;
