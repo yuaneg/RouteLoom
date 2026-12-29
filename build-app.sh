@@ -22,7 +22,7 @@ output="$bundle"
 bundle="$stage/$name.app"
 app="$bundle/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" target/App.iconset
-swift desktop/Icon.swift
+swift macos/desktop/Icon.swift
 iconutil -c icns target/App.iconset -o "$app/Resources/App.icns"
 python3 packaging/app_name.py --render "$app"
 if [[ -n "${RELEASE_VERSION:-}" ]]; then
@@ -36,7 +36,7 @@ mkdir -p "$app/Resources/Licenses"
 cp target/engine/licenses/* "$app/Resources/Licenses/"
 cp LICENSE "$app/Resources/Licenses/RouteLoom.txt"
 for cpu in arm64 x86_64; do
-  swiftc -target "${cpu}-apple-macos13.0" -parse-as-library -O desktop/App.swift desktop/NetworkStatus.swift desktop/Updates.swift desktop/Profiles.swift desktop/Importer.swift desktop/Cleanup.swift desktop/Editor.swift desktop/Settings.swift -o "$stage/ui-$cpu"
+  swiftc -target "${cpu}-apple-macos13.0" -parse-as-library -O macos/desktop/App.swift macos/desktop/NetworkStatus.swift macos/desktop/Updates.swift macos/desktop/Profiles.swift macos/desktop/Importer.swift macos/desktop/Cleanup.swift macos/desktop/Editor.swift macos/desktop/Settings.swift -o "$stage/ui-$cpu"
 done
 lipo -create "$stage"/ui-{arm64,x86_64} -output "$app/MacOS/$ui"
 codesign --force --deep --sign - "$bundle"

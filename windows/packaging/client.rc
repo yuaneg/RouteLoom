@@ -1,0 +1,25 @@
+#include <windows.h>
+
+1 ICON "RouteLoom.ico"
+1 VERSIONINFO
+FILEVERSION 2,0,22,6
+PRODUCTVERSION 2,0,22,6
+FILETYPE VFT_APP
+FILEOS VOS_NT_WINDOWS32
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "RouteLoom for Windows 11\0"
+            VALUE "FileVersion", "2.0.22.6\0"
+            VALUE "OriginalFilename", "RouteLoom.exe\0"
+            VALUE "ProductName", "RouteLoom\0"
+            VALUE "ProductVersion", "2.0.22\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
