@@ -291,7 +291,11 @@ void DnsRelay::serve(std::stop_token stop, bool stream) {
             if (!ready(listener, 150))
                 continue;
             if (stream) {
-                Socket client(accept(listener, nullptr, nullptr));
+                sockaddr_in addr{};
+                int size = sizeof addr;
+                Socket client(accept(listener, (sockaddr *)&addr, &size));
+                if (client.fd == INVALID_SOCKET || ntohl(addr.sin_addr.s_addr) != INADDR_LOOPBACK)
+                    continue;
                 u_long mode = 0;
                 ioctlsocket(client, FIONBIO, &mode);
                 client.timeout(1500);
@@ -314,46 +318,85 @@ void DnsRelay::serve(std::stop_token stop, bool stream) {
         } catch (const std::exception &) { /* Malformed datagrams do not receive a reply. */
         }
 }
+static Prefix detectPool(const DnsLine &line, std::stop_token stop) {
+    auto query = [&](string name) -> Ip {
+        if (stop.stop_requested())
+            return 0;
+        string q(12, 0);
+        q.replace(0, 2, randomId().substr(0, 2));
+        q[2] = 1;
+        q[5] = 1;
+        for (auto &label : split(name, '.')) {
+            q += char(label.size());
+            q += label;
+        }
+        q.append("\0\0\1\0\1", 5);
+        auto answer = exchangeDns(line, q, false);
+        return answer.packet.ips.size() == 1 ? answer.packet.ips[0] : 0;
+    };
+    auto a = query(randomId() + ".invalid");
+    if (!a)
+        return {};
+    auto b = query(randomId() + ".invalid");
+    if (!b || b == a)
+        return {};
+    Prefix pool{};
+    if ((a >> 17) == 0x6309)
+        pool = {0xc6120000, 15};
+    else if (parseRoute("route " + ipText(a)))
+        pool = {a & 0xffffff00u, 24};
+    if (!pool.contains(b))
+        return {};
+    std::set<Ip> ips{a, b};
+    for (auto domain : {"www.baidu.com", "www.qq.com", "www.jd.com"}) {
+        auto ip = query(domain);
+        if (pool.contains(ip))
+            ips.insert(ip);
+        if (ips.size() >= 4)
+            return pool;
+    }
+    return {};
+}
 void DnsRelay::refresh(std::stop_token stop) {
+    uint64_t nextProbe = 0;
     while (!stop.stop_requested()) {
-        auto sources = systemResolvers();
-        for (auto &line : sources)
-            if (line.tunnel) {
-                std::set<Ip> ips;
-                for (int i = 0; i < 4 && !stop.stop_requested(); i++) {
-                    auto label = randomId();
-                    string q(12, 0);
-                    q[0] = char(i);
-                    q[2] = 1;
-                    q[5] = 1;
-                    q += char(label.size());
-                    q += label;
-                    q += string("\007invalid\000\000\001\000\001", 13);
-                    auto answer = exchangeDns(line, q, false);
-                    if (answer.packet.ips.empty())
-                        break;
-                    ips.insert(answer.packet.ips[0]);
-                }
-                if (ips.size() == 4) {
-                    Ip ip = *ips.begin();
-                    Prefix pool = (ip >> 17 == 0x6309) ? Prefix{0xc6120000, 15} : Prefix{ip & 0xffffff00, 24};
-                    if (pool.contains(*ips.rbegin()))
-                        line.synthetic = pool;
+        try {
+            auto sources = systemResolvers();
+            auto same = [](auto &l, auto &r) {
+                return l.id == r.id && l.local == r.local && l.servers == r.servers && l.tunnel == r.tunnel;
+            };
+            {
+                std::lock_guard g(lock);
+                if (!std::equal(base.begin(), base.end(), sources.begin(), sources.end(), same)) {
+                    base = sources;
+                    preferences.clear();
+                    ++revision;
+                    nextProbe = 0;
                 }
             }
-        {
-            std::lock_guard g(lock);
-            base = std::move(sources);
-            preferences.clear();
-            ++revision;
+            if (!sources.empty() && sources.front().tunnel && GetTickCount64() >= nextProbe) {
+                auto pool = detectPool(sources.front(), stop);
+                nextProbe = GetTickCount64() + 300000;
+                std::lock_guard g(lock);
+                if (!(base.front().synthetic == pool)) {
+                    base.front().synthetic = pool;
+                    preferences.clear();
+                    ++revision;
+                }
+            }
+        } catch (std::exception const &) { /* Retry discovery after the network settles. */
         }
-        for (int i = 0; i < 150 && !stop.stop_requested(); i++)
+        for (int i = 0; i < 50 && !stop.stop_requested(); i++)
             Sleep(100);
     }
 }
 bool DnsRelay::join(DnsLine line) {
+    std::lock_guard lifetime(lifecycle);
     std::lock_guard g(lock);
     if (workers.empty()) {
+        base = systemResolvers();
+        if (base.empty())
+            return false;
         auto addr = endpoint(INADDR_LOOPBACK, 53);
         auto open = [&](Socket &s, int type) {
             Socket fresh(socket(AF_INET, type, 0));
@@ -371,7 +414,7 @@ bool DnsRelay::join(DnsLine line) {
             tcp.fd = INVALID_SOCKET;
             return false;
         }
-        base = systemResolvers();
+
         for (int i = 0; i < 10; i++)
             workers.emplace_back([this, i](std::stop_token t) { serve(t, i < 2); });
         workers.emplace_back([this](std::stop_token t) { refresh(t); });
@@ -388,14 +431,25 @@ void DnsRelay::update(DnsLine line) {
     ++revision;
 }
 void DnsRelay::leave(const string &id) {
-    std::lock_guard g(lock);
-    lines.erase(id);
-    targets.erase(id);
-    preferences.clear();
-    ++revision;
+    std::lock_guard lifetime(lifecycle);
+    {
+        std::lock_guard g(lock);
+        if (!lines.erase(id))
+            return;
+        targets.erase(id);
+        preferences.clear();
+        ++revision;
+        if (!lines.empty())
+            return;
+    }
+    shutdownRelay();
 }
-DnsRelay::~DnsRelay() {
+void DnsRelay::shutdownRelay() {
     for (auto &w : workers)
         w.request_stop();
     workers.clear();
+    for (auto *s : {&udp, &tcp})
+        if (s->fd != INVALID_SOCKET)
+            closesocket(std::exchange(s->fd, INVALID_SOCKET));
 }
+DnsRelay::~DnsRelay() { shutdownRelay(); }

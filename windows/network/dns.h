@@ -22,7 +22,8 @@ struct Packet {
 };
 Packet inspect(const string &bytes, const string &request = {});
 class DnsRelay {
-    std::mutex lock;
+    std::mutex lock, lifecycle;
+    void shutdownRelay();
     std::map<string, DnsLine> lines;
     DnsSources base;
     std::map<string, std::pair<string, uint64_t>> preferences;

@@ -48,7 +48,7 @@ DnsSources systemResolvers() {
         for (auto p = item->FirstUnicastAddress; p; p = p->Next) {
             auto ip = ipv4(p->Address);
             if (ip && (ip >> 24) != 127 && p->DadState == IpDadStatePreferred) {
-                source.local = Ip(Ip(ip));
+                source.local = ip;
                 break;
             }
         }

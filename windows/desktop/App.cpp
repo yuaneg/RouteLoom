@@ -111,7 +111,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         body.Children().Append(card(editor->form));
         auto controls = stack(8, true);
         auto save = [this, editor, line](bool connect) {
-            require(!line || !line->snapshot().active, "请先断开连接");
+            ::require(!line || !line->snapshot().active, "请先断开连接");
             auto saved = editor->save();
             auto item = line;
             if (item)
@@ -221,9 +221,18 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                               if (lookup.valid())
                                   return;
                               auto target = lower(trim(text(host.Text())));
-                              require(validDomain(target), "请输入有效域名或 IPv4 地址");
+                              ::require(validDomain(target), "请输入有效域名或 IPv4 地址");
                               auto owner = relay.owner(target);
-                              auto current = lines;
+                              struct RouteInfo {
+                                  string id, name;
+                                  int index;
+                              };
+                              vector<RouteInfo> current;
+                              for (auto &line : lines) {
+                                  auto state = line->snapshot();
+                                  current.push_back({line->profile.id, line->profile.name,
+                                                     state.online ? state.network.index : 0});
+                              }
                               output.Text(L"正在查询…");
                               lookup = std::async(std::launch::async, [target, owner, current] {
                                   addrinfo hints{}, *addresses = nullptr;
@@ -233,16 +242,16 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                                       return string("无法解析域名，请检查 DNS 和线路状态");
                                   string report = "DNS 分流    系统自动选择";
                                   for (auto &line : current)
-                                      if (line->profile.id == owner)
-                                          report = "DNS 分流    " + line->profile.name;
+                                      if (line.id == owner)
+                                          report = "DNS 分流    " + line.name;
                                   for (auto p = addresses; p; p = p->ai_next) {
                                       auto ip = ntohl(((sockaddr_in *)p->ai_addr)->sin_addr.s_addr);
                                       auto index = bestInterface(ip);
                                       string via = index ? "系统接口 " + to_string(index) : "无可用路由";
                                       for (auto &line : current) {
-                                          auto snap = line->snapshot();
-                                          if (index && snap.online && snap.network.index == index)
-                                              via = line->profile.name;
+
+                                          if (index && line.index == index)
+                                              via = line.name;
                                       }
                                       report += "\n" + ipText(ip) + "    →    " + via;
                                   }
@@ -269,7 +278,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             auto buttons = stack(6, true);
             buttons.Children().Append(button("编辑", [this, l] { edit(l); }));
             buttons.Children().Append(button("清除凭据", [this, l] {
-                require(!l->snapshot().active, "请先断开连接");
+                ::require(!l->snapshot().active, "请先断开连接");
                 if (!confirm("清除此线路保存的密码、TOTP 密钥和私钥密码？"))
                     return;
                 auto &p = l->profile;
@@ -287,7 +296,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         body.Children().Append(button("管理 Windows 服务", [] { openLink(L"services.msc"); }));
         body.Children().Append(button("添加并发线路网卡…", [] {
             if (confirm("仅当多条线路同时连接时网卡不足才需要添加。是否授权创建一块 DCO 网卡？"))
-                require(addAdapter(), "无法启动网卡工具");
+                ::require(addAdapter(), "无法启动网卡工具");
         }));
         body.Children().Append(label("RouteLoom  " + string(ROUTELOOM_VERSION), 17, true));
         body.Children().Append(button("检查更新", [] { openLink(homepage); }));

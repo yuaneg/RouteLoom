@@ -408,11 +408,14 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                           !bind(s, (sockaddr *)&addr, sizeof addr) &&
                           dial(s, endpoint(ip, std::stoi(v[1])), 2000);
                 failures = ok ? 0 : failures + 1;
-                require(failures < 3, "内网检测连续失败");
+                if (failures >= 3)
+                    status("已连接，内网服务检测异常");
+                else if (ok && has(snapshot().status, "服务检测"))
+                    status("已连接");
             }
         }
         if (p.repair && dns.index && now >= monitor) {
-            monitor = now + 5000;
+            monitor = now + 2000;
             auto table = routeTable(dns.local);
             auto plan = repairs(dns.routes, table, peer);
             auto pools = smart ? relay->pools() : vector<Prefix>{};
