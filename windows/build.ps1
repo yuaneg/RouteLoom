@@ -7,24 +7,21 @@ function Invoke-BuildTool([string]$Tool, [string[]]$Arguments) {
 try {
     $version = if ($env:RELEASE_VERSION) { $env:RELEASE_VERSION } else { (Get-Content VERSION -Raw).Trim() }
     if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid version $version" }
-    Invoke-BuildTool cargo @('test','--locked','-p','routeloom-core','-p','routeloom-win')
-    Invoke-BuildTool cargo @('build','--release','--locked','-p','routeloom-win')
-    Invoke-BuildTool cmake @('-S','windows','-B','target/windows-build','-G','Visual Studio 17 2022','-A','x64',
-        "-DCORE_DIR=$PWD/target/release")
-    Invoke-BuildTool cmake @('--build','target/windows-build','--config','Release','--parallel')
-    Invoke-BuildTool ctest @('--test-dir','target/windows-build','-C','Release','--output-on-failure')
-    $dist = "$PWD/target/windows-dist"
-    if (Test-Path $dist) { Remove-Item -LiteralPath $dist -Force -Recurse }
-    New-Item -ItemType Directory -Path $dist | Out-Null
-    $payload = @('target/windows-build/Release/RouteLoom.exe', 'target/windows-build/Release/RouteLoomRoutes.exe',
-                 'target/release/routeloom_win.dll',
-                 'assets/RouteLoom.png', 'LICENSE', 'windows/README.md')
-    Copy-Item -LiteralPath $payload -Destination $dist
-    Copy-Item windows/packaging/licenses $dist -Recurse
-    Invoke-BuildTool windeployqt @('--release','--no-translations','--no-compiler-runtime',"$dist/RouteLoom.exe")
-    if (Get-ChildItem $dist -Filter 'libgcc*.dll') {
-        throw 'Unexpected MinGW runtime in MSVC package. Check the Qt kit and PATH.'
+    Invoke-BuildTool cmake @('-S','windows','-B','target/windows-build','-G','Visual Studio 17 2022','-A','x64')
+    cmake --build target/windows-build --config Release --parallel | Tee-Object target/native-build.log
+    if ($LASTEXITCODE) {
+        Get-Content target/native-build.log | Select-String 'error ' | Select-Object -First 10 | ForEach-Object { Write-Host "::error::$_" }
+        throw 'C++ build failed'
     }
+    Invoke-BuildTool ctest @('--test-dir','target/windows-build','-C','Release','--output-on-failure')
+    foreach ($folder in 'target/winui-bin','target/windows-dist') {
+        if (Test-Path $folder) { Remove-Item -LiteralPath $folder -Force -Recurse }
+    }
+    ./windows/desktop/build.ps1
+    $dist = "$PWD/target/windows-dist"
+    Copy-Item target/winui-bin $dist -Recurse
+    Get-ChildItem $dist -Recurse -Filter '*.pdb' | Remove-Item
+    Copy-Item -LiteralPath 'target/windows-build/Release/RouteLoomRoutes.exe','assets/RouteLoom.png','LICENSE','windows/README.md' -Destination $dist
     # Include the app-local Visual C++ runtime for PCs without Visual Studio.
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -34,7 +31,7 @@ try {
     Copy-Item "$($crt.FullName)\*.dll" $dist
     $process = Start-Process "$dist/RouteLoom.exe" -ArgumentList '--smoke-test' -PassThru
     if (!$process.WaitForExit(20000)) { $process.Kill(); throw 'Launch timed out' }
-    if ($process.ExitCode) { throw 'Launch failed' }
+    if ($process.ExitCode) { throw "Launch failed $($process.ExitCode)" }
     $msi = "$PWD/target/engine-win.msi"
     $url = 'https://build.openvpn.net/downloads/releases/OpenVPN-2.7.10-I001-amd64.msi'
     Invoke-WebRequest $url -OutFile $msi

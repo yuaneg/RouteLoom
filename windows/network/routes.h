@@ -1,34 +1,36 @@
 #pragma once
-#include <QtNetwork>
+#include "service/platform.h"
 
 struct Prefix {
-    quint32 base;
+    Ip base;
     int length;
     bool operator==(const Prefix &o) const { return base == o.base && length == o.length; }
-    bool contains(quint32 ip) const { return length > 0 && (ip >> (32-length)) == (base >> (32-length)); }
-    QByteArray directive() const;
+    bool contains(Ip ip) const { return length > 0 && (ip >> (32-length)) == (base >> (32-length)); }
+    string directive() const;
 };
 struct SystemRoute {
     Prefix prefix;
     bool own, local, otherVpn;
 };
-QList<Prefix> repairs(const QList<Prefix> &grants, const QList<SystemRoute> &table, quint32 peer);
-QList<SystemRoute> routeTable(const QHostAddress &local);
-int bestInterface(quint32 ip);
-int localInterface(const QHostAddress &address);
+vector<Prefix> repairs(const vector<Prefix> &grants, const vector<SystemRoute> &table, Ip peer);
+vector<SystemRoute> routeTable(const Ip &local);
+int bestInterface(Ip ip);
+int localInterface(const Ip &address);
 
-bool privateAddress(quint32 ip);
+bool privateAddress(Ip ip);
 // -1 if the interface or probe is unavailable, 0 on timeout, 1 on reply.
-int gatewayEcho(quint32 local, quint32 gateway, int index);
+int gatewayEcho(Ip local, Ip gateway, int index);
 
 struct GatewayHealth {
     int replies = 0, missed = 0;
-    qint64 lastReply = 0;
-    quint64 authenticated = 0;
-    void alive(qint64 now) { missed = 0; lastReply = now; }
-    void observe(int reply, qint64 now) {
-        if (reply > 0) { replies = qMin(2, replies + 1); alive(now); }
-        else if (!reply) missed = qMin(3,missed + 1);
+    int64_t lastReply = 0;
+    uint64_t authenticated = 0;
+    void alive(int64_t now) { missed = 0; lastReply = now; }
+    void observe(int reply, int64_t now) {
+        if (reply > 0) { replies = std::min(2, replies + 1); alive(now); }
+        else if (!reply) missed = std::min(3,missed + 1);
     }
-    bool lost(qint64 now) const { return replies >= 2 && missed >= 3 && now - lastReply >= 30000; }
+    bool lost(int64_t now) const { return replies >= 2 && missed >= 3 && now - lastReply >= 30000; }
 };
+
+std::optional<Prefix> parseRoute(const string&);

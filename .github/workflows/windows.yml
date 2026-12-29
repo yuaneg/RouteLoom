@@ -1,4 +1,4 @@
-name: Windows 11 x64 Qt
+name: Windows 11 x64 WinUI 3
 on:
   workflow_call:
   workflow_dispatch:
@@ -6,8 +6,6 @@ on:
     branches-ignore: [main]
     paths:
       - 'windows/**'
-      - 'core/**'
-      - 'Cargo.*'
       - 'VERSION'
       - '.github/workflows/windows.yml'
 permissions:
@@ -24,12 +22,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: ./windows/desktop/build.ps1
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          arch: win64_msvc2022_64
-          archives: qtbase
       - run: choco install nsis -y --no-progress
       - name: Build and verify Windows installer
         shell: pwsh

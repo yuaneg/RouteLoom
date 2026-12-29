@@ -1,196 +1,120 @@
 #include "profile.h"
-#include "network/dns.h"
-#include <QHostAddress>
+#include <bcrypt.h>
+#include <shlobj.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
+using namespace winrt::Windows::Data::Json;
 
-namespace {
-QString profileDir() {
-    return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/profiles";
+fs::path storage(){
+ PWSTR root=nullptr;require(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&root)),"无法获取数据目录");
+ fs::path dir(root);CoTaskMemFree(root);
+ for(auto name:{"RouteLoom","RouteLoom","profiles"}){
+ dir/=name;fs::create_directory(dir);require(!(GetFileAttributesW(dir.c_str())&FILE_ATTRIBUTE_REPARSE_POINT),"配置目录不能是链接");}
+ return dir;
 }
-bool safeId(const QString &id) {
-    static const QRegularExpression pattern(R"(^[a-f0-9]{32}\z)");
-    return pattern.match(id).hasMatch();
+void storeFile(const fs::path& dest,const string& bytes){
+ HANDLE file=CreateFileW(dest.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+ require(file!=INVALID_HANDLE_VALUE,"无法创建配置副本");
+ DWORD n=0;bool ok=WriteFile(file,bytes.data(),DWORD(bytes.size()),&n,nullptr)&&n==bytes.size()&&FlushFileBuffers(file);
+ CloseHandle(file);if(!ok){DeleteFileW(dest.c_str());throw std::runtime_error("配置写入失败");}
 }
-bool managedFile(const QString &id, const QString &path) {
-    // Also recognize copies from earlier releases. A settings entry must
-    // never give deletion rights to the original imported configuration.
-    const QFileInfo dir(profileDir());
-    if (!safeId(id) || dir.isSymLink() || dir.isJunction() || QFileInfo(path).path() != profileDir())
-        return false;
-    return QRegularExpression("^" + id + R"((?:-[a-zA-Z0-9]{6})?\.ovpn\z)")
-        .match(QFileInfo(path).fileName()).hasMatch();
+static bool managed(const Profile& p){
+return !p.file.empty()&&p.file.parent_path()==storage()&&std::regex_match(text(p.file.filename().wstring()),std::regex(p.id+"(-[a-zA-Z0-9]{6})?\\.ovpn"))&&!(GetFileAttributesW(p.file.c_str())&FILE_ATTRIBUTE_REPARSE_POINT);
 }
+wstring Profile::key()const{
+require(std::regex_match(id,std::regex("[a-f0-9]{32}")),"线路标识无效");return settings+L"\\profiles\\"+wide(id);}
+static const std::map<wstring,string Profile::*> fields={
+{L"name",&Profile::name},{L"user",&Profile::user},{L"dns",&Profile::dns},{L"domains",&Profile::domains},{L"probe",&Profile::probe},{L"bypassDomains",&Profile::bypassDomains}};
+static const std::map<wstring,bool Profile::*> flags={
+{L"bypass",&Profile::bypass},{L"dynamic",&Profile::dynamic},{L"certOnly",&Profile::certOnly},{L"automatic",&Profile::automatic},{L"repair",&Profile::repair}};
+void Profile::save(string replacement){
+ auto path=key();validate();string encrypted;
+ if(remember){JsonArray arr;for(auto* s:{&password,&seed,&keyPassword})arr.Append(JsonValue::CreateStringValue(wide(*s)));
+ encrypted=protect(text(arr.Stringify()),true);require(!encrypted.empty(),"无法加密凭据");}
+ fs::path next=file;
+ if(!replacement.empty()){next=storage()/(id+"-"+randomId().substr(0,6)+".ovpn");storeFile(next,replacement);}
+ else require(managed(*this),"配置副本无效");
+ try{
+ for(auto& [k,m]:fields)writeKey(path,k,this->*m);
+ for(auto& [k,m]:flags)writeKey(path,k,this->*m?"true":"false");
+ if(remember)writeKey(path,L"vault",encrypted,REG_BINARY);else eraseKey(path,L"vault");
+ writeKey(path,L"file",text(next.wstring()));
+ }catch(...){if(next!=file)DeleteFileW(next.c_str());throw;}
+ if(next!=file&&managed(*this))DeleteFileW(file.c_str());file=next;
 }
-
-bool Profile::save(const QByteArray &replacement) {
-    if (!safeId(id)) return false;
-    QByteArray vault;
-    if (remember) {
-        auto data = QJsonDocument(QJsonArray{password, seed, keyPassword}).toJson(QJsonDocument::Compact);
-        vault = protect(data, true);
-        data.fill('\0');
-        if (vault.isEmpty()) return false;
-    }
-    // Keep the previous copy intact until both the new copy and its
-    // settings have been written. A cancelled dialog creates no files.
-    QTemporaryFile copy(profileDir() + "/" + id + "-XXXXXX.ovpn");
-    QString selected = file;
-    if (!replacement.isNull()) {
-        if (replacement.isEmpty() || !QDir().mkpath(profileDir()) || QFileInfo(profileDir()).isSymLink()
-            || QFileInfo(profileDir()).isJunction() || !copy.open()
-            || copy.write(replacement) != replacement.size() || !copy.flush()) return false;
-        selected = copy.fileName();
-        copy.close();
-    }
-    if (!managedFile(id, selected)) return false;
-    QSettings s;
-    s.beginGroup("profiles/" + id);
-    QVariantMap previous;
-    for (const auto &key : s.childKeys()) previous.insert(key, s.value(key));
-    if (s.status() != QSettings::NoError) return false;
-    s.setValue("name", name);
-    s.setValue("file", selected);
-    s.setValue("user", user);
-    s.setValue("dns", dns);
-    s.setValue("domains", domains);
-    s.setValue("probe", probe);
-    s.setValue("dynamic", dynamic);
-    s.setValue("certOnly", certOnly);
-    s.setValue("bypass", bypass);
-    s.setValue("bypassDomains", bypassDomains);
-    s.setValue("automatic", automatic);
-    s.setValue("repair", repair);
-    if (remember) s.setValue("vault", vault);
-    else s.remove("vault");
-    s.sync();
-    if (s.status() != QSettings::NoError) {
-        for (const auto &key : s.childKeys()) if (!previous.contains(key)) s.remove(key);
-        for (auto it = previous.cbegin(); it != previous.cend(); ++it) s.setValue(it.key(), it.value());
-        s.sync();
-        return false;
-    }
-    if (selected != file) {
-        copy.setAutoRemove(false);
-        if (managedFile(id, file)) QFile::remove(file);
-        file = selected;
-    }
-    return true;
+void Profile::remove()const{
+ auto path=key();if(managed(*this))require(DeleteFileW(file.c_str()),"无法删除配置副本");
+ require(!RegDeleteTreeW(HKEY_CURRENT_USER,path.c_str()),"无法移除线路");
 }
-
-bool Profile::remove() const {
-    if (!safeId(id)) return false;
-    if (managedFile(id, file) && QFile::exists(file) && !QFile::remove(file)) return false;
-    QSettings s;
-    s.remove("profiles/" + id);
-    s.sync();
-    return s.status() == QSettings::NoError;
+vector<Profile> Profile::load(){
+ vector<Profile> result;HKEY h=nullptr;
+ if(RegOpenKeyExW(HKEY_CURRENT_USER,(settings+L"\\profiles").c_str(),0,KEY_READ,&h))return {};
+ wchar_t name[256];
+ for(DWORD i=0;!RegEnumKeyW(h,i,name,256);i++){
+ Profile p;p.id=text(name);if(!std::regex_match(p.id,std::regex("[a-f0-9]{32}")))continue;
+ auto path=p.key();p.file=wide(readKey(path,L"file"));
+ for(auto& [k,m]:fields)p.*m=readKey(path,k);
+ for(auto& [k,m]:flags){auto v=readKey(path,k,p.*m?"true":"false");p.*m=v=="true"||v=="1";}
+ auto data=readKey(path,L"vault");
+ // Earlier builds stored binary registry values with a ByteArray marker.
+ if(data.starts_with("@ByteArray(")&&data.ends_with(')'))data=data.substr(11,data.size()-12);
+ auto plain=protect(data,false);
+ if(!plain.empty())try{auto a=JsonArray::Parse(wide(plain));if(a.Size()==3){
+ p.password=text(a.GetStringAt(0));p.seed=text(a.GetStringAt(1));p.keyPassword=text(a.GetStringAt(2));p.remember=true;}}catch(...){}
+ result.push_back(std::move(p));}
+ RegCloseKey(h);return result;
 }
-
-Profile Profile::load(const QString &id) {
-    QSettings s;
-    s.beginGroup("profiles/" + id);
-    Profile p;
-    p.id = id;
-    p.name = s.value("name").toString();
-    p.file = s.value("file").toString();
-    p.user = s.value("user").toString();
-    p.dns = s.value("dns").toString();
-    p.domains = s.value("domains").toString();
-    p.probe = s.value("probe").toString();
-    p.dynamic = s.value("dynamic").toBool();
-    p.certOnly = s.value("certOnly").toBool();
-    p.bypass = s.value("bypass", true).toBool();
-    p.bypassDomains = s.value("bypassDomains").toString();
-    p.automatic = s.value("automatic", true).toBool();
-    p.repair = s.value("repair", true).toBool();
-    auto data = QJsonDocument::fromJson(protect(s.value("vault").toByteArray(), false)).array();
-    if (data.size() == 3) {
-        p.password = data.at(0).toString();
-        p.seed = data.at(1).toString();
-        p.keyPassword = data.at(2).toString();
-        p.remember = true;
-    }
-    return p;
+string otp(string seed,uint64_t step){
+ string key;unsigned acc=0,bits=0;
+ while(seed.ends_with('='))seed.pop_back();
+ for(auto c:lower(seed)){auto v=std::string_view("abcdefghijklmnopqrstuvwxyz234567").find(c);require(v<32,"TOTP 密钥格式错误");
+ acc=(acc<<5)|unsigned(v);bits+=5;if(bits>=8){bits-=8;key+=char(acc>>bits);}}
+ require(!key.empty(),"TOTP 密钥为空");
+ UCHAR hash[20];auto be=_byteswap_uint64(step);
+ auto status=BCryptHash(BCRYPT_HMAC_SHA1_ALG_HANDLE,(PUCHAR)key.data(),ULONG(key.size()),(PUCHAR)&be,8,hash,20);
+ SecureZeroMemory(key.data(),key.size());require(!status,"无法生成动态口令");
+ uint32_t n;memcpy(&n,hash+(hash[19]&15),4);return to_string(1000000+(ntohl(n)&0x7fffffff)%1000000).substr(1);}
+string quoteField(string s){
+ string out="\"";for(char c:s){if(c=='\\'||c=='"')out+='\\';out+=c;}return out+'"';}
+bool validDomain(const string& domain){
+ if(domain.empty()||domain.size()>253||domain.ends_with('.'))return false;
+ static const std::regex label("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
+ for(auto& part:split(domain,'.'))if(!std::regex_match(part,label))return false;return true;}
+Strings domainsOf(string value){
+ for(auto& c:value)if(c==','||c=='\t'||c=='\n')c=' ';
+ Strings out;for(auto d:split(lower(value))){if(d.ends_with('.'))d.pop_back();require(validDomain(d),"专用域名格式错误");if(std::find(out.begin(),out.end(),d)==out.end())out.push_back(d);}
+ require(out.size()<=16,"最多设置 16 个域名");return out;}
+void Profile::validate()const{
+ for(auto& s:{user,password,keyPassword,seed})require(s.size()<=240&&s.find_first_of("\r\n\0",0,3)==string::npos,"凭据过长或含无效字符");
+ if(!seed.empty())otp(seed,0);
+ if(dynamic)require(!seed.empty(),"请输入 TOTP 密钥");
+ if(!dns.empty())require(parseRoute("route "+dns)&&ipv4(dns)&&!domainsOf(domains).empty(),"请填写分流 DNS IPv4 地址和域名");
+ domainsOf(domains);
+ if(bypass)for(auto d:split(lower(bypassDomains),',')){d=trim(d);require(validDomain(d.starts_with("*.")?d.substr(2):d),"代理绕过域名格式错误");}
+ if(!probe.empty()){auto pair=split(probe,':');require(pair.size()==2&&privateAddress(ipv4(pair[0]))&&std::regex_match(pair[1],std::regex("[0-9]{1,5}"))&&std::stoi(pair[1])>0&&std::stoi(pair[1])<=65535,"请输入内网 IPv4:端口");}
 }
-
-QByteArray quoteField(QByteArray text) {
-    return '"' + text.replace("\\", "\\\\").replace("\"", "\\\"") + '"';
-}
-
-QString credentialsError(const Profile &p) {
-    for (auto &s : {p.user, p.password, p.keyPassword, p.seed}) {
-        if (s.toUtf8().size() > 240 || s.contains('\n') || s.contains('\r') || s.contains(QChar(0)))
-            return "凭据过长或含有无效字符";
-    }
-    if (!p.seed.isEmpty() && next_code(p.seed.toUtf8(), 0, -1) < 0) return "TOTP 密钥格式错误";
-    if (p.bypass && !p.bypassDomains.isEmpty()) {
-        for (auto d : p.bypassDomains.split(',',Qt::SkipEmptyParts)) {
-            if (!QRegularExpression(R"(^(?:\*\.)?[A-Za-z0-9][A-Za-z0-9.-]*$)").match(d.trimmed()).hasMatch())
-                return "代理绕过域名格式错误";
-        }
-    }
-    if (!p.probe.isEmpty()) {
-        auto parts = p.probe.split(':');
-        if (parts.size() != 2 || !privateAddress(QHostAddress(parts[0]).toIPv4Address())
-            || !parts[1].toUShort()) return "内网服务检测需要私有 IPv4 地址和有效端口";
-    }
-    return {};
-}
-
-// Resolve only real, adjacent certificate/key files; never follow a profile
-// to an absolute path, network share, symlink or external credentials file.
-static QByteArray attachment(const QString &source, QByteArray key, QByteArray line, QString &error) {
-    static const QRegularExpression syntax(R"rx(^\S+\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:\s+([01]))?(?:\s+[#;].*)?$)rx");
-    const auto m = syntax.match(QString::fromUtf8(line));
-    const auto name = m.captured(1) + m.captured(2) + m.captured(3);
-    error = "请使用配置目录内的有效证书或密钥：" + QString::fromLatin1(key);
-    if (!m.hasMatch() || name.contains(':') || name.startsWith('/') || name.startsWith('\\')
-        || (!m.captured(4).isEmpty() && key != "tls-auth")) return {};
-    auto dir = QFileInfo(source).canonicalPath();
-    auto info = QFileInfo(QDir(dir), name);
-    if (!info.isFile() || info.isSymLink() || !info.canonicalFilePath().startsWith(dir + '/')
-        || info.size() > 4194304) return {};
-    QFile f(info.canonicalFilePath());
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    auto bytes = f.read(4194305);
-    if (bytes.isEmpty() || bytes.size() > 4194304) return {};
-    if (key == "pkcs12") {
-        if (bytes[0] != 0x30 || !QStringList{"p12","pfx"}.contains(info.suffix().toLower())) return {};
-        auto encoded = bytes.toBase64();
-        bytes.clear();
-        for (int i = 0; i < encoded.size(); i += 64) bytes += encoded.mid(i,64) + '\n';
-    } else {
-        if (bytes.contains('<') || bytes.contains('\0')) return {};
-        if (key == "key") {
-            if (!bytes.contains("PRIVATE KEY-----")) return {};
-        } else if (key.startsWith("tls-")) {
-            if (!bytes.contains("-----BEGIN OpenVPN ")) return {};
-        } else if (!bytes.contains("-----BEGIN CERTIFICATE-----")) return {};
-    }
-    error.clear();
-    QByteArray result = "<" + key + ">\n" + bytes.trimmed() + "\n</" + key + ">\n";
-    if (!m.captured(4).isEmpty()) result += "key-direction " + m.captured(4).toLatin1() + "\n";
-    return result;
-}
-
-// Only accept self-contained client profiles at runtime. Never inherit commands, external
-// credentials, management sockets or includes from an imported configuration.
-QByteArray Profile::config(QString &error, bool importing, QByteArray raw) const {
-    error.clear();
-    if (raw.isNull()) {
-        QFile f(file);
-        if (!f.open(QIODevice::ReadOnly) || f.size() > 16*1024*1024) {
-            error = "无法读取配置，或文件超过 16 MB"; return {};
-        }
-        raw = f.read(16*1024*1024+1);
-    }
-    if (raw.size() > 16*1024*1024) { error = "配置超过 16 MB"; return {}; }
-    if (raw.startsWith("\xef\xbb\xbf")) raw.remove(0, 3);
-    int flags = profile_flags(raw);
-    if (flags < 0 || raw.contains('\0') || (!(flags & 1) && !QString::fromUtf8(raw).contains(
-        QRegularExpression(R"((?m)^\s*dev\s+tap(?:\s|$))")))) {
-        error = "需要 UTF-8 编码的 dev tun 或 dev tap 配置"; return {};
-    }
-    static const auto allowed = QByteArray("client tls-client pull dev proto remote port rport nobind "
+static string readFile(const fs::path& path,size_t limit){
+ require(fs::is_regular_file(path)&&fs::file_size(path)<=limit,"配置或证书不存在或过大");
+ std::ifstream in(path,std::ios::binary);string b(size_t(fs::file_size(path)),0);
+ require(!b.empty()&&b.size()<=limit&&bool(in.read(b.data(),b.size())),"无法读取配置或证书");return b;}
+static string attachment(const fs::path& source,const string& key,const string& line){
+ static const std::regex syntax(R"re(^\S+\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:\s+([01]))?(?:\s+[#;].*)?$)re");
+ std::smatch m;require(line.size()<2048&&std::regex_match(line,m,syntax),"附件路径无效");
+ auto rel=fs::path(wide(m[1].str()+m[2].str()+m[3].str()));
+ require(!rel.has_root_path()&&!has(text(rel.wstring()),":")&&(!m[4].matched||key=="tls-auth"),"仅允许配置目录内的附件");
+ auto path=source.parent_path();
+ for(auto& part:rel){require(part!="..","附件路径越界");path/=part;require(!(GetFileAttributesW(path.c_str())&FILE_ATTRIBUTE_REPARSE_POINT),"附件不存在或为链接");}
+ auto b=readFile(path,4194304);
+ if(key=="pkcs12"){require(b[0]=='0'&&(path.extension()==".p12"||path.extension()==".pfx"),"无效的 PKCS#12");auto enc=base64(b);b.clear();for(size_t i=0;i<enc.size();i+=64)b+=enc.substr(i,64)+"\n";}
+ else{require(!has(b,"<")&&b.find('\0')==string::npos,"附件内容无效");
+ require(has(b,key=="key"?"PRIVATE KEY":key.starts_with("tls-")?"OpenVPN":"CERTIFICATE"),"证书或私钥格式无效");}
+ return "<"+key+">\n"+b+"\n</"+key+">\n"+(m[4].matched?"key-direction "+m[4].str()+"\n":"");}
+string Profile::config(bool importing,string raw)const{
+ if(raw.empty()){if(!importing)require(managed(*this),"请重新导入线路");raw=readFile(file,16*1024*1024);}
+ require(raw.size()<=16*1024*1024&&raw.find('\0')==string::npos,"配置过大或内容无效");wide(raw);
+ if(raw.starts_with("\xef\xbb\xbf"))raw.erase(0,3);
+static const auto allowed = split("client tls-client pull dev proto remote port rport nobind "
         "resolv-retry connect-retry connect-retry-max connect-timeout remote-random remote-random-hostname "
         "persist-key persist-tun float auth auth-nocache auth-user-pass static-challenge remote-cert-tls "
         "verify-x509-name peer-fingerprint key-direction cipher data-ciphers data-ciphers-fallback "
@@ -198,84 +122,33 @@ QByteArray Profile::config(QString &error, bool importing, QByteArray raw) const
         "route-metric route-delay redirect-gateway redirect-private route-ipv6 dhcp-option dns ping ping-restart ping-exit keepalive "
         "tun-mtu mssfix explicit-exit-notify sndbuf rcvbuf fast-io verb mute allow-compression "
         "compress comp-lzo auth-retry disable-dco windows-driver register-dns block-outside-dns "
-        "pull-filter route-nopull proto-force setenv setenv-safe remote-cert-ku remote-cert-eku topology tun-mtu-extra fragment ifconfig route-gateway tls-timeout hand-window replay-window server-poll-timeout mute-replay-warnings").split(' ');
-    static const auto blocks = QByteArray("ca cert key tls-auth tls-crypt tls-crypt-v2 pkcs12 extra-certs peer-fingerprint").split(' ');
-    QByteArray output, end;
-    bool remote = false, timer = false, ping = false;
-    bool negotiated = false, fallback = false;
-    QByteArray legacy;
-    for (auto line : raw.split('\n')) {
-        line = line.trimmed();
-        if (!end.isEmpty()) {
-            if (line.startsWith('<') && line != end) { error = "内嵌证书块格式错误"; return {}; }
-            output += line + '\n';
-            if (line == end) end.clear();
-            continue;
-        }
-        if (line.isEmpty() || line.startsWith('#') || line.startsWith(';')) continue;
-        auto key = line.simplified().split(' ').first();
-        if (line.startsWith('<') && line.endsWith('>') && blocks.contains(line.mid(1, line.size()-2))) {
-            end = "</" + line.mid(1);
-        } else if (importing && key != "peer-fingerprint" && blocks.contains(key)) {
-            output += attachment(file, key, line, error);
-            if (!error.isEmpty()) return {};
-            continue;
-        } else if (key == "http-proxy" || key == "socks-proxy") {
-            if (!QString::fromUtf8(line).contains(QRegularExpression(
-                R"(^(?:http|socks)-proxy\s+[a-zA-Z0-9._:-]+\s+\d{1,5}$)"))) {
-                error = "代理仅支持主机和端口"; return {};
-            }
-        } else if (key == "auth-user-pass") {
-            line = key;
-        } else if (key == "askpass") {
-            line = key;
-        } else if (key == "auth-retry" || key == "verb" || key == "mute") {
-            continue;
-        } else if (!allowed.contains(key) || line.endsWith('\\') || line.contains('\r')) {
-            error = "不支持的配置项，请使用内嵌证书和密钥：" + QString::fromUtf8(key.left(48)); return {};
-        }
-        if (key == "setenv" || key == "setenv-safe" || key == "redirect-gateway"
-            || key == "redirect-private" || key == "route-ipv6") continue;
-        if (key == "cipher") legacy = line.simplified().split(' ').value(1);
-        negotiated |= key == "data-ciphers";
-        fallback |= key == "data-ciphers-fallback";
-        if (!dns.isEmpty() && (key == "dns" || key == "dhcp-option" || key == "block-outside-dns")) continue;
-        remote |= key == "remote";
-        timer |= key == "ping-restart" || key == "ping-exit" || key == "keepalive";
-        ping |= key == "ping" || key == "keepalive";
-        output += line + '\n';
-    }
-    if (!end.isEmpty() || !remote) { error = "缺少 remote 或内嵌证书块未闭合"; return {}; }
-    if (output.size() > 16*1024*1024) { error = "配置与附件共计超过 16 MB"; return {}; }
-    if (importing) return output;
-    if (certOnly && (flags & 6)) { error = "该线路需要账号登录"; return {}; }
-    if (!certOnly && !(flags & 2) && !user.isEmpty()) output += "auth-user-pass\n";
-    if (!negotiated && (legacy == "AES-128-CBC" || legacy == "AES-192-CBC" || legacy == "AES-256-CBC")) {
-        output += "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:" + legacy + '\n';
-        if (!fallback) output += "data-ciphers-fallback " + legacy + '\n';
-    }
-    if (!ping) output += "ping 10\n";
-    if (!timer) output += "ping-restart 90\n";
-    if (!dns.isEmpty() || !domains.isEmpty()) {
-        const auto address = QHostAddress(dns);
-        auto suffixes = dnsDomains(domains);
-        quint32 ip = 0;
-        if ((!dns.isEmpty() && (address.protocol() != QAbstractSocket::IPv4Protocol
-            || route_prefix("route " + address.toString().toLatin1(), &ip) != 32)) || suffixes.isEmpty()) {
-            error = "分流 DNS 需要 IPv4 服务器和专用域名"; return {};
-        }
-        if (suffixes.size() > 16) { error = "最多设置 16 个专用域名"; return {}; }
-        for (const auto &d : suffixes) {
-            if (!validDnsDomain(d)) { error = "专用域名格式错误"; return {}; }
-        }
-        if (!dns.isEmpty()) {
-            output += "pull-filter ignore \"dhcp-option DNS\"\npull-filter ignore \"dhcp-option DOMAIN\"\n"
-                  "pull-filter ignore \"dns \"\npull-filter ignore \"block-outside-dns\"\n";
-            output += "dns server -1 address " + address.toString().toLatin1() + "\n";
-            output += "dns server -1 resolve-domains " + suffixes.join(' ').toLatin1() + "\n";
-        }
-    }
-    output.prepend("pull-filter ignore \"redirect-gateway\"\npull-filter ignore \"redirect-private\"\n");
-    output += "script-security 1\nauth-nocache\nauth-retry none\nverb 3\n";
-    return output;
-}
+        "pull-filter route-nopull proto-force setenv setenv-safe remote-cert-ku remote-cert-eku topology tun-mtu-extra fragment ifconfig route-gateway tls-timeout hand-window replay-window server-poll-timeout mute-replay-warnings");
+static const auto blocks = split("ca cert key tls-auth tls-crypt tls-crypt-v2 pkcs12 extra-certs peer-fingerprint");
+ string out,end,legacy;bool remote=false,dev=false,auth=false,ping=false,timer=false,neg=false,fallback=false;
+ for(auto line:split(raw,'\n')){
+ line=trim(line);require(line.size()<65536&&line.find('\r')==string::npos,"配置行无效");
+ if(!end.empty()){require(!line.starts_with('<')||line==end,"证书块格式错误");out+=line+'\n';if(line==end)end.clear();continue;}
+ if(line.empty()||line[0]=='#'||line[0]==';')continue;
+ auto words=line;std::replace(words.begin(),words.end(),'\t',' ');auto v=split(words);auto k=at(v,0),arg=at(v,1);
+ auto contains=[](const Strings& set,const string& s){return std::find(set.begin(),set.end(),s)!=set.end();};
+ if(line.starts_with('<')&&line.ends_with('>')&&contains(blocks,line.substr(1,line.size()-2)))end="</"+line.substr(1);
+ else if(importing&&k!="peer-fingerprint"&&contains(blocks,k)){out+=attachment(file,k,line);require(out.size()<=16777216,"附件过大");continue;}
+ else if(k=="http-proxy"||k=="socks-proxy")require(line.size()<512&&std::regex_match(line,std::regex(R"((http|socks)-proxy\s+[a-zA-Z0-9._:-]+\s+\d{1,5})")),"代理仅支持主机和端口");
+ else if(k=="auth-user-pass"||k=="askpass")line=k;
+ else if(k=="auth-retry"||k=="verb"||k=="mute"||k=="setenv"||k=="setenv-safe"||k=="redirect-gateway"||k=="redirect-private"||k=="route-ipv6")continue;
+ else require(contains(allowed,k)&&!line.ends_with('\\'),"不支持的配置项 "+k.substr(0,48));
+ if(k=="dev"){require(arg=="tun"||arg=="tap","请选择 tun 或 tap");dev=true;}
+ if(k=="cipher")legacy=arg;
+ remote|=k=="remote";auth|=k=="auth-user-pass"||k=="static-challenge";neg|=k=="data-ciphers";fallback|=k=="data-ciphers-fallback";
+ ping|=k=="ping"||k=="keepalive";timer|=k=="ping-restart"||k=="ping-exit"||k=="keepalive";
+ if(!importing&&!dns.empty()&&(k=="dns"||k=="dhcp-option"||k=="block-outside-dns"))continue;
+ out+=line+'\n';}
+ require(end.empty()&&remote&&dev&&out.size()<=16777216,"请检查 remote、dev、内嵌证书和配置大小");
+ if(importing)return out;
+ validate();require(!certOnly||!auth,"该线路需要账号登录");
+ if(!certOnly){require(!user.empty()&&(!password.empty()||!seed.empty()),"请先填写登录凭据");if(!auth)out+="auth-user-pass\n";}
+ if(!neg&&(legacy=="AES-128-CBC"||legacy=="AES-192-CBC"||legacy=="AES-256-CBC")){
+ out+="data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:"+legacy+"\n";if(!fallback)out+="data-ciphers-fallback "+legacy+"\n";}
+ if(!ping)out+="ping 10\n";if(!timer)out+="ping-restart 90\n";
+ if(!dns.empty())out+="pull-filter ignore \"dhcp-option DNS\"\npull-filter ignore \"dhcp-option DOMAIN\"\npull-filter ignore \"dns \"\npull-filter ignore \"block-outside-dns\"\ndns server -1 address "+dns+"\ndns server -1 resolve-domains "+join(domainsOf(domains),' ')+"\n";
+ return "pull-filter ignore \"redirect-gateway\"\npull-filter ignore \"redirect-private\"\n"+out+"script-security 1\nauth-nocache\nauth-retry none\nverb 3\n";}
