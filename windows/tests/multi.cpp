@@ -1,5 +1,14 @@
 #include "network/forward/multi.h"
 void testMulti() {
+    PassiveProbe hint;
+    require(!hint.observe(ipv4("10.40.0.1"), {}, 1000) && hint.observe(ipv4("10.40.0.2"), {}, 2000),
+            "passive hints");
+    require(!hint.observe(ipv4("198.18.0.3"), {}, 3000) && hint.observe(ipv4("198.18.0.3"), {}, 32000),
+            "passive cooldown");
+    int sample = 0;
+    auto pool = confirmPool([&](string) { return ipv4("198.18.1.1") + sample++; });
+    require(pool.length == 15 && sample == 4, "benchmark pool");
+    require(!confirmPool([](string) { return ipv4("10.0.0.4"); }).length, "fixed reply is not a pool");
     auto broad = *parseRoute("route 10.0.0.0 255.0.0.0"), child = *parseRoute("route 10.20.0.0 255.255.0.0");
     RouteManager manager;
     manager.publish("z", {1, {broad}});
@@ -8,12 +17,15 @@ void testMulti() {
         return std::any_of(routes.begin(), routes.end(), [&](auto r) { return r.contains(ip); });
     };
     auto lan = *parseRoute("route 10.30.1.0 255.255.255.0");
-    auto z = manager.plan("z", {lan}), a = manager.plan("a", {lan});
+    auto z = manager.plan("z", {lan}).effective, a = manager.plan("a", {lan}).effective;
     require(covers(z, ipv4("10.40.0.1")) && !covers(z, lan.base) && !covers(z, child.base) &&
                 a == vector<Prefix>{child},
             "shared route ownership");
+    require(manager.plan("z", {}).install == vector<Prefix>{broad}, "keep broad session alive");
+    auto nearby = *parseRoute("route 10.21.0.0 255.255.0.0");
+    require(!covers(manager.plan("z", {nearby}).install, child.base), "LAN split cannot shadow another VPN");
     manager.release("z");
-    require(covers(manager.plan("a", {}), lan.base), "route handoff");
+    require(covers(manager.plan("a", {}).effective, lan.base), "route handoff");
     DnsLine first, second, local;
     first.id = "z";
     first.routes = {broad};

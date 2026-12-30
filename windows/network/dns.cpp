@@ -243,18 +243,10 @@ string DnsRelay::resolve(const string &q, bool stream) {
             if (preferences.size() < 4096)
                 preferences[query.name] = {provider, now + winner.packet.ttl * 1000};
         }
-        if (decision.external && !winner.packet.ips.empty())
+        for (auto [index, ip] : decision.samples)
             for (auto &source : base)
-                if (source.tunnel && source.id == provider) {
-                    auto ip = winner.packet.ips.front();
-                    auto &hint = hints[source.index];
-                    if (!source.synthetic.contains(ip) && hint.first && hint.first != ip &&
-                        (ip >> 8) == (hint.first >> 8) && now > hint.second + 30000) {
-                        probeDue = 0;
-                        hint.second = now;
-                    }
-                    hint.first = ip;
-                }
+                if (source.index == index && hints[index].observe(ip, source.synthetic, now))
+                    probeDue = 0;
         for (auto ip : winner.packet.ips) {
             if (std::any_of(base.begin(), base.end(),
                             [&](auto &b) { return b.id == provider && b.synthetic.contains(ip); }))
@@ -329,28 +321,7 @@ static Prefix detectPool(const DnsLine &line, std::stop_token stop) {
         auto answer = exchangeDns(line, q, false);
         return answer.packet.ips.size() == 1 ? answer.packet.ips[0] : 0;
     };
-    auto a = query(randomId() + ".invalid");
-    if (!a)
-        return {};
-    auto b = query(randomId() + ".invalid");
-    if (!b || b == a)
-        return {};
-    Prefix pool{};
-    if ((a >> 17) == 0x6309)
-        pool = {0xc6120000, 15};
-    else if (parseRoute("route " + ipText(a)))
-        pool = {a & 0xffffff00u, 24};
-    if (!pool.contains(b))
-        return {};
-    std::set<Ip> ips{a, b};
-    for (auto domain : {"www.baidu.com", "www.qq.com", "www.jd.com"}) {
-        auto ip = query(domain);
-        if (pool.contains(ip))
-            ips.insert(ip);
-        if (ips.size() >= 4)
-            return pool;
-    }
-    return {};
+    return confirmPool(query);
 }
 void DnsRelay::refresh(std::stop_token stop) {
     while (!stop.stop_requested()) {

@@ -97,3 +97,15 @@ bool RouteGuard::refine(Prefix target, const vector<Prefix> &grants, const vecto
     disabled = true;
     return false;
 }
+
+void RouteGuard::drop(unsigned index, Ip local) {
+    if (pipe == INVALID_HANDLE_VALUE || disabled)
+        return;
+    RouteLease::Request clear{index, local, 0, 0, 0, 0, 0};
+    DWORD n = 0;
+    if (!WriteFile(pipe, &clear, sizeof clear, &n, nullptr) || n != sizeof clear) {
+        CloseHandle(pipe);
+        pipe = INVALID_HANDLE_VALUE;
+        disabled = true;
+    }
+}

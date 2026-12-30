@@ -9,7 +9,7 @@ struct Decision {
     string source;
     bool reused = false;
     bool failedExit = false;
-    bool external = false;
+    vector<std::pair<int, Ip>> samples;
 };
 using Exchange = std::function<Answer(const DnsLine &, uint64_t)>;
 Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices, const string &preferred,

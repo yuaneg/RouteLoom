@@ -15,7 +15,8 @@ void subtract(Prefix grant, Prefix cut, vector<Prefix> &out) {
     }
 }
 } // namespace
-vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vector<Prefix> &blocked) {
+vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vector<Prefix> &blocked,
+                              bool install) {
     vector<Prefix> result;
     if (!claims.contains(id))
         return result;
@@ -34,7 +35,12 @@ vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vect
         for (auto &[key, other] : claims)
             if (key != id)
                 for (auto r : other.grants)
-                    if (r.length > grant.length || (r.length == grant.length && other.order < own.order))
+                    if ((r.length > grant.length &&
+                         (!install || std::any_of(fragments.begin(), fragments.end(),
+                                                  [&](Prefix f) {
+                                                      return f.length >= r.length && r.contains(f.base);
+                                                  }))) ||
+                        (r.length == grant.length && other.order < own.order))
                         exclude(r);
         for (auto r : fragments)
             if (std::find(result.begin(), result.end(), r) == result.end())
@@ -51,7 +57,9 @@ void RouteManager::release(const string &id) {
     std::lock_guard g(mutex);
     active.erase(id);
 }
-vector<Prefix> RouteManager::plan(const string &id, const vector<Prefix> &blocked) {
+RoutePlan RouteManager::plan(const string &id, const vector<Prefix> &blocked) {
     std::lock_guard g(mutex);
-    return allocateRoutes(active, id, blocked);
+    // Windows already gives a nested prefix priority. Changing another
+    // session's narrower routes must not reconnect the broad tunnel.
+    return {allocateRoutes(active, id, blocked), allocateRoutes(active, id, blocked, true)};
 }

@@ -200,7 +200,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
     dns.order = order;
     dns.only = domainsOf(p.domains);
     Ip gateway = 0, peer = 0;
-    bool publishedPlan = false;
+    vector<Prefix> publishedPlan, previousPools;
     bool noPull = false, compatible = true;
     vector<std::pair<string, bool>> filters;
     auto observe = [&](string option, bool pushed) {
@@ -391,6 +391,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                     dns.local = ipv4(at(v, 3));
                     peer = ipv4(at(v, 4));
                     dns.index = localInterface(dns.local);
+                    publishedPlan = dns.routes;
                     if (relay)
                         relay->manager.publish(p.id, {order, dns.routes});
                     if (smart)
@@ -472,26 +473,34 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                 if (peer)
                     blocked.push_back({peer, 32});
                 auto selected = relay->manager.plan(p.id, blocked);
-                if (selected != (installed ? *installed : grants)) {
-                    installed = std::move(selected);
+                if (selected.install != (installed ? *installed : grants)) {
+                    installed = std::move(selected.install);
                     extra.clear();
                     adjusting = true;
                     restart = true;
                     status("正在重新分配多线路路由");
                     return;
                 }
-                grants = std::move(selected);
-                if (smart && !publishedPlan && dns.routes != grants) {
-                    publishedPlan = true;
+                grants = std::move(selected.install);
+                if (publishedPlan != selected.effective) {
+                    publishedPlan = selected.effective;
                     auto effective = dns;
-                    effective.routes = grants;
-                    relay->update(effective);
+                    effective.routes = publishedPlan;
+                    if (smart)
+                        relay->update(effective);
+                    std::lock_guard g(lock);
+                    state.network = effective;
+                    state.rules = bypassRules(p, effective);
                 }
             }
             if (!p.repair)
                 continue;
             auto plan = repairs(grants, table, peer);
             auto pools = smart ? relay->pools() : vector<Prefix>{};
+            if (previousPools != pools) {
+                guard.drop(dns.index, dns.local);
+                previousPools = pools;
+            }
             if (smart)
                 for (auto ip : relay->take(p.id))
                     if (bestInterface(ip) != dns.index)

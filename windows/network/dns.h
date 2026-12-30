@@ -1,5 +1,6 @@
 #pragma once
 #include "manager.h"
+#include "forward/fake.h"
 struct DnsLine {
     string id;
     uint64_t order = 0;
@@ -33,7 +34,7 @@ class DnsRelay {
     std::map<string, std::pair<string, uint64_t>> preferences;
     std::map<string, std::set<Ip>> targets;
     uint64_t revision = 0, probeDue = 0;
-    std::map<int, std::pair<Ip, uint64_t>> hints;
+    std::map<int, PassiveProbe> hints;
     Socket udp{INVALID_SOCKET}, tcp{INVALID_SOCKET};
     vector<std::jthread> workers;
     void serve(std::stop_token, bool);

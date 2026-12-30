@@ -8,7 +8,11 @@ struct Claim {
     vector<Prefix> grants;
 };
 using Claims = std::map<string, Claim>;
-vector<Prefix> allocateRoutes(const Claims &, const string &, const vector<Prefix> &blocked);
+struct RoutePlan {
+    vector<Prefix> effective, install;
+};
+vector<Prefix> allocateRoutes(const Claims &, const string &, const vector<Prefix> &blocked,
+                              bool install = false);
 class RouteManager {
     std::mutex mutex;
     Claims active;
@@ -16,5 +20,5 @@ class RouteManager {
   public:
     void publish(const string &, Claim);
     void release(const string &);
-    vector<Prefix> plan(const string &, const vector<Prefix> &blocked);
+    RoutePlan plan(const string &, const vector<Prefix> &blocked);
 };

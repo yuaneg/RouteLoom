@@ -11,6 +11,8 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         if (answer.raw.empty())
             return false;
         bool vpn = lines.contains(source.id);
+        if (!vpn && source.tunnel && !answer.packet.ips.empty())
+            result.samples.emplace_back(source.index, answer.packet.ips.front());
         int length = 0, external = 0;
         bool own = false, synthetic = false;
         for (auto ip : answer.packet.ips) {
@@ -37,7 +39,6 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
             result.source = source.id;
             result.answer = std::move(answer);
             result.reused = cached;
-            result.external = !vpn;
         }
         return true;
     };
