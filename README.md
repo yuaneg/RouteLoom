@@ -347,7 +347,7 @@ git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.31 ./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.32 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 

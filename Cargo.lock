@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "routeloom"
-version = "2.0.31"
+version = "2.0.32"
 dependencies = [
  "anyhow",
  "base64",
