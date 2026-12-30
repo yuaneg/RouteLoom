@@ -38,3 +38,30 @@ jobs:
     uses: ./.github/workflows/publish.yml
     with:
       platform: macos
+
+  upload-draft:
+    needs: [windows, macos]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      needs.windows.result == 'success' && needs.macos.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: manual-release-draft
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: RouteLoom-Windows-x64
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: RouteLoom-macOS-universal
+          path: artifacts
+      - name: Verify both builds and update the unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/upload_draft.py
