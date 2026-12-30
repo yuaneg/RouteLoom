@@ -106,8 +106,8 @@ pub fn start() -> Option<Watch> {
             .spawn(move || route_notifications(socket));
     }
     thread::spawn(move || {
-        while coalesce(&rx, Duration::from_millis(350), Duration::from_secs(2)) {
-            manager::invalidate();
+        while coalesce(&rx, Duration::from_millis(100), Duration::from_millis(300)) {
+            manager::network_changed();
             forward::network_changed();
             let mut state = PROXY_STATE.lock().unwrap();
             if state.retry || !state.lines.is_empty() {

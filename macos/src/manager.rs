@@ -14,7 +14,7 @@ struct Grant {
     uid: u32,
     ip: Ip,
     gw: Ip,
-    routes: Vec<PushedRoute>,
+    routes: Arc<Vec<PushedRoute>>,
     hosts: BTreeSet<Ip>,
     splits: Vec<PushedRoute>,
     conflict: bool,
@@ -103,7 +103,7 @@ impl Lease {
         uid: u32,
         ip: Ip,
         gw: Ip,
-        routes: &[PushedRoute],
+        routes: Arc<Vec<PushedRoute>>,
     ) -> Result<Self> {
         let mut manager = MANAGER.lock().unwrap();
         let index = index(name);
@@ -115,7 +115,7 @@ impl Lease {
             uid,
             ip,
             gw,
-            routes: routes.to_vec(),
+            routes,
             hosts: BTreeSet::new(),
             splits: Vec::new(),
             conflict: false,
@@ -133,37 +133,30 @@ impl Lease {
         mut stream: &UnixStream,
         mut previous: u8,
         flags: impl Fn() -> u8,
-    ) {
+    ) -> bool {
         while active(stream, 1000) {
             // The first caller performs a single pass for the entire machine.
             // Never hold the controller lock while notifying a slow client.
             let conflict = {
                 let mut manager = MANAGER.lock().unwrap();
                 let Some(grant) = manager.grants.get(&self.0) else {
-                    return;
+                    return false;
                 };
-                if !grant.live() {
-                    return;
+                if index(&grant.name) != grant.index {
+                    return false;
                 }
-                if manager
-                    .last_pass
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-                {
-                    manager.last_pass = Some(Instant::now());
-                    if let Ok(rows) = guard::snapshot() {
-                        manager.reconcile(rows, guard::is_tun, Grant::add);
-                    }
-                }
+                manager.check_due();
                 manager.grants[&self.0].conflict
             };
             let status = flags() | u8::from(conflict);
             if status != previous {
                 if stream.write_all(&[status]).is_err() {
-                    return;
+                    return false;
                 }
                 previous = status;
             }
         }
+        true
     }
 }
 impl Drop for Lease {
@@ -184,6 +177,28 @@ struct Manager {
 }
 
 impl Manager {
+    fn check_due(&mut self) {
+        if self.grants.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let retry = self
+            .grants
+            .values()
+            .any(|g| g.retry.is_some_and(|t| t <= now));
+        if !retry
+            && self
+                .last_pass
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(30))
+        {
+            return;
+        }
+        if let Ok(rows) = guard::snapshot() {
+            self.last_pass = Some(now);
+            self.reconcile(rows, guard::is_tun, Grant::add);
+        }
+    }
+
     fn invalidate(&mut self) {
         self.cache = None;
         self.last_pass = None;
@@ -237,6 +252,7 @@ impl Manager {
                 grant.conflict = true;
                 continue;
             }
+            grant.retry = None;
             for route in pending.into_iter().take(16) {
                 if add(grant, route).is_ok() {
                     if !grant.routes.contains(&route) {
@@ -327,6 +343,12 @@ pub(super) fn protect(targets: &[(u64, Ip)]) -> Result<()> {
 pub(super) fn watch_pools(pools: &Arc<Mutex<Vec<Entry>>>) {
     MANAGER.lock().unwrap().pools = Arc::downgrade(pools);
 }
+pub(super) fn network_changed() {
+    let mut manager = MANAGER.lock().unwrap();
+    manager.invalidate();
+    manager.check_due();
+}
+
 pub(super) fn invalidate() {
     MANAGER.lock().unwrap().invalidate();
 }
@@ -345,9 +367,232 @@ pub(super) fn install(name: &str, routes: &[PushedRoute]) -> Result<()> {
     Ok(())
 }
 
+// Reconcile only the prefixes held by this lease. A fresh kernel read guards
+// each destructive operation and confirms that route(8) actually took effect.
+#[derive(Clone, Debug, PartialEq)]
+struct Edit {
+    dst: PushedRoute,
+    from: Option<u32>,
+    to: Option<u32>,
+}
+
+fn unique_owner(rows: &[Entry], dst: PushedRoute) -> Result<Option<u32>> {
+    let mut found = rows.iter().filter(|(r, _)| *r == dst).map(|(_, i)| *i);
+    let first = found.next();
+    ensure!(found.next().is_none(), "路由归属不唯一 {dst}");
+    Ok(first)
+}
+
+fn edits(
+    old: &[PushedRoute],
+    next: &[PushedRoute],
+    rows: &[Entry],
+    own: u32,
+    transferable: impl Fn(u32, PushedRoute) -> bool,
+) -> Result<Vec<Edit>> {
+    let mut result = vec![];
+    for &dst in next {
+        let from = unique_owner(rows, dst)?;
+        if from == Some(own) || from.is_some_and(|i| !transferable(i, dst)) {
+            continue;
+        }
+        result.push(Edit {
+            dst,
+            from,
+            to: Some(own),
+        });
+    }
+    for &dst in old {
+        if !next.contains(&dst) && unique_owner(rows, dst)? == Some(own) {
+            result.push(Edit {
+                dst,
+                from: Some(own),
+                to: None,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn transaction(changes: &[Edit], mut apply: impl FnMut(&Edit) -> Result<()>) -> Result<()> {
+    for (i, edit) in changes.iter().enumerate() {
+        if let Err(error) = apply(edit) {
+            for done in changes[..i].iter().rev() {
+                if let Err(e) = apply(&Edit {
+                    dst: done.dst,
+                    from: done.to,
+                    to: done.from,
+                }) {
+                    eprintln!("RouteLoom: 回滚失败 {e}");
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+impl Lease {
+    pub(super) fn replace(&self, routes: Arc<Vec<PushedRoute>>) -> Result<Vec<(Ip, Ip)>> {
+        let mut m = MANAGER.lock().unwrap();
+        m.invalidate();
+        let g = m.grants.get(&self.0).context("线路已退出")?;
+        ensure!(g.live(), "接口已关闭");
+        validate_request(
+            g.uid,
+            g.ip,
+            g.gw,
+            &routes,
+            &local_networks_except(Some(&g.name))?,
+        )?;
+        let mut old = g.routes.as_ref().clone();
+        for r in g
+            .splits
+            .iter()
+            .copied()
+            .chain(g.hosts.iter().copied().map(PushedRoute::host))
+        {
+            if !old.contains(&r)
+                && !routes
+                    .iter()
+                    .any(|p| p.prefix <= r.prefix && p.covers(r.net))
+            {
+                old.push(r);
+            }
+        }
+        let peer = |i: u32| {
+            m.grants
+                .values()
+                .find(|p| p.uid == g.uid && p.index == i && p.live())
+        };
+        let changes = edits(&old, &routes, &guard::snapshot()?, g.index, |i, dst| {
+            dst.prefix == 32 && peer(i).is_some_and(|p| p.routes.contains(&dst))
+        })?;
+        // Only verified host transfers between authenticated local leases
+        // authorize rejecting stale traffic on the receiving utun.
+        let moved = changes
+            .iter()
+            .filter_map(|edit| {
+                if edit.to != Some(g.index) || edit.dst.prefix != 32 {
+                    return None;
+                }
+                let previous = peer(edit.from?)?;
+                (previous.ip != g.ip).then_some((edit.dst.net, previous.ip))
+            })
+            .collect();
+        transaction(&changes, |edit| {
+            let dst = edit.dst;
+            let target = peer(edit.to.or(edit.from).unwrap()).context("接口已退出")?;
+            if let Some(from) = edit.from {
+                ensure!(peer(from).is_some(), "原接口已退出");
+            }
+            if edit.to.is_some() {
+                validate_request(
+                    target.uid,
+                    target.ip,
+                    target.gw,
+                    &[dst],
+                    &local_networks_except(Some(&target.name))?,
+                )?;
+            }
+            ensure!(
+                unique_owner(&guard::snapshot()?, dst)? == edit.from,
+                "路由已变化 {dst}"
+            );
+            let verb = match (edit.from, edit.to) {
+                (None, _) => "add",
+                (_, None) => "delete",
+                _ => "change",
+            };
+            let output = Command::new("/sbin/route")
+                .args([
+                    "-n",
+                    verb,
+                    if dst.prefix == 32 { "-host" } else { "-net" },
+                    &dst.to_string(),
+                    "-interface",
+                    &target.name,
+                ])
+                .output()?;
+            // The kernel is authoritative even when route(8) reports a race.
+            ensure!(
+                unique_owner(&guard::snapshot()?, dst)? == edit.to,
+                "路由更新未生效 {verb} {dst} ({})",
+                output.status
+            );
+            Ok(())
+        })?;
+        let g = m.grants.get_mut(&self.0).unwrap();
+        let keep = |r: PushedRoute| {
+            !routes.contains(&r)
+                && routes
+                    .iter()
+                    .any(|p| p.prefix <= r.prefix && p.covers(r.net))
+        };
+        g.splits.retain(|r| keep(*r));
+        g.hosts.retain(|ip| keep(PushedRoute::host(*ip)));
+        g.routes = routes;
+        g.retry = None;
+        Ok(moved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_delta_keeps_hosts_and_moves_only_managed_duplicates() -> Result<()> {
+        let git = PushedRoute::cidr("106.75.40.33")?;
+        let old = PushedRoute::cidr("10.24.0.0/16")?;
+        let new = PushedRoute::cidr("10.24.21.0/24")?;
+        let rows = [(git, 8), (old, 8)];
+        let changes = edits(&[git, old], &[git, new], &rows, 8, |_, _| false)?;
+        assert_eq!(
+            changes,
+            vec![
+                Edit {
+                    dst: new,
+                    from: None,
+                    to: Some(8)
+                },
+                Edit {
+                    dst: old,
+                    from: Some(8),
+                    to: None
+                },
+            ]
+        );
+        let change = edits(&[], &[git], &rows, 10, |i, r| i == 8 && r == git)?;
+        assert_eq!(
+            change,
+            vec![Edit {
+                dst: git,
+                from: Some(8),
+                to: Some(10)
+            }]
+        );
+        assert!(edits(&[], &[git], &rows, 10, |_, _| false)?.is_empty());
+        assert!(edits(&[git], &[], &[(git, 10)], 8, |_, _| false)?.is_empty());
+        assert!(edits(&[], &[git], &[(git, 10), (git, 8)], 9, |_, _| true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_delta_reverses_prior_changes() -> Result<()> {
+        let host = PushedRoute::cidr("106.75.40.33")?;
+        let net = PushedRoute::cidr("10.11.0.0/16")?;
+        let mut applied = Vec::new();
+        let changes = edits(&[net], &[host], &[(host, 8), (net, 10)], 10, |_, _| true)?;
+        assert!(transaction(&changes, |e| {
+            ensure!(e.dst != net, "simulated failure");
+            applied.push((e.from, e.to));
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(applied, [(Some(8), Some(10)), (Some(10), Some(8))]);
+        Ok(())
+    }
 
     fn grant(index: u32, prefix: &str) -> Result<(Grant, UnixStream)> {
         let (control, peer) = UnixStream::pair()?;
@@ -359,7 +604,7 @@ mod tests {
                 uid: 501,
                 ip: "10.99.9.2".parse()?,
                 gw: "10.99.9.1".parse()?,
-                routes: vec![PushedRoute::cidr(prefix)?],
+                routes: Arc::new(vec![PushedRoute::cidr(prefix)?]),
                 hosts: BTreeSet::new(),
                 splits: Vec::new(),
                 conflict: false,
@@ -457,9 +702,9 @@ mod tests {
         assert!(!g.temporary(host));
         g.hosts.insert(ip);
         assert!(g.temporary(host));
-        g.routes.push(host);
+        Arc::make_mut(&mut g.routes).push(host);
         assert!(!g.temporary(host));
-        g.routes.pop();
+        Arc::make_mut(&mut g.routes).pop();
         g.hosts.clear();
         m.grants.insert(1, g);
         m.reconcile(

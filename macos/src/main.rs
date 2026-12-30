@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use ring::hmac;
+use routeloom_core::{otp, ProfileInfo};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
@@ -12,45 +12,6 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-fn otp(secret: &str, t: u64) -> Result<String> {
-    let mut data = vec![];
-    let (mut acc, mut n) = (0u32, 0);
-    for c in secret
-        .trim()
-        .trim_end_matches('=')
-        .to_ascii_uppercase()
-        .bytes()
-    {
-        let v = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-            .iter()
-            .position(|x| *x == c)
-            .context("Base32 格式错误")?;
-        acc = acc << 5 | v as u32;
-        n += 5;
-        if n >= 8 {
-            n -= 8;
-            data.push((acc >> n) as u8)
-        }
-    }
-    ensure!(!data.is_empty(), "密钥为空");
-    let h = hmac::sign(
-        &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &data),
-        &(t / 30).to_be_bytes(),
-    );
-    let h = h.as_ref();
-    let i = (h[19] & 15) as usize;
-    Ok(format!(
-        "{:06}",
-        (u32::from_be_bytes(h[i..i + 4].try_into()?) & 0x7fffffff) % 1000000
-    ))
-}
-#[test]
-fn vector() {
-    assert_eq!(
-        otp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59).unwrap(),
-        "287082"
-    );
-}
 struct Profile {
     health_target: Option<std::net::SocketAddrV4>,
     smart_dns: bool,
@@ -77,28 +38,16 @@ impl Profile {
         let config = std::path::PathBuf::from(get("path")?);
         ensure!(config.is_absolute() && config.is_file(), "找不到配置文件");
         let contents = fs::read_to_string(&config)?;
-        let tun = contents.lines().find_map(|l| {
-            let mut w = l.split_whitespace();
-            if w.next() == Some("dev") {
-                w.next()
-            } else {
-                None
-            }
-        }) == Some("tun");
-        let challenge = contents
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some("static-challenge"));
+        let ProfileInfo {
+            tun,
+            challenge,
+            user_pass,
+        } = ProfileInfo::parse(&contents);
         let dynamic = v["dynamic"].as_bool().unwrap_or(false);
         let cert_only = v["certOnly"].as_bool().unwrap_or(false);
         ensure!(!challenge || !cert_only, "静态挑战需要账号");
         let (username, secret) = if cert_only {
-            ensure!(
-                !dynamic
-                    && !contents
-                        .lines()
-                        .any(|l| l.split_whitespace().next() == Some("auth-user-pass")),
-                "该配置要求用户名和密码"
-            );
+            ensure!(!dynamic && !user_pass, "该配置要求用户名和密码");
             (String::new(), String::new())
         } else {
             (get("username")?, get("secret")?)
@@ -542,8 +491,10 @@ fn start_app() -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "请用普通用户身份运行，网络权限由助手提供"
     );
-    if env::args().nth(1).as_deref() == Some("--install-helper") {
-        return ensure_helper();
+    match env::args().nth(1).as_deref() {
+        Some("--install-helper") => return ensure_helper(),
+        Some("--repair-helper") => return install_helper(true),
+        _ => {}
     }
     ctrlc::set_handler(|| STOP.store(true, std::sync::atomic::Ordering::Relaxed))?;
     let a = env::args().nth(1).unwrap_or("all".into());
@@ -592,4 +543,6 @@ include!("proxy.rs");
 include!("reconnect.rs");
 
 include!("helper.rs");
+mod handoff;
 mod network;
+mod route_events;

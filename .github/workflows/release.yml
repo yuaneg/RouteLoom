@@ -34,6 +34,7 @@ jobs:
           swiftc -parse-as-library desktop/Updates.swift tests/UpdateTests.swift -o "$RUNNER_TEMP/update-tests"
           "$RUNNER_TEMP/update-tests"
           bash tests/uninstall-test.sh
+          bash tests/helper-install-test.sh
           clang -Wall -Wextra -Werror tests/proxy-store.c -framework CoreFoundation -framework SystemConfiguration -o "$RUNNER_TEMP/proxy-store"
           "$RUNNER_TEMP/proxy-store" "$RUNNER_TEMP/proxy-test.plist"
           swiftc -parse-as-library desktop/{Profiles,Importer,Cleanup,NetworkStatus}.swift tests/CleanupTests.swift -o "$RUNNER_TEMP/cleanup-tests"
@@ -49,7 +50,7 @@ jobs:
           app_name=$(python3 packaging/app_name.py)
           plutil -lint "$app_name.app/Contents/Info.plist"
           version=$(plutil -extract CFBundleShortVersionString raw "$app_name.app/Contents/Info.plist")
-          test "$version" = "${RELEASE_VERSION:-$(cat ../VERSION)}"
+          test "$version" = "${RELEASE_VERSION:-$(cat VERSION)}"
           ditto -c -k --keepParent "$app_name.app" RouteLoom-macOS-universal.zip
           tar czf RouteLoom-engine-sources.tar.gz build-engine.sh target/sources/{vpn,openssl-4.0.3,lzo-2.10,v1.10.0}.tar.gz
           shasum -a 256 RouteLoom-macOS-universal.zip > SHA256SUMS.txt
