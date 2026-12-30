@@ -107,6 +107,9 @@ Answer exchangeDns(const DnsLine &line, const string &q, bool stream,
                     raw.resize(n);
                 }
                 auto packet = inspect(raw, q);
+                // NXDOMAIN is authoritative. SERVFAIL and REFUSED are not.
+                if ((raw.at(3) & 15) != 0 && (raw.at(3) & 15) != 3)
+                    break;
                 if (!tcp && packet.truncated) {
                     tcp = true;
                     continue;
@@ -211,12 +214,7 @@ string DnsRelay::resolve(const string &q, bool stream) {
             if (line.local && !line.servers.empty())
                 choices.push_back(line);
         } else {
-            if (!base.empty() && base.front().egress && GetTickCount64() >= retryExit)
-                choices.push_back(base.front());
-            else
-                for (auto &source : base)
-                    if (!source.egress)
-                        choices.push_back(source);
+            choices = base;
             for (auto &[id, line] : lines)
                 if (line.full && line.local && !line.servers.empty() && choices.size() < 20)
                     choices.push_back(line);
@@ -233,16 +231,6 @@ string DnsRelay::resolve(const string &q, bool stream) {
     std::lock_guard g(lock);
     if (rev != revision)
         return failure(q);
-    if (decision.failedExit) {
-        if (++exitFailures >= 2) {
-            retryExit = GetTickCount64() + 10000;
-            exitFailures = 0;
-            preferences.clear();
-        }
-    } else if (!choices.empty() && choices.front().egress && !decision.reused) {
-        exitFailures = 0;
-        retryExit = 0;
-    }
     if (!decision.reused)
         preferences.erase(query.name);
     if (winner.raw.empty())
@@ -379,7 +367,7 @@ void DnsRelay::refresh(std::stop_token stop) {
                     base = sources;
                     preferences.clear();
                     hints.clear();
-                    retryExit = probeDue = exitFailures = 0;
+                    probeDue = 0;
                     ++revision;
                 }
                 if (GetTickCount64() >= probeDue) {
@@ -415,7 +403,7 @@ bool DnsRelay::join(DnsLine line, unsigned short requested) {
     std::lock_guard g(lock);
     if (workers.empty()) {
         base = discover();
-        probeDue = retryExit = exitFailures = 0;
+        probeDue = 0;
         hints.clear();
         if (base.empty())
             return false;

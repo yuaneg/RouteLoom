@@ -1,5 +1,6 @@
 """End-to-end client / interactive service / OpenVPN test with no adapter or external peer."""
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import socket
@@ -19,7 +20,8 @@ def certificate(folder, name):
     return fingerprint.strip().split("=")[-1]
 
 
-def test(folder, engine, tests, wine):
+@contextmanager
+def serve(folder, engine):
     server_pin = certificate(folder, "server")
     client_pin = certificate(folder, "client")
     with socket.socket() as listener:
@@ -38,7 +40,6 @@ def test(folder, engine, tests, wine):
         f"<key>\n{(folder / 'client.key').read_text()}</key>\n",
         encoding="ascii",
     )
-    command = (["wine"] if wine else []) + [str(tests), "loopbackTls"]
     log = folder / "server.log"
     with log.open("wb") as output, subprocess.Popen(
         [str(engine), "--config", "server.conf"], cwd=folder, stdin=subprocess.DEVNULL,
@@ -50,9 +51,7 @@ def test(folder, engine, tests, wine):
                 if server.poll() is not None or time.monotonic() > until:
                     raise RuntimeError("OpenVPN loopback server did not start")
                 time.sleep(0.05)
-            result = subprocess.run(command, cwd=folder, timeout=40,
-                                    env={**os.environ, "ROUTELOOM_TEST_LOOPBACK": "1"})
-            result.check_returncode()
+            yield
             if b"Peer Connection Initiated" not in log.read_bytes():
                 raise RuntimeError("Missing TLS session")
         except Exception:
@@ -64,6 +63,15 @@ def test(folder, engine, tests, wine):
                 server.wait(4)
             except subprocess.TimeoutExpired:
                 server.kill()
+
+
+def test(folder, engine, tests, wine):
+    second = folder / "second"
+    second.mkdir()
+    command = (["wine"] if wine else []) + [str(tests), "loopbackTls"]
+    with serve(folder, engine), serve(second, engine):
+        subprocess.run(command, cwd=folder, timeout=50, check=True,
+                       env={**os.environ, "ROUTELOOM_TEST_LOOPBACK": "1"})
 
 
 if __name__ == "__main__":

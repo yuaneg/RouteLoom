@@ -41,6 +41,14 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         }
         return true;
     };
+    DnsSources fallback;
+    if (proxy)
+        std::erase_if(choices, [&](auto &line) {
+            if (line.egress || lines.contains(line.id))
+                return false;
+            fallback.push_back(line);
+            return true;
+        });
     auto prior =
         std::find_if(choices.begin(), choices.end(), [&](auto &line) { return line.id == preferred; });
     if (!restricted && prior != choices.end() && (kind != 1 || lines.contains(preferred))) {
@@ -52,12 +60,16 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         choices.resize(1);
     vector<std::future<Answer>> pending;
     for (auto &source : choices)
-        pending.push_back(std::async(std::launch::async, ask, source, deadline));
+        pending.push_back(std::async(std::launch::async, ask, source, proxy ? deadline - 400 : deadline));
     for (size_t i = 0; i < pending.size(); ++i) {
         auto answer = pending[i].get();
         if (proxy && choices[i].egress && answer.raw.empty())
             result.failedExit = true;
         consider(choices[i], std::move(answer), false);
+    }
+    if (result.failedExit && result.answer.raw.empty() && !fallback.empty()) {
+        // A scoped query never enters this path. Retry the real exit on the next request.
+        consider(fallback.front(), ask(fallback.front(), deadline), false);
     }
     return result;
 }

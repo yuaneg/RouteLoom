@@ -176,21 +176,37 @@ int main(int argc, char **argv) try {
         auto config = p.config(true);
         p.file.clear();
         p.save(config);
-        Session s(p);
+        Profile other = p;
+        other.id = randomId();
+        other.file = fs::absolute("second/client.ovpn");
+        auto secondConfig = other.config(true);
+        other.file.clear();
+        other.save(secondConfig);
+        Session s(p), second(other);
         s.prepare = [](string &raw) {
             require(has(raw, "\nremote 127.0.0.1 "), "fixture");
             raw.replace(raw.find("dev tun\n"), 8, "dev null\nifconfig-noexec\nroute-noexec\n");
         };
+        second.prepare = s.prepare;
         s.start();
-        for (int i = 0; i < 250 && s.snapshot().active && !s.snapshot().online; i++)
+        second.start();
+        for (int i = 0; i < 300 && s.snapshot().active && second.snapshot().active; i++) {
+            if (s.snapshot().online && second.snapshot().online)
+                break;
             Sleep(100);
-        auto result = s.snapshot();
-        s.stop();
-        for (int i = 0; i < 50 && s.snapshot().active; i++)
-            Sleep(100);
+        }
+        auto firstState = s.snapshot(), secondState = second.snapshot();
+        s.shutdown();
+        Sleep(800);
+        auto survivor = second.snapshot();
+        second.shutdown();
         p.remove();
-        require(result.online && !s.snapshot().active, result.status);
-        std::cout << "Loopback TLS connected and disconnected\n";
+        other.remove();
+        require(firstState.online, firstState.status);
+        require(secondState.online && survivor.online && survivor.started == secondState.started,
+                "second session interrupted");
+        require(!s.snapshot().active && !second.snapshot().active, "session shutdown");
+        std::cout << "Two simultaneous TLS sessions and independent disconnect passed\n";
         return 0;
     }
     require(argc == 1, "Unknown test");

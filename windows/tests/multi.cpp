@@ -53,4 +53,22 @@ void testMulti() {
     result = chooseAnswer(lines, {local, first}, "", false, 1,
                           [&](auto &l, auto) { return l.egress ? Answer{} : reply("8.8.8.8"); });
     require(result.failedExit && result.answer.raw.empty(), "proxy outage");
+    DnsLine native;
+    native.id = "native";
+    calls = 0;
+    auto fail = [&](auto &l, auto) {
+        ++calls;
+        return l.egress ? Answer{} : reply("1.1.1.1");
+    };
+    result = chooseAnswer(lines, {local, native}, "", false, 1, fail);
+    require(calls == 2 && result.source == "native", "fallback within same query");
+    calls = 0;
+    result = chooseAnswer(lines, {local, native}, "native", false, 1, ask);
+    require(calls == 1 && result.source == "system", "proxy recovery without native query");
+    calls = 0;
+    result = chooseAnswer(lines, {local, native}, "", false, 1, [&](auto &, auto) {
+        ++calls;
+        return Answer{"NXDOMAIN", {}};
+    });
+    require(calls == 1 && result.source == "system", "authoritative negative response");
 }
