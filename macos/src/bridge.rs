@@ -107,6 +107,57 @@ struct Tunnel {
     stats: std::sync::mpsc::Receiver<u64>,
     path: Option<PathWatch>,
 }
+#[derive(Default)]
+struct LiveBridge {
+    flows: handoff::Flows,
+    interface: Option<Interface>,
+    online: Option<OnlineRouteLease>,
+    plan: Vec<PushedRoute>,
+    dns: Dns,
+}
+
+impl Drop for LiveBridge {
+    fn drop(&mut self) {
+        let Some(lease) = self.online.take() else {
+            return;
+        };
+        drop(lease);
+        let Some(interface) = &self.interface else {
+            return;
+        };
+        let Ok(dir) = route_dir() else { return };
+        let Ok(peers) = online_peers(&dir, "") else {
+            return;
+        };
+        let mut shared = Vec::new();
+        for id in peers {
+            if let Ok(cache) = fs::read_to_string(dir.join("Pushed").join(id)) {
+                for line in cache.lines() {
+                    if let Ok(r) = PushedRoute::cidr(line) {
+                        if r.prefix == 32 && self.plan.contains(&r) {
+                            shared.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        if shared.is_empty() {
+            return;
+        }
+        self.flows.release(&interface.tun, |dst| {
+            shared.contains(&PushedRoute::host(dst))
+        });
+        let index = network::index(&interface.name);
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline
+            && guard::snapshot()
+                .is_ok_and(|rows| shared.iter().any(|r| rows.contains(&(*r, index))))
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 fn bridge(
     tunnel: Tunnel,
     s: &Sock,
@@ -130,6 +181,15 @@ fn bridge(
         ip,
         gw,
     );
+    // Drop the online lock before closing the descriptor so a surviving
+    // session can move a shared host route while both utuns still exist.
+    let mut live = LiveBridge::default();
+    let events = route_events::Events::new(&route_dir()?).ok();
+    let notices = network::route_socket().filter(|s| s.set_nonblocking(true).is_ok());
+    let event_fds = [
+        events.as_ref().map_or(-1, route_events::Events::fd),
+        notices.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+    ];
     loop {
         if stopped() {
             return Ok(());
@@ -140,12 +200,27 @@ fn bridge(
         let snapshot = || -> Result<RouteStamp> {
             Ok(RouteStamp {
                 pools: watch.pools(),
-                ..route_stamp(&dir)?
+                ..route_stamp(&dir, &profile.id)?
             })
+        };
+        // Readers also take a shared directory lock. A provisional lease and
+        // its push become observable together only after successful setup.
+        let pending = if live.online.is_none() {
+            Some(OnlineRouteLease::acquire(&dir, &profile.id)?)
+        } else {
+            None
         };
         let mut stamp = snapshot()?;
         let prepare = |state: &RouteStamp| -> Result<RoutePlan> {
-            let mut plan = route_plan_in(&dir, &profile.id, &pushed, ip, gw, state.local.clone())?;
+            let mut plan = route_plan_in(
+                &dir,
+                &profile.id,
+                &pushed,
+                ip,
+                gw,
+                state.local.clone(),
+                &state.online,
+            )?;
             if !state.pools.is_empty() {
                 let trimmed = without(plan.routes.clone(), &state.pools);
                 ensure!(trimmed.len() <= 128, "排除 Fake-IP 后分流规则超过 128 条");
@@ -159,34 +234,94 @@ fn bridge(
         dns.enhanced = profile.smart_dns && profile.inspect_all_dns;
         dns.multi = profile.multi_dns;
         dns.native_only = profile.multi_dns && !profile.prefer_egress;
-        let (plan, network) = candidate.activate(|ips| {
+        let proxy = profile
+            .proxy_domains
+            .as_ref()
+            .map(|custom| proxy_domains(custom, &pushed_dns.domains))
+            .transpose()?;
+        let mut retry = false;
+        let (mut plan, ()) = candidate.activate(|ips| {
             ensure!(!stopped(), "已停止");
-            let network = if ips.is_empty() && dns.servers.is_empty() {
-                // A valid connected line can have its entire range reserved by peers.
+            if let Some(current) = live.interface.as_mut() {
+                if ips != live.plan || dns != live.dns {
+                    retry = !current.update(ips, &dns, proxy.as_deref())?;
+                }
+            } else if ips.is_empty() && dns.servers.is_empty() {
                 validate_request(unsafe { libc::getuid() }, ip, gw, ips, &stamp.local)?;
-                None
             } else {
-                let proxy = profile
-                    .proxy_domains
-                    .as_ref()
-                    .map(|custom| proxy_domains(custom, &pushed_dns.domains))
-                    .transpose()?;
-                Some(authorized(ip, gw, ips, &dns, proxy.as_deref())?)
-            };
+                live.interface = Some(authorized(ip, gw, ips, &dns, proxy.as_deref())?);
+            }
             ensure!(!stopped() && child.try_wait()?.is_none(), "OpenVPN 已断开");
-            Ok(network)
+            Ok(())
         })?;
+        if retry {
+            eprintln!("RouteLoom: 路由更新被拒绝，保留原接口并重试");
+            plan = live.plan.clone();
+            dns = live.dns.clone();
+        } else {
+            if plan != live.plan {
+                if let Some(interface) = &live.interface {
+                    live.flows
+                        .release(&interface.tun, |dst| !plan.iter().any(|r| r.covers(dst)));
+                }
+            }
+            live.plan = plan.clone();
+            live.dns = dns.clone();
+        }
+        let network = live.interface.as_ref();
+        if let Some(lease) = pending {
+            live.online = Some(lease);
+        }
         drop(lock);
         watch.set_interface(network.as_ref().map_or(0, |n| network::index(&n.name)));
         let ips = plan.as_slice();
-        let mut last = std::time::Instant::now();
-        let mut changed = || -> Result<bool> {
-            if last.elapsed() < Duration::from_secs(1) {
+        let mut schedule = route_events::Schedule::new(events.is_some() && notices.is_some());
+        if retry {
+            schedule.retry();
+        }
+        let idle = network.is_none();
+        let receive = |fds: &[libc::pollfd], schedule: &mut route_events::Schedule| -> Result<()> {
+            if let Some(events) = events.as_ref().filter(|_| fds[0].revents != 0) {
+                events.drain()?;
+                schedule.notify();
+            }
+            if let Some(socket) = notices.as_ref().filter(|_| fds[1].revents != 0) {
+                let mut data = [0; 4096];
+                let mut relevant = false;
+                for _ in 0..64 {
+                    match socket.recv(&mut data) {
+                        Ok(n) => relevant |= network::route_change(&data[..n]),
+                        Err(e) => {
+                            relevant |= e.raw_os_error() == Some(libc::ENOBUFS);
+                            break;
+                        }
+                    }
+                }
+                if relevant {
+                    if idle {
+                        watch.notify(false);
+                    }
+                    schedule.notify();
+                }
+            }
+            Ok(())
+        };
+        let mut changed = |schedule: &mut route_events::Schedule| -> Result<bool> {
+            if !schedule.due() {
                 return Ok(false);
             }
-            last = std::time::Instant::now();
+            // Do not stall packet forwarding behind another line's setup.
+            let read_lock = fs::File::open(dir.join("Pushed"))?;
+            if unsafe { libc::flock(read_lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    schedule.notify();
+                    return Ok(false);
+                }
+                return Err(error.into());
+            }
             let current = snapshot()?;
-            if current == stamp {
+            if !retry && current == stamp {
                 return Ok(false);
             }
             let next = prepare(&current)?;
@@ -197,21 +332,23 @@ fn bridge(
         let Some(network) = network else {
             event("noRoutes", "无匹配路由");
             // Without a helper lease there are no status notifications.
-            let notices = network::route_socket().filter(|s| s.set_nonblocking(true).is_ok());
+            let mut fds = event_fds.map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
             watch.notify(false);
-            while !stopped() && !changed()? {
-                if let Some(socket) = &notices {
-                    let mut data = [0; 4096];
-                    for _ in 0..64 {
-                        let Ok(n) = socket.recv(&mut data) else { break };
-                        if network::route_change(&data[..n]) {
-                            watch.notify(false);
-                            break;
-                        }
-                    }
-                }
+            while !stopped() && !changed(&mut schedule)? {
                 ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
-                thread::sleep(Duration::from_millis(300))
+                if let Err(e) =
+                    checked(unsafe { libc::poll(fds.as_mut_ptr(), 2, schedule.timeout()) })
+                {
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                receive(&fds, &mut schedule)?;
             }
             continue;
         };
@@ -220,7 +357,8 @@ fn bridge(
             name,
             control: lease,
             status,
-        } = &network;
+            handoffs,
+        } = network;
         use health::Status;
         let mut monitor = health::Monitor::new(name, ip, gw, profile.health_target, ips);
         let report = |flags: u8, health: Status| {
@@ -265,7 +403,14 @@ fn bridge(
         watch.notify(false);
         let mut health = Status::Online;
         report(flags, health);
-        let mut fds = [s.as_raw_fd(), tun.as_raw_fd(), lease.as_raw_fd()].map(|fd| libc::pollfd {
+        let mut fds = [
+            s.as_raw_fd(),
+            tun.as_raw_fd(),
+            lease.as_raw_fd(),
+            event_fds[0],
+            event_fds[1],
+        ]
+        .map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
@@ -275,9 +420,10 @@ fn bridge(
         let mut to_vpn = PacketIo::default();
         let mut from_tun = PacketIo::default();
         let mut from_vpn = PacketIo::default();
-        while !stopped() && !changed()? {
+        while !stopped() && !changed(&mut schedule)? {
             ensure!(child.try_wait()?.is_none(), "OpenVPN 已断开");
-            if let Err(e) = checked(unsafe { libc::poll(fds.as_mut_ptr(), 3, 500) }) {
+            if let Err(e) = checked(unsafe { libc::poll(fds.as_mut_ptr(), 5, schedule.timeout()) })
+            {
                 if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
@@ -288,6 +434,7 @@ fn bridge(
                     .any(|f| f.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0),
                 "隧道接口异常"
             );
+            receive(&fds[3..], &mut schedule)?;
             if fds[2].revents & libc::POLLIN != 0 {
                 use std::io::Read;
                 let mut status = [0];
@@ -295,6 +442,7 @@ fn bridge(
                 let delta = flags ^ status[0];
                 flags = status[0];
                 if delta & (NETWORK_CHANGED | POOL_CHANGED) != 0 {
+                    schedule.notify();
                     watch.notify(delta & POOL_CHANGED != 0);
                 }
                 if delta & !(NETWORK_CHANGED | POOL_CHANGED) != 0 {
@@ -347,7 +495,19 @@ fn bridge(
                         ips.iter().any(|r| r.covers(dst))
                     };
                     if allowed {
+                        if dst != gw
+                            && b[16..20] != ip.octets()
+                            && handoffs.reject_stale(tun, ip, &b[..n])
+                        {
+                            continue;
+                        }
                         if dst != gw {
+                            if b[13] == 6
+                                && b[16..20] == ip.octets()
+                                && ips.contains(&PushedRoute::host(dst))
+                            {
+                                live.flows.observe(&b[4..n]);
+                            }
                             monitor.sent(Instant::now());
                         }
                         if profile.tun {

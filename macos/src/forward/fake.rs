@@ -372,6 +372,7 @@ impl Watch {
             .name("dns-preflight".into())
             .spawn(move || {
                 let mut previous = None;
+                let mut published = Vec::new();
                 let mut next = Instant::now();
                 let pools = Pools::default();
                 let mut initial = Some(ready);
@@ -404,6 +405,15 @@ impl Watch {
                     if let Ok(rows) = guard::paths() {
                         *output.lock().unwrap() =
                             verified(&pools.lock().unwrap(), &rows, &pushed, &reserved, own);
+                    }
+                    let current = output.lock().unwrap().clone();
+                    if current != published {
+                        published = current;
+                        if let Ok(cache) = crate::route_dir()
+                            .and_then(|d| Ok(std::fs::File::open(d.join("Pushed"))?))
+                        {
+                            crate::route_events::signal(&cache);
+                        }
                     }
                     if let Some(ready) = initial.take() {
                         let _ = ready.send(());

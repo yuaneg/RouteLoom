@@ -14,7 +14,7 @@ RouteLoom 是免费开源的 OpenVPN 客户端，支持多线路并发、TOTP �
 
 **Windows 用户**请先断开 VPN 并从托盘退出 RouteLoom。无需卸载其他 OpenVPN。安装程序会复用兼容的交互服务，必要时创建独立服务。安装器和客户端尚未签名。macOS 版采用 ad-hoc 签名，未经 Apple 公证。
 
-[公共 Rust 代码](core/src/lib.rs)负责配置识别、TOTP、错误分类和部分 IPv4 路由计算。[Windows 客户端](windows/) 使用 Qt 6 和 Rust DLL，[macOS 客户端](macos/) 使用 Swift 和 Rust。两端分别打包，网络权限、驱动和凭据按平台管理。
+[Windows 客户端](windows/) 使用 WinUI 3、C++/WinRT 和 C++20，[macOS 客户端](macos/) 使用 Swift 和 Rust。两端独立构建，共用版本号和发布流程，分别管理网络权限、驱动和凭据。
 
 RouteLoom is an open-source OpenVPN client for macOS 13+ and Windows 11 x64. Both packages include OpenVPN and support concurrent connections, TOTP and split DNS.
 
@@ -321,11 +321,11 @@ END_ROUTELOOM
 
 ## 从源码构建
 
-Windows 构建使用 Visual Studio 2022 和 Qt 6.8.3，在 PowerShell 中运行 `.\windows\build.ps1`，详见 [Windows 构建依赖](windows/README.md#从源码构建)。以下命令用于 macOS。
+Windows 构建使用 Visual Studio 2022、Windows SDK 和 NuGet，在 PowerShell 中运行 `.\windows\build.ps1`，详见 [Windows 构建依赖](windows/README.md#从源码构建)。以下命令用于 macOS。
 
 ### 自定义应用名称
 
-修改仓库根目录的 [config.json](config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
+在 `macos/` 中修改 [config.json](macos/config.json)，例如把 `appName` 改为 `星河 VPN`。无需填写 `.app` 后缀。运行 `./build-app.sh && ./build-dmg.sh` 后会生成 `星河 VPN.app`，窗口、菜单、访达、安装画面和发布标题都会使用新名称。改名需要重新构建，已有安装不会自动改名。
 
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -346,10 +346,10 @@ Windows 构建使用 Visual Studio 2022 和 Qt 6.8.3，在 PowerShell 中运行 
 
 ```sh
 git clone https://github.com/yuaneg/RouteLoom.git
-cd RouteLoom
+cd RouteLoom/macos
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.32 ./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.34 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 
@@ -357,17 +357,20 @@ open "$(python3 packaging/app_name.py).app"
 
 ### 双平台发布
 
-[GitHub Actions](https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml) 在 `main` 推送、面向 `main` 的拉取请求和手动运行时构建两个平台，产物可从对应运行页面下载。推送 `v主版本.次版本.修订号` 格式的标签会自动发布 Release。
+两个平台默认读取仓库根目录的 [VERSION](VERSION)。更新该文件和 macOS Cargo 包版本，确认提交后推送与版本一致的标签，例如 `v2.0.34`。标签不匹配时会停止发布。
 
-本地构建默认使用 [VERSION](VERSION)。维护者更新该文件和 macOS Cargo 包版本、提交并确认主分支构建通过后，从同一提交推送新标签。标签版本写入 macOS 应用、Windows 客户端及安装程序。两个平台的构建、测试和 SHA-256 校验均成功后才发布，已发布的同名版本不会被覆盖。
+[发布工作流](.github/workflows/release.yml) 在推送版本标签后按顺序执行。
 
-如果标签构建因运行机器不足而中断，可在 [Publish verified release](https://github.com/yuaneg/RouteLoom/actions/workflows/publish.yml) 中选择 `main`，输入已有标签后运行。恢复流程只接受同一仓库、同一提交且版本号匹配的成功 `main` 推送构建，重新校验两个平台的附件后发布。若构建产物已过期，请重跑原标签的构建任务。
+1. [Windows](.github/workflows/windows.yml) 构建 x64 安装程序，验证客户端和安装包版本，在两种 OpenVPN 环境下完成安装测试。校验 SHA-256 后立即公开 Release 和 Windows 附件。
+2. [macOS](.github/workflows/macos.yml) 随后从同一提交构建通用版。校验应用版本和 SHA-256 后，将 DMG、ZIP、引擎源码及校验文件追加到同一个 Release，更新说明。期间可在[发行列表](https://github.com/yuaneg/RouteLoom/releases)下载新版 Windows 包。两端附件齐全后才将新版本设为 Latest，保持两端默认下载地址可用。
+
+向 `main` 推送、提交面向 `main` 的拉取请求或手动运行构建时只产生测试包。也可单独运行 Windows 或 macOS 工作流。若 macOS 失败，Windows 包仍可下载。在原标签运行页面选择「Re-run failed jobs」继续。需要补发时，可在 [Publish verified release](https://github.com/yuaneg/RouteLoom/actions/workflows/publish.yml) 选择 `main`、已有标签及 `windows`、`macos` 或 `both`。补发只接受同一仓库、同一提交且版本匹配的成功 `main` 推送构建，保留已发布的附件。
 
 <a id="tests"></a>
 
 ## 🧪 测过哪些场景？
 
-v2.0.30 的自动测试覆盖自定义公网地址池与 VPN 单条 /32 冲突、网络通知过滤、被动探测限频、代理先开、后开和退出时的模拟选路、随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
+v2.0.30 的自动测试覆盖自定义公网地址池与 VPN 单条 /32 冲突、网络通知过滤、被动探测限频、代理先开、后开和退出时的模拟选路、随机不存在域名、固定地址误判、私网地址池重叠、接口隔离、保护失效和旧线路设置升级。在 `macos/` 中运行 `cargo test --locked` 可复现 Rust 测试。[验证方法](docs/设计与审查.md#fake-tests)列出了真实代理环境仍需核对的情况。
 
 [设计与权限边界](docs/设计与审查.md) · [历史兼容性测试](docs/OpenVPN兼容性测试.md) · [历史多线路测试](docs/多线路恢复与扩展测试.md)
 

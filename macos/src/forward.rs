@@ -29,7 +29,7 @@ struct Line {
     index: u32,
     grant: u64,
     status: std::sync::atomic::AtomicU8,
-    routes: Vec<PushedRoute>,
+    routes: Arc<Vec<PushedRoute>>,
     dns: Dns,
 }
 type Lines = Vec<Arc<Line>>;
@@ -60,7 +60,7 @@ impl Lease {
     pub(super) fn status(&self) -> u8 {
         self.0.status.load(Ordering::Acquire)
     }
-    pub(super) fn new(name: &str, grant: u64, routes: &[PushedRoute], dns: &Dns) -> Self {
+    pub(super) fn new(name: &str, grant: u64, routes: Arc<Vec<PushedRoute>>, dns: &Dns) -> Self {
         let l = Arc::new(Line {
             #[cfg(test)]
             port: None,
@@ -69,10 +69,21 @@ impl Lease {
             index: index(name),
             grant,
             status: DNS_PENDING.into(),
-            routes: routes.to_vec(),
+            routes,
             dns: dns.clone(),
         });
-        LINES.lock().unwrap().push(l.clone());
+        // Keep the original DNS ordering and replace a live plan atomically.
+        let mut lines = LINES.lock().unwrap();
+        if let Some(slot) = lines
+            .iter_mut()
+            .find(|old| old.grant == grant && old.name == name)
+        {
+            slot.active.store(false, Ordering::Release);
+            *slot = l.clone();
+        } else {
+            lines.push(l.clone());
+        }
+        drop(lines);
         CHANGE.notify_one();
         Self(l)
     }
@@ -729,7 +740,7 @@ mod tests {
             index: index("lo0"),
             grant: 1,
             status: DNS_PENDING.into(),
-            routes: vec![PushedRoute::cidr(net).unwrap()],
+            routes: Arc::new(vec![PushedRoute::cidr(net).unwrap()]),
             dns: Dns {
                 smart: true,
                 enhanced: true,
@@ -820,7 +831,7 @@ mod tests {
         let alive = srv.alive.clone();
         let worker = thread::spawn(move || srv.run(Arc::new(Mutex::new(Instant::now()))));
         let l = line("corp.test", "10.0.0.0/8", false);
-        let lease = Lease::new("lo0", 1, &l.routes, &l.dns);
+        let lease = Lease::new("lo0", 1, l.routes.clone(), &l.dns);
         let mock = thread::spawn(move || -> Result<()> {
             let mut buf = [0; 1024];
             let (n, peer) = udp.recv_from(&mut buf)?;
@@ -853,7 +864,7 @@ mod tests {
         let bad = Lease::new(
             "missing0",
             2,
-            &[],
+            Arc::default(),
             &Dns {
                 domains: vec!["git.corp.test".into()],
                 servers: vec![Ip::LOCALHOST],
@@ -967,7 +978,7 @@ fn resolver_crash_cleanup() -> Result<()> {
             servers: vec![Ip::LOCALHOST],
             port: Some(mock.local_addr()?.port()),
         };
-        let _lease = Lease::new("lo0", 1, &[], &Dns::default());
+        let _lease = Lease::new("lo0", 1, Arc::default(), &Dns::default());
         thread::spawn(move || -> Result<()> {
             let mut buf = [0; 4096];
             loop {

@@ -1,578 +1,714 @@
-#include <QtTest>
 #include "service/session.h"
-#include "network/dns.h"
+#include "network/health.h"
+#include "network/lease.h"
+#include "desktop/Updates.h"
+#include <winrt/base.h>
+#include <iostream>
+namespace {
+template <class F> void reject(F f) {
+    try {
+        f();
+    } catch (std::exception const &) {
+        return;
+    }
+    throw std::runtime_error("Rejected input was accepted");
+}
+void testRelay(const string &request, const string &response) {
+    // Use only private test sockets. A truncated UDP reply must be retried
+    // over TCP, preserving the request and the original answer.
+    auto addr = endpoint(INADDR_LOOPBACK, 0);
+    Socket listener(INVALID_SOCKET), upstream(INVALID_SOCKET);
+    int len = sizeof addr;
+    // Windows can reserve long disjoint ranges for TCP and UDP. Avoid
+    // retrying sequential OS-assigned ports in the same excluded range.
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        Socket candidate(socket(AF_INET, SOCK_STREAM, 0));
+        Socket datagram(socket(AF_INET, SOCK_DGRAM, 0));
+        addr.sin_port = htons(static_cast<unsigned short>(20000 + std::hash<string>{}(randomId()) % 28000));
+        if (!bind(datagram, (sockaddr *)&addr, len) && !bind(candidate, (sockaddr *)&addr, len)) {
+            require(!listen(candidate, 1), "DNS TCP fixture");
+            listener.fd = std::exchange(candidate.fd, INVALID_SOCKET);
+            upstream.fd = std::exchange(datagram.fd, INVALID_SOCKET);
+            break;
+        }
+        auto error = WSAGetLastError();
+        require(error == WSAEADDRINUSE || error == WSAEACCES, "DNS fixture bind failed");
+    }
+    require(listener.fd != INVALID_SOCKET, "no free TCP/UDP fixture port");
+    auto frame = [](const string &b) { return string{char(b.size() >> 8), char(b.size())} + b; };
+    DnsLine source;
+    source.local = INADDR_LOOPBACK;
+    source.servers = {INADDR_LOOPBACK};
+    source.port = ntohs(addr.sin_port);
+    source.id = "test";
+    DnsRelay relay([source] { return DnsSources{source}; });
+    DnsLine line = source;
+    line.id = "vpn";
+    line.only = {"example.com"};
+    line.routes = {{ipv4("10.0.0.0"), 8}};
+    require(relay.join(line, 0) && relay.owner("www.example.com") == "vpn", "DNS relay startup");
+    auto clientAddress = endpoint(INADDR_LOOPBACK, relay.port());
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(4000);
+    upstream.timeout(4000);
+    require(dial(client, clientAddress, 1000) && sendAll(client, request), "DNS query");
+    sockaddr_in peer{};
+    char raw[1024];
+    auto n = recvfrom(upstream, raw, sizeof raw, 0, (sockaddr *)&peer, &len);
+    require(n == int(request.size()) && string(raw + 2, n - 2) == request.substr(2), "DNS upstream");
+    auto truncated = string(raw, n);
+    truncated[2] = char(0x83);
+    require(sendto(upstream, truncated.data(), int(truncated.size()), 0, (sockaddr *)&peer, len) > 0,
+            "DNS truncation");
+    auto answer = [&] {
+        require(ready(listener, 3000), "DNS TCP fallback");
+        Socket c(accept(listener, nullptr, nullptr));
+        c.timeout(2000);
+        auto expected = frame(request);
+        int count = recv(c, raw, int(expected.size()), MSG_WAITALL);
+        require(count == int(expected.size()) && string(raw, 2) == expected.substr(0, 2) &&
+                    string(raw + 4, count - 4) == expected.substr(4),
+                "DNS TCP question");
+        auto reply = response;
+        reply.replace(0, 2, raw + 2, 2);
+        require(sendAll(c, frame(reply)), "DNS TCP upstream");
+    };
+    answer();
+    n = recv(client, raw, sizeof raw, 0);
+    require(n > 0 && string(raw, n) == response, "UDP DNS answer");
+    require(relay.take("vpn") == vector<Ip>{ipv4("10.0.0.1")},
+            "Only authorized CNAME addresses produce leases");
+    Socket tcp(socket(AF_INET, SOCK_STREAM, 0));
+    tcp.timeout(4000);
+    require(dial(tcp, clientAddress, 1000) && sendAll(tcp, frame(request)), "DNS TCP query");
+    answer();
+    auto expected = frame(response);
+    n = recv(tcp, raw, int(expected.size()), MSG_WAITALL);
+    require(n > 0 && string(raw, n) == expected, "DNS TCP reply");
+    shutdown(tcp, SD_BOTH);
+    relay.leave("vpn");
+    require(relay.owner("www.example.com").empty(), "DNS teardown");
+}
 
-class ClientTests : public QObject {
-    Q_OBJECT
-    QTemporaryDir dir;
-    Profile profile;
-    void write(QByteArray input) {
-        QFile f(profile.file);
-        QVERIFY(f.open(QIODevice::WriteOnly));
-        QCOMPARE(f.write(input), input.size());
-    }
-private slots:
-    void initTestCase() {
-        QVERIFY(dir.isValid());
-        QStandardPaths::setTestModeEnabled(true);
-        QCoreApplication::setOrganizationName("RouteLoomTests");
-        QSettings::setDefaultFormat(QSettings::IniFormat);
-        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
-        profile.id = "sample";
-        profile.name = "开发线路";
-        profile.file = dir.filePath("开发.ovpn");
-        profile.user = "sample";
-        profile.password = "secret";
-    }
-    void init() {
-        write("client\r\ndev tun\r\nremote vpn.example 1194\r\nauth-user-pass private.txt\r\n");
-    }
-    void policy() {
-        QString error;
-        auto p = profile;
-        p.dns = "10.2.0.1";
-        p.domains = "example.org, dev.internal";
-        auto config = p.config(error);
-        QVERIFY2(error.isEmpty(), qPrintable(error));
-        QVERIFY(config.contains("dns server -1 resolve-domains example.org dev.internal"));
-        QVERIFY(!config.contains("private.txt"));
-        QVERIFY(!config.contains(p.password.toUtf8()));
-        p.domains = "a.com\nup /bad";
-        QVERIFY(p.config(error).isEmpty());
-        write("dev tun\nremote x\nup dangerous\n");
-        QVERIFY(profile.config(error).isEmpty());
-        write("dev tun\nremote x\n<ca>\n-----BEGIN CERTIFICATE-----\n");
-        QVERIFY(profile.config(error).isEmpty());
-        QCOMPARE(quoteField("a\"b\\c"), QByteArray("\"a\\\"b\\\\c\""));
-    }
-    void attachments() {
-        QFile ca(dir.filePath("root ca.crt"));
-        QVERIFY(ca.open(QIODevice::WriteOnly));
-        ca.write("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n");
-        ca.close();
-        QString error;
-        write("client\ndev tun\nremote test\nca \"root ca.crt\"\n");
-        auto imported = profile.config(error,true);
-        QVERIFY2(imported.contains("<ca>"),qPrintable(error));
-        QVERIFY(!imported.contains("root ca.crt"));
-        write("client\ndev tun\nremote test\nca ../file.crt\n");
-        QVERIFY(profile.config(error,true).isEmpty());
-        write("client\ndev tun\nremote test\nca C:/outside.crt\n");
-        QVERIFY(profile.config(error,true).isEmpty());
-    }
-    void profileCopy() {
-        auto p = profile;
-        QString error;
-        auto data = p.config(error, true);
-        QVERIFY2(!data.isEmpty(), qPrintable(error));
-        QVERIFY(!p.save(data));
-        p.id = QUuid::createUuid().toString(QUuid::Id128);
-        QVERIFY(p.save(data));
-        auto previous = p.file;
-        QVERIFY(previous != profile.file && QFile::exists(previous));
-        QCOMPARE(Profile::load(p.id).file, previous);
-        QVERIFY(!p.save(QByteArray("")));
-        QCOMPARE(Profile::load(p.id).file, previous);
-        QVERIFY(QFile::exists(previous));
-        QVERIFY(p.save(data + "verb 3\n"));
-        QVERIFY(!QFile::exists(previous));
-        QVERIFY(QFile::exists(p.file));
-        QCOMPARE(Profile::load(p.id).file, p.file);
-        QVERIFY(p.remove());
-        QVERIFY(!QFile::exists(p.file));
-        QVERIFY(Profile::load(p.id).file.isEmpty());
-        p.file = profile.file;
-        QVERIFY(p.remove());
-        QVERIFY(QFile::exists(profile.file));
-    }
-    void otp() {
-        const char *seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        QCOMPARE(next_code(seed, 30, -1), 287082);
-        QCOMPARE(next_code(seed, 39, 1), -2);
-        QCOMPARE(next_code(seed, 59, -1), -2);
-        QCOMPARE(next_code("!", 30, -1), -1);
-    }
-    void dnsSelection() {
-        DnsLine line;
-        line.observe("dhcp-option DNS 10.1.0.2");
-        line.observe("dns server 1 address 10.1.0.3 127.0.0.1");
-        line.observe("dhcp-option DNSMODE full");
-        line.observe("dns server 1 resolve-domains OFFICE.test. invalid..name");
-        QVERIFY(line.full);
-        QCOMPARE(line.servers.size(), 2);
-        QCOMPARE(line.domains, QStringList{"office.test"});
-        QVERIFY(line.scope("api.office.test") > 0);
-        QCOMPARE(line.scope("api-office.test"), 0);
-        auto pool = fakePool({0xc6120001,0xc6130022,0xc6130033,0xc6120101,0x01010101});
-        QCOMPARE(pool.length, 15);
-        QCOMPARE(fakePool({1,1,1,1}).length, 0);
-        QCOMPARE(fakePool({0x0a000001,0x0a000002,0x0a000003,0x0a000004}).length, 24);
-        QCOMPARE(fakePool({0x0a000001,0x0a000002,0x0a000003,0x0a000104}).length, 0);
-    }
-    void dnsLoopback() {
-        QUdpSocket primary, vpn, second, client;
-        int normal = 0, corp = 0, other = 0;
-        auto listen = [&](QUdpSocket &server, int &hits, QByteArray ip) {
-            QVERIFY(server.bind(QHostAddress::LocalHost, 0));
-            connect(&server, &QUdpSocket::readyRead, &server, [&, ip] {
-                while (server.hasPendingDatagrams()) {
-                    auto incoming = server.receiveDatagram();
-                    ++hits;
-                    auto answer = incoming.data();
-                    answer[2] = char(0x81);
-                    answer[7] = 1;
-                    answer += QByteArray::fromHex("c00c000100010000003c0004") + ip;
-                    server.writeDatagram(answer, incoming.senderAddress(), quint16(incoming.senderPort()));
+// Exercise the relay end to end on private sockets. Server counters tell us
+// which DNS providers actually received a name, independently of the result.
+struct LocalResolver {
+    DnsLine line;
+    Socket sock{socket(AF_INET, SOCK_DGRAM, 0)};
+    std::atomic<int> count = 0;
+    std::atomic<Ip> answer;
+    std::atomic<int> rcode = 0;
+    std::atomic<bool> wrongId = false;
+    std::atomic<int> skip = 0;
+    std::jthread thread;
+    LocalResolver(string id, Ip ip) : answer(ip) {
+        auto addr = endpoint(INADDR_LOOPBACK, 0);
+        int len = sizeof addr;
+        require(!bind(sock, (sockaddr *)&addr, len) && !getsockname(sock, (sockaddr *)&addr, &len),
+                "local DNS responder bind");
+        line.local = INADDR_LOOPBACK;
+        line.servers = {INADDR_LOOPBACK};
+        line.port = ntohs(addr.sin_port);
+        line.id = id;
+        thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                if (!ready(sock, 40))
+                    continue;
+                char raw[512];
+                sockaddr_in client{};
+                int len = sizeof client;
+                int n = recvfrom(sock, raw, sizeof raw, 0, (sockaddr *)&client, &len);
+                if (n < 12 || ntohl(client.sin_addr.s_addr) != INADDR_LOOPBACK)
+                    continue;
+                string bytes(raw, n);
+                const bool probe = has(bytes, "\7invalid");
+                if (!probe) {
+                    if (++count <= skip)
+                        continue;
+                    if (wrongId)
+                        bytes[0] ^= 1;
                 }
-            });
-        };
-        listen(primary,normal,QByteArray::fromHex("01010101"));
-        listen(vpn,corp,QByteArray::fromHex("0a010203"));
-        listen(second,other,QByteArray::fromHex("0a020203"));
-        DnsLine base;
-        base.id = "physical";
-        base.local = QHostAddress::LocalHost;
-        base.servers = {base.local};
-        base.port = primary.localPort();
-        DnsRelay relay([&] { return DnsSources{base}; });
-        DnsLine line = base;
-        line.id = "corp";
-        line.only = {"corp.test"};
-        line.full = true;
-        line.port = vpn.localPort();
-        line.routes = {{0x0a010000,16}};
-        auto newer = line;
-        newer.id = "other";
-        newer.only.clear();
-        newer.domains = {"app.corp.test"};
-        newer.port = second.localPort();
-        newer.routes.clear();
-        QVERIFY(relay.join(line,0));
-        QVERIFY(relay.join(newer,0));
-        QCOMPARE(relay.owner("app.corp.test"), QString("corp"));
-        QString learned;
-        relay.protect = [&](QString id, quint32 ip) {
-            QCOMPARE(ip, 0x0a010203u);
-            learned = id;
-        };
-        auto ask = [&](QByteArray host) {
-            auto bytes = QByteArray::fromHex("123401000001000000000000");
-            for (auto word : host.split('.')) bytes += char(word.size()) + word;
-            bytes += QByteArray::fromHex("0000010001");
-            QCOMPARE(client.writeDatagram(bytes, QHostAddress::LocalHost, relay.port()),bytes.size());
-            QTRY_VERIFY_WITH_TIMEOUT(client.hasPendingDatagrams(),3000);
-        };
-        ask("app.corp.test");
-        auto answer = client.receiveDatagram().data();
-        QCOMPARE(answer.left(2).toHex(), QByteArray("1234"));
-        QCOMPARE(answer.right(4).toHex(), QByteArray("0a010203"));
-        QCOMPARE(normal,0);
-        QCOMPARE(corp,1);
-        QCOMPARE(other,0);
-        QCOMPARE(learned, QString("corp"));
-        ask("uncategorized.test");
-        QCOMPARE(client.receiveDatagram().data().right(4).toHex(), QByteArray("0a010203"));
-        QCOMPARE(normal,1);
-        QCOMPARE(other,1);
-        disconnect(&vpn, nullptr, &vpn, nullptr);
-        ask("timeout.corp.test");
-        auto timeout = client.receiveDatagram().data();
-        QCOMPARE(timeout.at(3) & 15, 2);
-        QCOMPARE(timeout.left(2).toHex(), QByteArray("1234"));
-        QCOMPARE(timeout.mid(4,2).toHex(), QByteArray("0001"));
-        QVERIFY(timeout.contains("timeout"));
-        QCOMPARE(normal,1);
-        QCOMPARE(other,1);
-        relay.leave("corp");
-        QCOMPARE(relay.owner("app.corp.test"), QString("other"));
-        relay.leave("other");
-    }
-    void directDnsAlongsideSystemExit() {
-        QUdpSocket primary, tunnel, client;
-        QByteArray real = QByteArray::fromHex("cb00712a");
-        QByteArray fake = QByteArray::fromHex("c6120021");
-        int direct = 0, system = 0;
-        auto listen = [&](QUdpSocket &server, int &hits, QByteArray &ip) {
-            QVERIFY(server.bind(QHostAddress::LocalHost, 0));
-            connect(&server, &QUdpSocket::readyRead, &server, [&] {
-                while (server.hasPendingDatagrams()) {
-                    auto packet = server.receiveDatagram();
-                    auto bytes = packet.data();
-                    if (bytes.contains("invalid")) continue;
-                    ++hits;
-                    bytes[2] = char(0x81);
-                    if (ip.size() == 4) {
-                        bytes[7] = 1;
-                        bytes += QByteArray::fromHex("c00c000100010000003c0004") + ip;
-                    } else {
-                        bytes[3] = ip.at(0);
-                    }
-                    server.writeDatagram(bytes, packet.senderAddress(), quint16(packet.senderPort()));
+                int code = probe ? 3 : rcode.load();
+                bytes[2] = char(0x81);
+                bytes[3] = char(0x80 | code);
+                if (auto ip = htonl(answer.load()); !code && ip) {
+                    bytes[7] = 1;
+                    bytes.append("\xc0\x0c\0\1\0\1\0\0\0\074\0\4", 12);
+                    bytes.append(reinterpret_cast<const char *>(&ip), sizeof ip);
                 }
-            });
-        };
-        listen(primary, direct, real);
-        listen(tunnel, system, fake);
-        DnsLine native;
-        native.id = "physical";
-        native.local = QHostAddress::LocalHost;
-        native.servers = {native.local};
-        native.port = primary.localPort();
-        auto exit = native;
-        exit.id = "system";
-        exit.tunnel = true;
-        exit.port = tunnel.localPort();
-        DnsRelay relay([&] { return DnsSources{exit, native}; });
-        DnsLine vpn;
-        vpn.id = "business";
-        vpn.routes = {{0xcb00712au, 32}};
-        QVERIFY(relay.join(vpn, 0));
-        auto ask = [&] {
-            auto bytes = QByteArray::fromHex("1234010000010000000000000364657604746573740000010001");
-            QCOMPARE(client.writeDatagram(bytes, QHostAddress::LocalHost, relay.port()), bytes.size());
-            QTRY_VERIFY_WITH_TIMEOUT(client.hasPendingDatagrams(), 3000);
-        };
-        ask();
-        QCOMPARE(client.receiveDatagram().data().right(4), real);
-        real = QByteArray::fromHex("cb00712b");
-        ask();
-        QCOMPARE(client.receiveDatagram().data().right(4), fake);
-        fake = QByteArray(1, char(3)); // NXDOMAIN
-        ask();
-        QCOMPARE(client.receiveDatagram().data().at(3) & 15, 3);
-        fake = QByteArray(1, char(2)); // SERVFAIL
-        ask();
-        QCOMPARE(client.receiveDatagram().data().right(4), real);
-        vpn.only = {"dev.test"};
-        relay.update(vpn);
-        ask();
-        QCOMPARE(client.receiveDatagram().data().at(3) & 15, 2);
-        QCOMPARE(direct, 4);
-        QCOMPARE(system, 4);
+                sendto(sock, bytes.data(), int(bytes.size()), 0, (sockaddr *)&client, len);
+            }
+        });
     }
-    void syntheticDnsProbe() {
-        for (bool fake : {false,true}) {
-            QUdpSocket tunnel;
-            QVERIFY(tunnel.bind(QHostAddress::LocalHost, 0));
-            int probes = 0, publicNames = 0;
-            connect(&tunnel, &QUdpSocket::readyRead, &tunnel, [&] {
-                while (tunnel.hasPendingDatagrams()) {
-                    auto packet = tunnel.receiveDatagram();
-                    auto answer = packet.data();
-                    ++probes;
-                    if (!answer.contains("invalid")) ++publicNames;
-                    answer[2] = char(0x81);
-                    if (fake) {
-                        answer[7] = 1;
-                        answer += QByteArray::fromHex("c00c000100010000003c0004c61200") + char(probes);
-                    } else answer[3] = char(0x83);
-                    tunnel.writeDatagram(answer, packet.senderAddress(), quint16(packet.senderPort()));
+};
+
+void testResolverChanges() {
+    std::atomic<unsigned> scans = 0;
+    DnsLine source;
+    source.id = "local";
+    source.local = INADDR_LOOPBACK;
+    source.servers = {INADDR_LOOPBACK};
+    DnsRelay relay([&] {
+        ++scans;
+        return DnsSources{source};
+    });
+    DnsLine vpn;
+    vpn.id = "vpn";
+    require(relay.join(vpn, 0), "join resolver notification fixture");
+    auto waitForScan = [&](unsigned minimum) {
+        for (int i = 0; i < 40 && scans < minimum; ++i)
+            Sleep(50);
+        require(scans >= minimum, "network change must refresh DNS before the five-second fallback");
+    };
+    waitForScan(2); // Initial join and first worker pass.
+    auto before = scans.load();
+    relay.events.notify();
+    waitForScan(before + 1);
+    relay.leave(vpn.id);
+}
+void testDirectDns(const string &request) {
+    const auto host = ipv4("203.0.113.42"), other = host + 1, fake = ipv4("198.18.0.33");
+    LocalResolver direct("physical", host), proxy("system", fake);
+    proxy.line.egress = proxy.line.tunnel = true;
+    DnsLine vpn;
+    vpn.id = "business";
+    vpn.routes = {{host, 32}}; // Route only: there is no VPN resolver.
+    DnsRelay relay([&] { return DnsSources{proxy.line, direct.line}; });
+    require(relay.join(vpn, 0), "direct DNS relay");
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(3000);
+    require(dial(client, endpoint(INADDR_LOOPBACK, relay.port()), 1000), "direct DNS client");
+    auto ask = [&](vector<Ip> ips, int code, int hits) {
+        require(sendAll(client, request), "direct DNS query");
+        char data[512];
+        int n = recv(client, data, sizeof data, 0);
+        require(n > 12 && (data[3] & 15) == code && inspect(string(data, n), request).ips == ips,
+                "direct DNS answer or response code");
+        require(direct.count == hits && proxy.count == hits, "each eligible path queried once");
+    };
+    ask({host}, 0, 1);
+    require(relay.take(vpn.id) == vector<Ip>{host}, "direct /32 answer belongs to the VPN");
+    direct.answer = other;
+    ask({fake}, 0, 2);
+    proxy.answer = 0;
+    ask({}, 0, 3); // NODATA
+    proxy.rcode = 3;
+    ask({}, 3, 4); // NXDOMAIN
+    proxy.rcode = 2;
+    ask({other}, 0, 5); // SERVFAIL
+    proxy.rcode = 0;
+    proxy.answer = fake;
+    ask({fake}, 0, 6);
+    DnsLine routeOnly;
+    routeOnly.id = "native-vpn";
+    routeOnly.routes = {{other, 32}};
+    routeOnly.full = true;
+    routeOnly.servers = {INADDR_LOOPBACK};
+    routeOnly.only = {"example.com"};
+    relay.publishRoutes(routeOnly);
+    require(relay.owner("www.example.com").empty(), "native DNS cannot claim a relay suffix");
+    ask({other}, 0, 7);
+    require(relay.take(routeOnly.id) == vector<Ip>{other}, "native route selects a direct answer");
+    relay.leave(routeOnly.id);
+    ask({fake}, 0, 8);
+    vpn.only = {"example.com"};
+    relay.update(vpn);
+    ask({}, 2, 8); // A pinned question never reaches either external resolver.
+    relay.leave(vpn.id);
+}
+void testDnsDeadlines(const string &request) {
+    LocalResolver native("direct", ipv4("8.8.8.8"));
+    native.line.servers.assign(3, INADDR_LOOPBACK);
+    native.skip = 2;
+    DnsRelay relay([&] { return DnsSources{native.line}; });
+    DnsLine vpn;
+    vpn.id = "private";
+    require(relay.join(vpn, 0), "DNS deadline relay");
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(3000);
+    require(dial(client, endpoint(INADDR_LOOPBACK, relay.port()), 1000), "DNS deadline client");
+    auto ask = [&] {
+        require(sendAll(client, request), "DNS deadline query");
+        char bytes[512];
+        auto n = recv(client, bytes, sizeof bytes, 0);
+        require(n > 12, "DNS deadline response");
+        auto raw = string(bytes, n);
+        return std::pair{raw[3] & 15, inspect(raw, request).ips};
+    };
+    require(ask() == std::pair{0, vector<Ip>{native.answer.load()}} && native.count == 3,
+            "each server has a chance after two timeouts");
+    native.wrongId = true;
+    require(ask() == std::pair{2, vector<Ip>{}} && native.count == 6,
+            "discard mismatched upstream IDs and restore the original client ID");
+    require(relay.hasBase() && ask().first == 2 && relay.hasBase() && ask().first == 2 && !relay.hasBase(),
+            "count consecutive failures by question, not by server");
+    native.wrongId = false;
+    native.rcode = 3;
+    require(ask().first == 3 && relay.hasBase(), "a valid negative DNS answer restores resolver health");
+    relay.leave(vpn.id);
+}
+
+void testSmartRelay(const string &request) {
+    auto publicIp = ipv4("8.8.8.8"), privateIp = ipv4("10.1.2.3");
+    LocalResolver native("native", publicIp), vpn("vpn", privateIp), rival("rival", ipv4("10.1.2.99"));
+    vpn.line.full = true;
+    vpn.line.order = 1;
+    vpn.line.routes = {{ipv4("10.0.0.0"), 8}};
+    DnsRelay relay([&] { return DnsSources{native.line}; });
+    require(relay.join(vpn.line, 0), "smart relay startup");
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(3000);
+    require(dial(client, endpoint(INADDR_LOOPBACK, relay.port()), 1000), "smart DNS client");
+    auto ask = [&] {
+        require(sendAll(client, request), "smart query");
+        char data[512];
+        int n = recv(client, data, sizeof data, 0);
+        require(n > 12, "smart DNS response");
+        return inspect(string(data, n), request).ips;
+    };
+    require(ask() == vector<Ip>{privateIp} && native.count == 1 && vpn.count == 1,
+            "compare primary and full VPN");
+    require(ask() == vector<Ip>{privateIp} && native.count == 1 && vpn.count == 2,
+            "reuse only the resolver, not its answer");
+    vpn.answer = ipv4("9.9.9.9");
+    require(ask() == vector<Ip>{publicIp} && native.count == 2 && vpn.count == 3,
+            "relearn after private network answer changes");
+    vpn.answer = privateIp;
+    rival.line.domains = {"www.example.com"};
+    rival.line.order = 2;
+    require(relay.join(rival.line, 0), "second relay registration");
+    require(ask() == vector<Ip>{rival.answer.load()} && rival.count == 1 && native.count == 2 &&
+                vpn.count == 3,
+            "server suffix is private");
+    vpn.line.only = {"example.com"};
+    relay.update(vpn.line);
+    require(ask() == vector<Ip>{privateIp} && vpn.count == 4 && rival.count == 1 && native.count == 2,
+            "manual domain pin beats longer server suffix");
+    auto offline = vpn.line;
+    offline.servers.clear();
+    relay.update(offline);
+    require(ask().empty() && vpn.count == 4 && rival.count == 1 && native.count == 2,
+            "unreachable pin must never fan out");
+    relay.leave("vpn");
+    require(ask() == vector<Ip>{rival.answer.load()} && rival.count == 2 && native.count == 2,
+            "remaining resolver takes over on disconnect");
+    relay.leave("rival");
+}
+
+void testDns() {
+    testResolverChanges();
+    using namespace std::string_literals;
+    auto request = "\x12\x34\x01\0\0\1\0\0\0\0\0\0\3www\7example\3com\0\0\1\0\1"s;
+    auto q = inspect(request);
+    require(q.name == "www.example.com" && q.kind == 1, "question");
+    auto response = request;
+    response[2] = char(0x81);
+    response[3] = char(0x80);
+    response[7] = 3;
+    response += "\xc0\014\0\5\0\1\0\0\0\074\0\6\3vpn\xc0\020"s;
+    response += "\3vpn\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\1"s;
+    response += "\3bad\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\2"s;
+    testRelay(request, response);
+    testDnsDeadlines(request);
+    testDirectDns(request);
+    testSmartRelay(request);
+    auto packet = inspect(response, request);
+    require(packet.positive && packet.ips == vector<Ip>{ipv4("10.0.0.1")} && packet.ttl == 60,
+            "CNAME ownership");
+    auto different = request;
+    different[0]++;
+    reject([&] { inspect(response, different); });
+    different = request;
+    different[13] = 'x';
+    reject([&] { inspect(response, different); });
+    reject([&] { inspect(response.substr(0, response.size() - 1), request); });
+    auto cycle = request;
+    cycle[12] = char(0xc0);
+    cycle[13] = 12;
+    reject([&] { inspect(cycle); });
+    PendingDns pending;
+    std::promise<void> started, release;
+    auto done = release.get_future();
+    auto leader = std::async(std::launch::async, [&] {
+        return pending.lookup(1, q, false, request, GetTickCount64() + 1500, [&] {
+            started.set_value();
+            done.wait_for(2s);
+            return response;
+        });
+    });
+    started.get_future().wait();
+    std::atomic<int> duplicates = 0;
+    auto other = request;
+    other[0]++;
+    auto duplicate = [&] {
+        ++duplicates;
+        return response;
+    };
+    auto mismatch = other;
+    mismatch[2] ^= 1;
+    require(pending.lookup(1, q, false, mismatch, GetTickCount64() + 200, duplicate).empty(),
+            "different flags not shared");
+    auto unblock = std::async(std::launch::async, [&] {
+        Sleep(100);
+        release.set_value();
+    });
+    auto shared = pending.lookup(1, q, false, other, GetTickCount64() + 1500, duplicate);
+    require(!duplicates && leader.get() == response && shared[0] == other[0] &&
+                shared.substr(1) == response.substr(1),
+            "concurrent query IDs");
+    pending.lookup(1, q, false, request, GetTickCount64() + 1500, duplicate);
+    require(duplicates == 1, "completed response must not be replayed");
+}
+void testNetwork() {
+    Profile login;
+    login.probe = "10.0.0.1:443";
+    login.validate();
+    for (auto invalid : {"10.0.0.1:443:", "10.0.0.1:0", "10.0.0.1:65536", "203.0.113.1:443"}) {
+        login.probe = invalid;
+        reject([&] { login.validate(); });
+    }
+    GatewayHealth health;
+    health.observe(1, 1000);
+    health.observe(1, 2000);
+    for (int n = 0; n < 3; n++)
+        health.observe(0, 12000 + n * 10000);
+    require(health.lost(32000), "gateway outage");
+    health.alive(33000);
+    require(!health.lost(33000), "gateway recovery");
+    Prefix grant{ipv4("10.20.0.0"), 16};
+    SystemRoute own{grant, true, false, false};
+    SystemRoute overlap{{grant.base, 24}, false, true, false};
+    require(repairs({grant}, {own, overlap}, 0).empty(), "LAN precedence");
+    overlap.local = false;
+    overlap.otherVpn = true;
+    require(repairs({grant}, {own, overlap}, 0).empty(), "VPN precedence");
+    overlap.otherVpn = false;
+    require(repairs({grant}, {own, overlap}, 0).size() == 2, "split conflict");
+    require(!parseRoute("route 100.64.0.1") && !parseRoute("route 198.18.1.2"), "reserved networks");
+    RouteLease::Request lease{1, ipv4("10.1.1.1"), ipv4("1.2.3.4"), grant.base, 16, grant.base, 24};
+    require(lease.allowed(), "valid route lease");
+    lease.target = ipv4("1.2.3.4");
+    require(!lease.allowed(), "invalid lease");
+}
+void testUpdates() {
+    require(versionParts(updateTag("https://github.com/yuaneg/RouteLoom/releases/tag/v2.0.30")) >
+                versionParts("2.0.9"),
+            "numeric version");
+    reject([] { updateTag("https://github.com/other/RouteLoom/releases/tag/v2.0.31"); });
+    reject([] { updateTag("https://github.com/yuaneg/RouteLoom/releases/tag/v2.0.31-rc"); });
+}
+} // namespace
+int main(int argc, char **argv) try {
+    winrt::init_apartment();
+    WSADATA data;
+    require(!WSAStartup(MAKEWORD(2, 2), &data), "Winsock");
+    if (argc == 2 && string(argv[1]) == "adapterSplit" && getenv("ROUTELOOM_TEST_ADAPTER")) {
+        // Opt-in only: two localhost TLS servers, two existing matching adapters.
+        // Keep the user's system DNS unchanged. Never let OpenVPN pick a third-party TAP.
+        const bool tap = string(getenv("ROUTELOOM_TEST_ADAPTER")) == "tap";
+        if (tap) {
+            TapLease a, b;
+            auto first = a.acquire(), second = b.acquire();
+            require(first && second && !first->empty() && !second->empty() && first != second,
+                    "two idle dedicated RouteLoom TAP adapters required");
+        }
+        const auto target = ipv4("10.255.253.124"), outside = ipv4("1.1.1.1");
+        const auto child = ipv4("10.255.253.121"), sibling = ipv4("10.255.253.122");
+        auto before = bestPath(target), internet = bestPath(outside);
+        for (auto ip : {target, child, sibling, ipv4("10.255.251.2"), ipv4("10.255.252.2")})
+            require(before.index && bestPath(ip).index == before.index && bestPath(ip).length == 0 &&
+                        internet.index,
+                    "fixture subnet already in use");
+        DnsRelay relay([] { return DnsSources{}; });
+        struct Fixture {
+            Profile p;
+            std::unique_ptr<Session> client;
+            Fixture(int order, DnsRelay &relay, bool tap) {
+                p.id = randomId();
+                p.position = order;
+                p.file = fs::absolute(order == 1 ? "client.ovpn" : "second/client.ovpn");
+                p.certOnly = true;
+                p.automatic = p.repair = p.bypass = false;
+                auto config = p.config(true);
+                require(has(config, "\nremote 127.0.0.1 ") &&
+                            has(config, tap ? "windows-driver tap-windows6" : "windows-driver ovpn-dco"),
+                        "local adapter test configuration required");
+                p.file.clear();
+                p.save(config);
+                client = std::make_unique<Session>(p, &relay);
+                client->prepare = [order, tap](string &raw) {
+                    auto log = "adapter" + to_string(order) + ".log";
+                    if (tap)
+                        require(has(raw, "\ndev-node \"RouteLoom TAP "), "dedicated TAP required");
+                    else
+                        raw += "dev-node \"OpenVPN Data Channel Offload" + string(order == 2 ? " #2" : "") +
+                               "\"\n";
+                    raw += "log-append \"" + (fs::current_path() / log).generic_string() + "\"\n";
+                };
+            }
+            ~Fixture() {
+                client->shutdown();
+                try {
+                    p.remove();
+                } catch (...) {
                 }
-            });
-            DnsLine source;
-            source.id = "test";
-            source.local = QHostAddress::LocalHost;
-            source.servers = {source.local};
-            source.tunnel = true;
-            source.port = tunnel.localPort();
-            DnsRelay relay([&] { return DnsSources{source}; });
-            DnsLine vpn;
-            vpn.id = "vpn";
-            QVERIFY(relay.join(vpn, 0));
-            if (fake) {
-                QTRY_VERIFY(!relay.pools().isEmpty());
-                QCOMPARE(relay.pools().first().length, 15);
-                QCOMPARE(publicNames, 3);
-            } else {
-                QTRY_COMPARE(probes, 2);
-                QTest::qWait(100);
-                QCOMPARE(publicNames, 0);
-                QVERIFY(relay.pools().isEmpty());
+            }
+        } first(1, relay, tap), backup(2, relay, tap);
+        auto waitFor = [&](auto predicate, string message) {
+            for (int i = 0; i < 300; ++i) {
+                if (predicate())
+                    return;
+                Sleep(100);
+            }
+            auto summary = [](Fixture &f) {
+                auto state = f.client->snapshot();
+                return state.summary() + " interface " + to_string(state.network.index) + ", routes " +
+                       to_string(state.network.routes.size());
+            };
+            string paths;
+            for (auto ip : {target, child, sibling, outside}) {
+                auto path = bestPath(ip);
+                paths += " " + ipText(ip) + " -> " + to_string(path.index) + "/" + to_string(path.length);
+            }
+            throw std::runtime_error(message + ": " + summary(first) + " / " + summary(backup) + paths);
+        };
+        auto unchanged = [&] {
+            auto path = bestPath(outside);
+            return path.index == internet.index && path.length == internet.length;
+        };
+        auto uses = [](Fixture &f, Ip ip, int bits) {
+            auto s = f.client->snapshot();
+            auto path = bestPath(ip);
+            return s.established() && s.network.index && path.index == s.network.index && path.length == bits;
+        };
+        backup.client->start();
+        waitFor([&] { return uses(backup, target, 32) && uses(backup, child, 32); }, "backup startup");
+        first.client->start();
+        auto partitioned = [&] {
+            return uses(first, target, 32) && uses(first, sibling, 30) && uses(backup, child, 32) &&
+                   backup.client->snapshot().network.routes.size() == 1 && unchanged();
+        };
+        waitFor(partitioned, "reverse order, shared host and more-specific route");
+        Sleep(3000);
+        require(partitioned(), "unstable route ownership");
+        std::cout << (tap ? "TAP" : "DCO") << " adapters " << first.client->snapshot().network.index
+                  << " and " << backup.client->snapshot().network.index << ", external interface "
+                  << internet.index << ", reverse start /32 priority and /30 split passed" << std::endl;
+        first.client->shutdown();
+        waitFor(
+            [&] {
+                return uses(backup, target, 32) && uses(backup, child, 32) &&
+                       bestInterface(sibling) == before.index && unchanged();
+            },
+            "backup handoff");
+        backup.client->shutdown();
+        waitFor(
+            [&] {
+                for (auto ip : {target, child, sibling, ipv4("10.255.251.2"), ipv4("10.255.252.2")})
+                    if (bestInterface(ip) != before.index || bestPath(ip).length != before.length)
+                        return false;
+                return unchanged();
+            },
+            "route cleanup");
+        std::cout << "Live adapter handoff, external path and route cleanup passed\n";
+        return 0;
+    }
+    if (argc == 2 && string(argv[1]) == "installedService" && getenv("ROUTELOOM_TEST_INSTALLED")) {
+        Management m;
+        string pin = "01";
+        for (int i = 1; i < 32; i++)
+            pin += ":01";
+        m.open("client\ndev null\nauth-user-pass\ndns server -128 address 127.0.0.1\nremote 127.0.0.1 "
+               "1\npeer-fingerprint " +
+                   pin + "\n",
+               {});
+        m.command("signal SIGTERM");
+        for (int i = 0; i < 100; i++) {
+            if (ready(m.channel, 100)) {
+                char b[4096];
+                if (recv(m.channel, b, sizeof b, 0) <= 0)
+                    return 0;
             }
         }
+        throw std::runtime_error("Engine exit timeout");
     }
-    void dnsOverTcp() {
-        QTcpServer dns;
-        QVERIFY(dns.listen(QHostAddress::LocalHost));
-        DnsLine system;
-        system.id = "physical";
-        system.local = QHostAddress::LocalHost;
-        system.servers << system.local;
-        system.port = dns.serverPort();
-        DnsRelay relay([&] { return DnsSources{system}; });
-        DnsLine vpn;
-        vpn.id = "unused";
-        QVERIFY(relay.join(vpn,0));
-        QTcpSocket query;
-        query.connectToHost(QHostAddress::LocalHost, relay.port());
-        QTRY_COMPARE(query.state(), QAbstractSocket::ConnectedState);
-        auto packet = QByteArray::fromHex("1234010000010000000000000364657604746573740000010001");
-        query.write(QByteArray(1,'\0'));
-        query.write(char(packet.size()) + packet);
-        QTRY_VERIFY(dns.hasPendingConnections());
-        auto *request = dns.nextPendingConnection();
-        QTRY_COMPARE(request->bytesAvailable(), packet.size() + 2);
-        auto reply = request->readAll();
-        reply[4] = char(0x81);
-        request->write(reply.left(7));
-        request->write(reply.mid(7));
-        QTRY_COMPARE(query.bytesAvailable(), reply.size());
-        QCOMPARE(query.readAll().mid(2,2), packet.left(2));
-        query.disconnectFromHost();
-    }
-    void pushedDnsWithoutReconnect() {
-        write("client\ndev tun\nremote vpn.example\nauth-user-pass\n"
-              "pull-filter accept \"route 10.9.\"\npull-filter ignore 'route '\n");
-        DnsLine native;
-        native.id = "physical";
-        DnsRelay relay([&] { return DnsSources{native}; });
-        DnsLine placeholder;
-        placeholder.id = "pending";
-        QVERIFY(relay.join(placeholder, 0));
-        Engine engine;
-        engine.resolver = &relay;
-        int launches = 0;
-        QTcpSocket fake;
-        engine.launch = [&](QString file, quint16 port, QByteArray) {
-            QFile options(file);
-            if (!options.open(QIODevice::ReadOnly)
-                || !options.readAll().contains("dns server -128 address 127.0.0.1\n"))
-                return Launch{0, "missing resolver"};
-            QMetaObject::invokeMethod(&fake, [&,port] {
-                ++launches;
-                fake.connectToHost(QHostAddress::LocalHost,port);
-            });
-            return Launch{55,{}};
+    if (argc == 2 && string(argv[1]) == "loopbackTls" && getenv("ROUTELOOM_TEST_LOOPBACK")) {
+        Profile p;
+        p.id = randomId();
+        p.file = fs::absolute("client.ovpn");
+        p.certOnly = true;
+        p.automatic = p.repair = false;
+        auto config = p.config(true);
+        p.file.clear();
+        p.save(config);
+        Profile other = p;
+        other.id = randomId();
+        other.file = fs::absolute("second/client.ovpn");
+        auto secondConfig = other.config(true);
+        other.file.clear();
+        other.save(secondConfig);
+        // Exercise the real Windows management password prompt on one of
+        // the two pinned loopback tunnels. Never save the fixture password.
+        other.certOnly = false;
+        other.user = "local-test";
+        other.password = "test-only@mock.invalid";
+        Session s(p), second(other);
+        s.prepare = [](string &raw) {
+            require(has(raw, "\nremote 127.0.0.1 "), "fixture");
+            raw.replace(raw.find("dev tun\n"), 8, "dev null\nifconfig-noexec\nroute-noexec\n");
         };
-        engine.owns = [](quint32 pid, quint16, quint16) { return pid == 55; };
-        Session s(nullptr, engine);
-        s.profile = profile;
-        s.profile.domains = "Office.test";
+        second.prepare = s.prepare;
         s.start();
-        QTRY_VERIFY(fake.bytesAvailable());
-        fake.write("SUCCESS: password is correct\n"
-                   ">LOG:1,I,PUSH_REPLY,route 10.9.0.254\n"
-                   ">LOG:1,I,PUSH: Received control message: 'PUSH_REPLY,dhcp-option DNS 10.9.0.1,dhcp-option DOMAIN corp.example,route 10.9.0.0 255.255.0.0,route 10.0.0.0 255.0.0.0'\n"
-                   ">STATE:1,CONNECTED,SUCCESS,10.9.0.2,192.0.2.1,1194\n");
-        QTRY_VERIFY(s.connected());
-        QCOMPARE(s.network().servers, QList<QHostAddress>{QHostAddress("10.9.0.1")});
-        QCOMPARE(relay.owner("wiki.office.test"),profile.id);
-        QCOMPARE(relay.owner("repo.corp.example"),profile.id);
-        QVERIFY(s.proxyRules().contains("*.corp.example"));
-        QCOMPARE(s.network().routes.size(),1);
-        QCOMPARE(launches,1);
-        s.stop();
-        QVERIFY(relay.owner("wiki.office.test").isEmpty());
-        QVERIFY(relay.owner("repo.corp.example").isEmpty());
-    }
-    void routePolicy() {
-        quint32 base;
-        QCOMPARE(route_prefix("route 10.2.0.0 255.255.0.0", &base), 16);
-        QCOMPARE(route_prefix("route 0.0.0.0 0.0.0.0", &base), -1);
-        QCOMPARE(route_prefix("route 10.2.0.0 255.255.0.0 net_gateway", &base), -1);
-        Prefix grant{base, 16}, child{base+256,24};
-        QList<SystemRoute> table{{grant,true,false,false},{child,false,false,false}};
-        auto plan = repairs({grant}, table, 0);
-        QCOMPARE(plan.size(), 2);
-        QCOMPARE(plan[0].directive(), QByteArray("route 10.2.1.0 255.255.255.128 vpn_gateway\n"));
-        QCOMPARE(repairs({grant}, table, child.base+1).size(), 1);
-        table[1].local = true;
-        QVERIFY(repairs({grant}, table, 0).isEmpty());
-        table[1] = {child,false,false,true};
-        QVERIFY(repairs({grant}, table, 0).isEmpty());
-        table[1] = {{child.base,32},false,false,false};
-        QVERIFY(repairs({grant}, table, 0).isEmpty());
-    }
-    void routeLease() {
-        RouteLease::Request host{3,0x0a010001,0x01010101,0x0a010000,16,0x0a010205,32};
-        QVERIFY(host.allowed());
-        auto split = host;
-        split.target = 0x0a010200;
-        split.prefix = 24;
-        QVERIFY(split.allowed());
-        for (quint32 width : {0u, 16u, 33u, 255u, 0xffffffffu}) {
-            auto attempt = split;
-            attempt.prefix = width;
-            QVERIFY(!attempt.allowed());
+        second.start();
+        for (int i = 0; i < 300 && s.snapshot().active() && second.snapshot().active(); i++) {
+            if (s.snapshot().established() && second.snapshot().established())
+                break;
+            Sleep(100);
         }
-        host.target = host.local;
-        QVERIFY(!host.allowed());
-        host.target = 0x0a010111;
-        host.peer = host.target;
-        QVERIFY(!host.allowed());
-        host.target = 0x0a020102;
-        QVERIFY(!host.allowed());
-        host.network = 0x08080000;
-        host.target = 0x08080808;
-        QVERIFY(!host.allowed());
-        host.bits = 0;
-        QVERIFY(!host.allowed());
+        auto firstState = s.snapshot(), secondState = second.snapshot();
+        s.shutdown();
+        Sleep(800);
+        auto survivor = second.snapshot();
+        second.shutdown();
+        p.remove();
+        other.remove();
+        require(firstState.established(), firstState.summary());
+        require(secondState.established(), "management login failed: " + secondState.summary());
+        require(survivor.established() && survivor.started == secondState.started,
+                "second session interrupted");
+        require(!s.snapshot().active() && !second.snapshot().active(), "session shutdown");
+        std::cout << "Two simultaneous TLS sessions and independent disconnect passed\n";
+        return 0;
     }
-    void gatewayHealth() {
-        GatewayHealth health;
-        for (int i=0; i<18; ++i) health.observe(0,i*10000);
-        QVERIFY(!health.lost(180000));
-        health.observe(1,190000);
-        health.observe(1,200000);
-        health.observe(0,210000);
-        health.observe(0,220000);
-        QVERIFY(!health.lost(230000));
-        health.observe(0,230000);
-        QVERIFY(health.lost(230000));
-        health.alive(230100);
-        QVERIFY(!health.lost(250000));
-        auto p = profile;
-        p.probe = "1.1.1.1:443";
-        QVERIFY(!credentialsError(p).isEmpty());
-        p.probe = "10.0.0.8:443";
-        QVERIFY(credentialsError(p).isEmpty());
+    require(argc == 1, "Unknown test");
+    testDns();
+    testNetwork();
+    testUpdates();
+    {
+        require(TapLease::number("RouteLoom TAP 2") == 2 && !TapLease::number("cfw-tap") &&
+                    !TapLease::number("RouteLoom TAP 01") && !TapLease::number("RouteLoom TAP 2\"\nup cmd"),
+                "strict dedicated TAP names");
+        const std::map<unsigned, bool> taps{{1, true}, {2, false}, {3, true}};
+        TapLease first, other;
+        require(first.acquire({}) == "" && first.acquire(taps) == "dev-node \"RouteLoom TAP 1\"\n",
+                "default TAP and dedicated selection");
+        {
+            TapLease second;
+            require(second.acquire(taps) == "dev-node \"RouteLoom TAP 3\"\n" &&
+                        first.acquire({{1, false}}) == "dev-node \"RouteLoom TAP 1\"\n" &&
+                        !other.acquire(taps),
+                    "TAP isolation during parallel connections and reconnects");
+        }
+        require(other.acquire(taps) == "dev-node \"RouteLoom TAP 3\"\n", "release TAP on disconnect");
     }
-    void protocol() {
-        QTcpSocket fake;
-        QByteArray token, output;
-        Engine engine;
-        engine.launch = [&](QString file, quint16 port, QByteArray password) {
-            if (!QFile::exists(file)) return Launch{0,"配置不存在"};
-            QMetaObject::invokeMethod(&fake, [&, password, port] {
-                token = password;
-                fake.connectToHost(QHostAddress::LocalHost, port);
-            });
-            return Launch{42, {}};
-        };
-        engine.owns = [](quint32 pid, quint16, quint16) { return pid == 42; };
-        connect(&fake, &QTcpSocket::readyRead, &fake, [&] { output += fake.readAll(); });
-        engine.now = []{return 30;};
-        Session s(nullptr, engine);
-        s.profile = profile;
-        s.start();
-        QTRY_VERIFY(!token.isEmpty() && output.contains(token));
-        fake.write("ENTER PASSWORD:SUCCESS: password is correct\r\n");
-        QTRY_VERIFY(output.contains("hold release\n"));
-        fake.write(">PASSWORD:Need 'Auth' username/password SC:1,Enter PIN\r\n");
-        QSignalSpy challenge(&s, &Session::challenge);
-        QTRY_COMPARE(challenge.count(), 1);
-        s.respond("123456");
-        QTRY_VERIFY(output.contains("SCRV1:c2VjcmV0:MTIzNDU2"));
-        fake.write(">STATE:100,CONNECTED,SUCCESS,10.2.0.7,192.0.2.8,1194\r\n>BYTECOUNT:123,45\r\n");
-        QTRY_VERIFY(s.connected());
-        QCOMPARE(s.received, 123ULL);
-        QCOMPARE(s.sent, 45ULL);
-        QCOMPARE(s.address, QString("10.2.0.7"));
-        fake.write(">STATE:101,RECONNECTING,ping-restart,,,,\r\n");
-        QTRY_VERIFY(!s.connected() && s.active());
-        s.stop();
-        QVERIFY(!s.active());
-        QTRY_COMPARE(fake.state(), QAbstractSocket::UnconnectedState);
-        output.clear();
-        token.clear();
-        s.start();
-        QTRY_VERIFY(!token.isEmpty() && output.contains(token));
-        fake.write("SUCCESS: password is correct\n>PASSWORD:Need 'Auth' username/password\n");
-        QTRY_VERIFY(output.contains("password \"Auth\" \"secret\""));
-        fake.write(">PASSWORD:Verification Failed: 'Auth'\n");
-        QTRY_VERIFY(!s.active());
-        QVERIFY(s.status.contains("身份验证失败"));
-        QTRY_COMPARE(fake.state(), QAbstractSocket::UnconnectedState);
-        output.clear();
-        token.clear();
-        s.profile.dynamic = true;
-        s.profile.seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        s.start();
-        QTRY_VERIFY(!token.isEmpty() && output.contains(token));
-        fake.write("SUCCESS: password is correct\n>PASSWORD:Need 'Auth' username/password\n");
-        QTRY_VERIFY(output.contains("secret287082"));
-        fake.write(">PASSWORD:Need 'Auth' username/password\n");
-        QTRY_VERIFY(s.status.contains("等待下一轮"));
-        QCOMPARE(output.count("secret287082"), 1);
-        s.stop();
+    require(otp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1) == "287082", "TOTP");
+    require(protect(protect("test", true), false) == "test", "DPAPI");
+    require(!parseRoute("route 127.0.0.1") && !parseRoute("route 10.0.0.0 255.0.255.0") &&
+                !parseRoute("route 10.1.0.0 255.255.0.0 net_gateway"),
+            "route guard");
+    require(parseRoute("route 10.13.2.1 255.255.0.0")->base == ipv4("10.13.0.0"), "route");
+    Profile p;
+    p.id = randomId();
+    p.name = "test";
+    p.password = "sample";
+    p.remember = true;
+    p.certOnly = true;
+    auto raw = p.config(true, "client\ndev tun\nremote vpn.example.com\nredirect-gateway def1\n");
+    require(!has(raw, "redirect-gateway"), "default route");
+    reject([&] { p.config(true, raw + "static-challenge OTP 0\n"); });
+    reject([&] { p.config(true, raw + "http-proxy proxy.example 65536\n"); });
+    auto withLogin = p.config(true, raw + "auth-user-pass user.txt\nstatic-challenge \"One time code\" 0\n");
+    require(!has(withLogin, "user.txt") && has(withLogin, "static-challenge"), "import sanitized challenge");
+    bool denied = false;
+    try {
+        p.config(true, raw + "up run.exe\n");
+    } catch (...) {
+        denied = true;
     }
-#ifdef Q_OS_WIN
-    void loopbackTls() {
-        if (!qEnvironmentVariableIsSet("ROUTELOOM_TEST_LOOPBACK"))
-            QSKIP("Requires the local test server in tests/loopback.py");
-        QFile config("client.ovpn");
-        QVERIFY(config.open(QIODevice::ReadOnly));
-        write(config.readAll());
-        Engine engine;
-        engine.launch = [](QString path, quint16 port, QByteArray token) {
-            // The product only accepts tun/tap. Substitute a null device here
-            // so the TLS interoperability test never configures a real adapter.
-            QFile run(path);
-            if (!run.open(QIODevice::ReadWrite)) return Launch{0,"Cannot open runtime profile"};
-            auto data = run.readAll();
-            if (!data.contains("\nremote 127.0.0.1 ") || !data.contains("\ndev tun\n"))
-                return Launch{0,"Incorrect test fixture"};
-            data.replace("\ndev tun\n","\ndev null\nifconfig-noexec\nroute-noexec\n");
-            if (!run.resize(0) || !run.seek(0) || run.write(data) != data.size() || !run.flush())
-                return Launch{0,"Cannot prepare loopback profile"};
-            run.close();
-            return startEngine(path,port,token);
-        };
-        Session s(nullptr,engine);
-        s.profile = profile;
-        s.profile.certOnly = true;
-        s.profile.user.clear();
-        s.profile.password.clear();
-        s.profile.automatic = false;
-        s.profile.repair = false;
-        s.start();
-        QTRY_VERIFY_WITH_TIMEOUT(s.connected() || !s.active(),20000);
-        QVERIFY2(s.connected(), qPrintable(s.status));
-        s.stop();
-        QVERIFY(!s.active());
+    require(denied, "profile script");
+    denied = false;
+    try {
+        p.config(true, raw + "dev-node external\n");
+    } catch (...) {
+        denied = true;
     }
-    void installedService() {
-        if (!qEnvironmentVariableIsSet("ROUTELOOM_TEST_INSTALLED"))
-            QSKIP("Only run on a disposable machine after installing RouteLoom");
-        // Hold at the management prompt. No VPN endpoint or real credentials
-        // are needed to test the installed service, engine and PID checks.
-        write("client\ndev null\nauth-user-pass\ndns server -128 address 127.0.0.1\nremote 127.0.0.1 1\npeer-fingerprint "
-              + QByteArray(32, '\x01').toHex(':') + "\n");
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
-        auto token = QUuid::createUuid().toByteArray(QUuid::Id128);
-        auto result = startEngine(profile.file, server.serverPort(), token);
-        QVERIFY2(result.pid, qPrintable(result.error));
-        QVERIFY(server.hasPendingConnections() || server.waitForNewConnection(15000));
-        auto *socket = server.nextPendingConnection();
-        QVERIFY(socket);
-        QVERIFY(ownsConnection(result.pid, socket->peerPort(), server.serverPort()));
-        QVERIFY(!ownsConnection(0, socket->peerPort(), server.serverPort()));
-        socket->write(token + '\n');
-        QByteArray response;
-        connect(socket, &QTcpSocket::readyRead, this, [&] { response += socket->readAll(); });
-        response += socket->readAll();
-        QTRY_VERIFY_WITH_TIMEOUT(response.contains("SUCCESS: password is correct"), 10000);
-        socket->write("signal SIGTERM\n");
-        socket->flush();
-        QTRY_COMPARE_WITH_TIMEOUT(socket->state(), QAbstractSocket::UnconnectedState, 10000);
+    require(denied, "untrusted profiles cannot select network adapters");
+    p.save(raw);
+    {
+        Profile dynamic = p;
+        dynamic.dynamic = true;
+        dynamic.certOnly = false;
+        dynamic.seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        std::optional<uint64_t> attempt, relaunched;
+        require(dynamic.reserveCode(31, attempt) == "287082" && attempt == 1 &&
+                    readKey(p.key(), L"counter") == "1" && !dynamic.reserveCode(32, relaunched),
+                "reserve a window only once across application restarts");
+        eraseKey(p.key(), L"counter");
+        require(!dynamic.reserveCode(33, attempt) && !dynamic.reserveCode(59, attempt) &&
+                    dynamic.reserveCode(60, attempt).has_value() && attempt == 2,
+                "a session retains its own last window until a new code is available");
+        writeKey(p.key(), L"counter", "3x");
+        reject([&] { dynamic.reserveCode(90, attempt); });
+        require(attempt == 2 && readKey(p.key(), L"counter") == "3x",
+                "malformed saved counters cannot advance a session");
+        const DWORD legacyStep = 3;
+        writeKey(p.key(), L"counter", string(reinterpret_cast<const char *>(&legacyStep), sizeof legacyStep),
+                 REG_DWORD);
+        require(!dynamic.reserveCode(90, attempt) && dynamic.reserveCode(120, attempt).has_value() &&
+                    readKey(p.key(), L"counter") == "4",
+                "read legacy numeric counters and migrate on successful reservation");
+        eraseKey(p.key(), L"counter");
     }
-    void windowsVault() {
-        auto encrypted = protect("sample-credential", true);
-        QVERIFY(!encrypted.isEmpty());
-        QVERIFY(!encrypted.contains("sample-credential"));
-        QCOMPARE(protect(encrypted,false), QByteArray("sample-credential"));
-        auto p = profile;
-        p.id = QUuid::createUuid().toString(QUuid::Id128);
-        p.remember = true;
-        p.keyPassword = "test-passphrase";
-        p.seed = "JBSWY3DPEHPK3PXP";
-        QString error;
-        QVERIFY(p.save(p.config(error, true)));
-        auto restored = Profile::load(p.id);
-        QVERIFY(restored.remember);
-        QCOMPARE(restored.password, p.password);
-        QCOMPARE(restored.seed, p.seed);
-        QCOMPARE(restored.keyPassword, p.keyPassword);
-        p.remember = false;
-        QVERIFY(p.save());
-        QVERIFY(!QSettings().contains(p.settingsKey() + "vault"));
-        restored = Profile::load(p.id);
-        QVERIFY(!restored.remember && restored.password.isEmpty() &&
-                restored.seed.isEmpty() && restored.keyPassword.isEmpty());
-        QVERIFY(p.remove());
+    require(has(p.config(), supervisedOptions), "supervisor owns the automatic retry budget");
+    p.automatic = false;
+    require(!has(p.config(), supervisedOptions), "keep manual connection options");
+    p.automatic = true;
+    auto loaded = Profile::load();
+    require(std::any_of(loaded.begin(), loaded.end(),
+                        [&](auto &item) {
+                            return item.id == p.id && item.password == p.password &&
+                                   has(item.config(), "auth-nocache");
+                        }),
+            "vault");
+    auto encrypted = readKey(p.key(), L"vault");
+    reject([&] {
+        SettingsTransaction update;
+        auto values = update.open(p.key());
+        values.write(L"name", "incomplete");
+        values.erase(L"vault");
+        values.write(L"file", string(1, char(0xff))); // invalid UTF-8 after two staged changes
+        update.commit();
+    });
+    require(readKey(p.key(), L"name") == p.name && readKey(p.key(), L"vault") == encrypted &&
+                readKey(p.key(), L"file") == text(p.file.wstring()),
+            "an interrupted save must preserve the entire previous profile");
+    string legacy;
+    for (char byte : "@ByteArray(" + encrypted + ")") {
+        legacy.push_back(byte);
+        legacy.push_back(0);
     }
-#endif
-};
-QTEST_GUILESS_MAIN(ClientTests)
-#include "client.moc"
+    writeKey(p.key(), L"vault", legacy, REG_BINARY);
+    loaded = Profile::load();
+    require(std::any_of(loaded.begin(), loaded.end(),
+                        [&](const auto &item) { return item.id == p.id && item.password == p.password; }),
+            "Qt UTF-16 binary vault");
+    auto original = p.file;
+    writeKey(p.key(), L"vault", protect(R"(["test",false,""])", true), REG_BINARY);
+    loaded = Profile::load();
+    auto broken =
+        std::find_if(loaded.begin(), loaded.end(), [&](const auto &item) { return item.id == p.id; });
+    require(broken != loaded.end() && broken->vaultUnavailable && broken->hasCredentials() &&
+                broken->password.empty() && has(broken->storageSummary(), "无法读取"),
+            "unreadable vault can be cleared without exposing partially decoded values");
+    p = *broken;
+    p.clearCredentials();
+    require(!p.hasCredentials() && p.storageSummary() == "客户端证书" && p.needsLogin(Cause::privateKey) &&
+                !p.needsLogin() && readKey(p.key(), L"vault").empty() && fs::is_regular_file(original) &&
+                has(p.config(), "auth-nocache"),
+            "credential cleanup preserves configuration");
+    p.remove();
+    return 0;
+} catch (std::exception const &e) {
+    std::cerr << e.what() << std::endl;
+    return 1;
+}

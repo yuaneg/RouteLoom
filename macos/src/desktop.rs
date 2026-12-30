@@ -60,20 +60,20 @@ const DNS_FAILED: u8 = 12;
 const DNS_MASK: u8 = 12;
 const NETWORK_CHANGED: u8 = 0x30;
 const POOL_CHANGED: u8 = 0x40;
-fn serve_one(mut s: UnixStream) -> Result<()> {
-    use std::io::Read;
-    let uid = peer(&s)?;
-    ensure!(enrolled(uid) && same_client(&s)?, "未获授权的调用方");
-    s.set_read_timeout(Some(Duration::from_secs(4)))?;
-    s.set_write_timeout(Some(Duration::from_secs(4)))?;
-    let mut addr = [0u8; 12];
-    s.read_exact(&mut addr)?;
-    if addr == HELPER_PROBE {
-        s.write_all(&[READY])?;
-        return Ok(());
-    }
-    let field = |n: usize| Ip::new(addr[n], addr[n + 1], addr[n + 2], addr[n + 3]);
-    let (ip, gw, dst) = (field(0), field(4), field(8));
+struct Config {
+    routes: Vec<PushedRoute>,
+    dns: Dns,
+    proxy: Option<BTreeSet<String>>,
+}
+
+fn read_config(
+    s: &mut impl std::io::Read,
+    uid: u32,
+    ip: Ip,
+    gw: Ip,
+    dst: Ip,
+    existing: Option<&str>,
+) -> Result<Config> {
     let mut routes = vec![];
     if dst == Ip::UNSPECIFIED {
         let mut count = [0u8];
@@ -90,7 +90,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     } else {
         routes.push(PushedRoute::host(dst))
     }
-    validate_request(uid, ip, gw, &routes, &local_networks()?)?;
+    validate_request(uid, ip, gw, &routes, &local_networks_except(existing)?)?;
     let mut size = [0; 2];
     s.read_exact(&mut size)?;
     let len = u16::from_be_bytes(size) as usize;
@@ -99,7 +99,7 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     s.read_exact(&mut data)?;
     let dns = Dns::decode(std::str::from_utf8(&data)?, &routes, gw)?;
     ensure!(
-        !routes.is_empty() || dns.servers.contains(&gw),
+        existing.is_some() || !routes.is_empty() || dns.servers.contains(&gw),
         "无路由或网关 DNS"
     );
     let mut proxy_size = [0; 4];
@@ -114,6 +114,24 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     } else {
         None
     };
+    Ok(Config { routes, dns, proxy })
+}
+
+fn serve_one(mut s: UnixStream) -> Result<()> {
+    use std::io::Read;
+    let uid = peer(&s)?;
+    ensure!(enrolled(uid) && same_client(&s)?, "未获授权的调用方");
+    s.set_read_timeout(Some(Duration::from_secs(4)))?;
+    s.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let mut addr = [0u8; 12];
+    s.read_exact(&mut addr)?;
+    if addr == HELPER_PROBE {
+        s.write_all(&[READY])?;
+        return Ok(());
+    }
+    let field = |n: usize| Ip::new(addr[n], addr[n + 1], addr[n + 2], addr[n + 3]);
+    let (ip, gw, dst) = (field(0), field(4), field(8));
+    let Config { routes, dns, proxy } = read_config(&mut s, uid, ip, gw, dst, None)?;
     let (tun, name) = configure(ip, gw, &routes)?;
     transfer(&s, Some(&tun))?;
     s.write_all(format!("{name}\n").as_bytes())?;
@@ -123,13 +141,22 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
         // The control stream is the lease. Never retain the utun in this thread.
         s.set_read_timeout(None)?;
         thread::Builder::new().spawn(move || {
-            let Ok(grant) = manager::Lease::new(&s, &name, uid, ip, gw, &routes) else {
+            // One immutable expected table per live lease. No second DNS-side
+            // reconstruction from the raw push or from historical records.
+            let routes = std::sync::Arc::new(routes);
+            let Ok(grant) = manager::Lease::new(&s, &name, uid, ip, gw, routes.clone()) else {
                 return;
             };
-            let forward = dns
+            // Exact /32s can already belong to another live grant. Resolve
+            // that collision only after the new descriptor has been accepted.
+            let Ok(mut moved) = grant.replace(routes.clone()) else {
+                return;
+            };
+            let mut dns = dns;
+            let mut forward = dns
                 .smart
-                .then(|| forward::Lease::new(&name, grant.0, &routes, &dns));
-            let _store = if dns.smart || dns.servers.is_empty() {
+                .then(|| forward::Lease::new(&name, grant.0, routes, &dns));
+            let mut store = if dns.smart || dns.servers.is_empty() {
                 None
             } else {
                 let Ok(store) = dns.install(&name) else {
@@ -140,18 +167,82 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
             if !dns.smart {
                 network::connected();
             }
-            let lease = proxy.map(ProxyLease::acquire);
-            let flags = || {
-                let proxy_pending = lease.is_some() && PROXY_STATE.lock().unwrap().retry;
-                let dns_state = forward.as_ref().map_or(0, forward::Lease::status);
-                dns_state | forward::revision() | if proxy_pending { PROXY_PENDING } else { 0 }
-            };
-            let initial = flags();
-            if s.write_all(&[READY | initial]).is_ok() {
-                grant.monitor(&s, initial, flags);
+            let mut lease = proxy.map(ProxyLease::acquire);
+            let mut native_failed = false;
+            let mut first = true;
+            let mut accepted = true;
+            loop {
+                let flags = || {
+                    let proxy_pending = lease.is_some() && PROXY_STATE.lock().unwrap().retry;
+                    let dns_state = if native_failed {
+                        DNS_FAILED
+                    } else {
+                        forward.as_ref().map_or(0, forward::Lease::status)
+                    };
+                    dns_state | forward::revision() | if proxy_pending { PROXY_PENDING } else { 0 }
+                };
+                let initial = flags();
+                let reply = [READY | initial, u8::from(accepted)];
+                if s.write_all(&reply[..if first { 1 } else { 2 }]).is_err()
+                    || s.write_all(&[moved.len() as u8]).is_err()
+                    || moved
+                        .drain(..)
+                        .try_for_each(|(dst, old)| {
+                            s.write_all(&dst.octets())?;
+                            s.write_all(&old.octets())
+                        })
+                        .is_err()
+                    || !grant.monitor(&s, initial, flags)
+                {
+                    break;
+                }
+                first = false;
+                let mut size = [0; 4];
+                if s.read_exact(&mut size).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(size) as usize;
+                if len == 0 || len > 24000 {
+                    break;
+                }
+                let mut bytes = vec![0; len];
+                if s.read_exact(&mut bytes).is_err() {
+                    break;
+                }
+                let mut input = bytes.as_slice();
+                let update = read_config(&mut input, uid, ip, gw, Ip::UNSPECIFIED, Some(&name));
+                let Ok(next) = update else {
+                    accepted = false;
+                    continue;
+                };
+                if !input.is_empty() {
+                    break;
+                }
+                let routes = std::sync::Arc::new(next.routes);
+                moved = match grant.replace(routes.clone()) {
+                    Ok(moved) => moved,
+                    Err(e) => {
+                        eprintln!("RouteLoom: {e}");
+                        accepted = false;
+                        continue;
+                    }
+                };
+                accepted = true;
+                if dns != next.dns || native_failed {
+                    store.take();
+                    native_failed = false;
+                    if !next.dns.smart && !next.dns.servers.is_empty() {
+                        // A DNS registration failure must not tear down a live utun.
+                        store = next.dns.install(&name).ok();
+                        native_failed = store.is_none();
+                    }
+                }
+                dns = next.dns;
+                forward = dns
+                    .smart
+                    .then(|| forward::Lease::new(&name, grant.0, routes, &dns));
+                lease = next.proxy.map(ProxyLease::acquire);
             }
-            drop(forward);
-            drop(lease);
         })?;
     }
     Ok(())
@@ -177,12 +268,13 @@ fn service() -> Result<()> {
     }
     Ok(())
 }
-// A live network belongs to a single bridge iteration, never to retry state.
+// Keep the descriptor and authenticated control channel for the OpenVPN session.
 struct Interface {
     control: UnixStream,
     tun: Sock,
     name: String,
     status: u8,
+    handoffs: handoff::Recent,
 }
 fn authorized(
     ip: Ip,
@@ -200,6 +292,58 @@ fn authorized(
     }
     request_interface(ip, gw, ips, dns, proxy)
 }
+fn write_config(
+    s: &mut impl Write,
+    ips: &[PushedRoute],
+    dns: &Dns,
+    proxy: Option<&[String]>,
+    single: bool,
+) -> Result<()> {
+    ensure!(ips.len() <= 128, "路由数量异常");
+    if !single {
+        s.write_all(&[ips.len() as u8])?;
+        for dst in ips {
+            s.write_all(&dst.net.octets())?;
+            s.write_all(&[dst.prefix as u8])?;
+        }
+    }
+    let data = dns.encode();
+    s.write_all(&(data.len() as u16).to_be_bytes())?;
+    s.write_all(data.as_bytes())?;
+    let data = proxy
+        .map(serde_json::to_vec)
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(data.len() <= 13000, "代理例外过长");
+    s.write_all(&(data.len() as u32).to_be_bytes())?;
+    s.write_all(&data)?;
+    Ok(())
+}
+
+impl Interface {
+    fn update(&mut self, ips: &[PushedRoute], dns: &Dns, proxy: Option<&[String]>) -> Result<bool> {
+        use std::io::Read;
+        let mut body = Vec::new();
+        write_config(&mut body, ips, dns, proxy, false)?;
+        self.control.write_all(&(body.len() as u32).to_be_bytes())?;
+        self.control.write_all(&body)?;
+        // Status notifications can already be queued. Only READY frames
+        // acknowledge a request, with one additional result byte.
+        let mut byte = [0];
+        loop {
+            self.control.read_exact(&mut byte)?;
+            if byte[0] & READY != 0 {
+                break;
+            }
+        }
+        self.status = byte[0] & !READY;
+        self.control.read_exact(&mut byte)?;
+        self.handoffs
+            .receive(&mut self.control, ips, byte[0] == 1)?;
+        Ok(byte[0] == 1)
+    }
+}
+
 fn request_interface(
     ip: Ip,
     gw: Ip,
@@ -226,23 +370,7 @@ fn request_interface(
         ]
         .concat(),
     )?;
-    if !single {
-        s.write_all(&[ips.len() as u8])?;
-        for dst in ips {
-            s.write_all(&dst.net.octets())?;
-            s.write_all(&[dst.prefix as u8])?;
-        }
-    }
-    let data = dns.encode();
-    s.write_all(&(data.len() as u16).to_be_bytes())?;
-    s.write_all(data.as_bytes())?;
-    let data = proxy
-        .map(serde_json::to_vec)
-        .transpose()?
-        .unwrap_or_default();
-    ensure!(data.len() <= 13000, "代理例外过长");
-    s.write_all(&(data.len() as u32).to_be_bytes())?;
-    s.write_all(&data)?;
+    write_config(&mut s, ips, dns, proxy, single)?;
     let tun = transfer(&s, None)?.context("接口无效")?;
     s.write_all(&[1])?;
     let mut name = String::new();
@@ -253,7 +381,10 @@ fn request_interface(
     let mut ok = [0];
     reader.read_exact(&mut ok).context("网络助手配置失败")?;
     ensure!(ok[0] & READY != 0, "网络助手配置异常");
+    let mut handoffs = handoff::Recent::default();
+    handoffs.receive(&mut reader, ips, true)?;
     Ok(Interface {
+        handoffs,
         control: s,
         tun,
         name: name.trim().to_owned(),
@@ -272,4 +403,49 @@ fn descriptor() -> Result<()> {
     y.recv(&mut buf)?;
     assert_eq!(&buf, b"ok");
     Ok(())
+}
+
+#[test]
+fn live_update_keeps_descriptor_and_skips_old_status() -> Result<()> {
+    use std::io::Read;
+    let (control, mut server) = UnixStream::pair()?;
+    let (tun, other) = Sock::pair()?;
+    let mut interface = Interface {
+        control,
+        tun,
+        name: "utun-test".into(),
+        status: 0,
+        handoffs: handoff::Recent::default(),
+    };
+    let host = PushedRoute::cidr("106.75.40.33")?;
+    let helper = thread::spawn(move || -> Result<()> {
+        for accepted in [0, 1] {
+            let mut size = [0; 4];
+            server.read_exact(&mut size)?;
+            let mut body = vec![0; u32::from_be_bytes(size) as usize];
+            server.read_exact(&mut body)?;
+            let mut input = body.as_slice();
+            let config = read_config(
+                &mut input,
+                501,
+                "10.252.134.2".parse()?,
+                "10.252.134.1".parse()?,
+                Ip::UNSPECIFIED,
+                Some("utun-test"),
+            )?;
+            assert_eq!(config.routes, vec![host]);
+            assert!(input.is_empty());
+            server.write_all(&[CONFLICT, READY | DNS_PENDING, accepted, 0])?;
+        }
+        Ok(())
+    });
+    for result in [false, true] {
+        assert_eq!(interface.update(&[host], &Dns::default(), None)?, result);
+        assert_eq!(interface.status, DNS_PENDING);
+        other.send(b"ok")?;
+        let mut bytes = [0; 2];
+        interface.tun.recv(&mut bytes)?;
+        assert_eq!(&bytes, b"ok");
+    }
+    helper.join().unwrap()
 }

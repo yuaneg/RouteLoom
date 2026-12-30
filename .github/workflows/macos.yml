@@ -1,0 +1,62 @@
+name: macOS universal
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test and build on Apple Silicon
+        working-directory: macos
+        run: |
+          set -euo pipefail
+          export RELEASE_VERSION="$(cat ../VERSION)"
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$RELEASE_VERSION"
+          fi
+          test "$(uname -m)" = arm64
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo test --locked
+          swiftc -parse-as-library desktop/Updates.swift tests/UpdateTests.swift -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
+          bash tests/uninstall-test.sh
+          bash tests/helper-install-test.sh
+          clang -Wall -Wextra -Werror tests/proxy-store.c -framework CoreFoundation -framework SystemConfiguration -o "$RUNNER_TEMP/proxy-store"
+          "$RUNNER_TEMP/proxy-store" "$RUNNER_TEMP/proxy-test.plist"
+          swiftc -parse-as-library desktop/{Profiles,Importer,Cleanup,NetworkStatus}.swift tests/CleanupTests.swift -o "$RUNNER_TEMP/cleanup-tests"
+          "$RUNNER_TEMP/cleanup-tests"
+          ./build-app.sh
+          python3 tests/runtime-events.py
+          python3 tests/engine-health.py
+          ./build-dmg.sh
+          app_name=$(python3 packaging/app_name.py)
+          plutil -lint "$app_name.app/Contents/Info.plist"
+          version=$(plutil -extract CFBundleShortVersionString raw "$app_name.app/Contents/Info.plist")
+          test "$version" = "$RELEASE_VERSION"
+          test "$(plutil -extract CFBundleVersion raw "$app_name.app/Contents/Info.plist")" = "$RELEASE_VERSION"
+          ditto -c -k --keepParent "$app_name.app" RouteLoom-macOS-universal.zip
+          tar czf RouteLoom-engine-sources.tar.gz build-engine.sh target/sources/{vpn,openssl-4.0.3,lzo-2.10,v1.10.0}.tar.gz
+          shasum -a 256 RouteLoom-macOS-universal.zip > SHA256SUMS.txt
+          shasum -a 256 RouteLoom-engine-sources.tar.gz > engine-SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RouteLoom-macOS-universal
+          path: |
+            macos/RouteLoom-macOS-universal.dmg
+            macos/dmg-SHA256SUMS.txt
+            macos/RouteLoom-macOS-universal.zip
+            macos/SHA256SUMS.txt
+            macos/RouteLoom-engine-sources.tar.gz
+            macos/engine-SHA256SUMS.txt
+          if-no-files-found: error

@@ -1,61 +1,64 @@
 cmake_minimum_required(VERSION 3.22)
-set(version_file "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_file}")
-file(STRINGS "${version_file}" ROUTELOOM_VERSION LIMIT_COUNT 1)
-if(DEFINED ENV{RELEASE_VERSION} AND NOT "$ENV{RELEASE_VERSION}" STREQUAL "")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" ROUTELOOM_VERSION LIMIT_COUNT 1)
+if(DEFINED ENV{RELEASE_VERSION})
   set(ROUTELOOM_VERSION "$ENV{RELEASE_VERSION}")
 endif()
-project(RouteLoom VERSION "${ROUTELOOM_VERSION}" LANGUAGES CXX)
-set(CMAKE_CXX_STANDARD 17)
+project(RouteLoom VERSION ${ROUTELOOM_VERSION} LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_AUTOMOC ON)
-if(MSVC)
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
-endif()
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Concurrent Test)
-set(CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug" CACHE PATH "Cargo output")
-add_library(core SHARED IMPORTED)
-if(WIN32)
-  add_executable(RouteLoomProvision packaging/provision.cpp)
-  add_executable(RouteLoomRoutes packaging/route_guard.cpp)
-  foreach(helper RouteLoomRoutes RouteLoomProvision)
-    set_target_properties(${helper} PROPERTIES AUTOMOC OFF MSVC_RUNTIME_LIBRARY "MultiThreaded")
-    target_compile_definitions(${helper} PRIVATE _WIN32_WINNT=0x0A00)
-    if(MINGW)
-      target_link_options(${helper} PRIVATE -static -municode)
-    endif()
-  endforeach()
-  target_link_libraries(RouteLoomRoutes PRIVATE iphlpapi ws2_32 shell32 ole32 uuid)
-  target_link_libraries(RouteLoomProvision PRIVATE advapi32 setupapi cfgmgr32 shell32 ole32 uuid version)
-  set_target_properties(core PROPERTIES IMPORTED_IMPLIB "${CORE_DIR}/routeloom_win.dll.lib"
-    IMPORTED_LOCATION "${CORE_DIR}/routeloom_win.dll")
-else()
-  set_target_properties(core PROPERTIES IMPORTED_LOCATION "${CORE_DIR}/librouteloom_win${CMAKE_SHARED_LIBRARY_SUFFIX}")
-endif()
-add_library(client STATIC service/platform.cpp service/session.cpp service/profile.cpp
-  network/routes.cpp network/dns.cpp network/resolvers.cpp network/guard.cpp)
-target_include_directories(client PUBLIC .)
-target_link_libraries(client PUBLIC Qt6::Network Qt6::Concurrent core)
-if(WIN32)
-  target_compile_definitions(client PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-  target_link_libraries(client PUBLIC iphlpapi ws2_32 crypt32 advapi32 wininet shell32 ole32 uuid)
-endif()
-add_executable(RouteLoom WIN32 ui/main.cpp)
-target_compile_definitions(RouteLoom PRIVATE $<$<COMPILE_LANGUAGE:CXX>:ROUTELOOM_VERSION="${PROJECT_VERSION}">)
-target_link_libraries(RouteLoom PRIVATE client Qt6::Widgets)
 enable_testing()
-add_executable(client_tests tests/client.cpp)
-target_link_libraries(client_tests PRIVATE client Qt6::Test)
-if(WIN32)
-  enable_language(RC)
-  configure_file(packaging/client.rc "${CMAKE_CURRENT_BINARY_DIR}/client.rc" @ONLY)
-  target_sources(RouteLoom PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/client.rc")
-  target_include_directories(RouteLoom PRIVATE packaging)
-  foreach(app RouteLoom client_tests)
-    add_custom_command(TARGET ${app} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "$<TARGET_FILE:core>" "$<TARGET_FILE_DIR:${app}>")
-  endforeach()
+if(MSVC)
+  add_compile_options(/utf-8 /EHsc)
 endif()
+
+# Pure C++ policy can be checked without the Windows SDK or a live VPN.
+add_library(policy OBJECT
+  service/credentials.cpp
+  service/importer.cpp
+  service/reconnect.cpp
+  network/dns_line.cpp
+  network/forward/fake.cpp
+  network/forward/multi.cpp
+  network/manager.cpp
+  network/prefix.cpp
+  network/proxy.cpp
+)
+target_include_directories(policy PRIVATE .)
+add_executable(policy_tests tests/policy.cpp tests/multi.cpp $<TARGET_OBJECTS:policy>)
+target_include_directories(policy_tests PRIVATE .)
+add_test(NAME policy COMMAND policy_tests)
+add_executable(layout_tests tests/layout.cpp)
+target_include_directories(layout_tests PRIVATE .)
+add_test(NAME layout COMMAND layout_tests)
+if(NOT WIN32)
+  message(STATUS "Building the portable policy and layout tests")
+  return()
+endif()
+
+add_compile_definitions(_WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+add_executable(RouteLoomProvision packaging/provision.cpp)
+add_executable(RouteLoomRoutes packaging/route_guard.cpp)
+set_target_properties(RouteLoomRoutes RouteLoomProvision PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+target_link_libraries(RouteLoomRoutes PRIVATE iphlpapi ws2_32 shell32 ole32 uuid)
+target_link_libraries(RouteLoomProvision PRIVATE advapi32 setupapi cfgmgr32 shell32 ole32 uuid version)
+add_library(client STATIC
+  $<TARGET_OBJECTS:policy>
+  service/adapters.cpp
+  service/session.cpp
+  service/platform.cpp
+  network/route_events.cpp
+  network/monitor.cpp
+  network/health.cpp
+  network/routes.cpp
+  network/guard.cpp
+  network/dns.cpp
+  network/resolvers.cpp
+)
+target_include_directories(client PUBLIC .)
+target_compile_definitions(client PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(client PUBLIC windowsapp iphlpapi ws2_32 crypt32 advapi32 ktmw32 wininet shell32 ole32 uuid bcrypt)
+configure_file(packaging/client.rc "${CMAKE_CURRENT_BINARY_DIR}/client.rc" @ONLY)
+# Keep the WinRT JSON projection in each executable to match its SDK headers.
+add_executable(client_tests tests/client.cpp service/profile.cpp)
+target_link_libraries(client_tests PRIVATE client winhttp)
 add_test(NAME client COMMAND client_tests)
-add_test(NAME launch COMMAND RouteLoom --smoke-test)
-set_tests_properties(launch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 15)

@@ -1,4 +1,0 @@
-[workspace]
-resolver = "2"
-members = ["core", "macos", "windows/native"]
-default-members = ["core", "macos"]

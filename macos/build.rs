@@ -1,6 +1,6 @@
 fn setting(key: &str) -> String {
     let output = std::process::Command::new("python3")
-        .args(["../packaging/app_name.py", key])
+        .args(["packaging/app_name.py", key])
         .output()
         .expect("python3");
     assert!(
@@ -15,8 +15,8 @@ fn setting(key: &str) -> String {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=../config.json");
-    println!("cargo:rerun-if-changed=../packaging/app_name.py");
+    println!("cargo:rerun-if-changed=config.json");
+    println!("cargo:rerun-if-changed=packaging/app_name.py");
     let id = setting("bundleId");
     println!("cargo:rustc-env=RL_ID={id}");
     println!("cargo:rustc-env=RL_HELPER={}", setting("helperName"));

@@ -1,75 +1,88 @@
 #pragma once
-#include "platform.h"
 #include "profile.h"
+#include "line_state.h"
+#include "reconnect.h"
 #include "network/dns.h"
-#include "network/guard.h"
 
-struct Engine {
-    std::function<Launch(QString,quint16,QByteArray)> launch = startEngine;
-    std::function<bool(quint32,quint16,quint16)> owns = ownsConnection;
-    std::function<qint64()> now = QDateTime::currentSecsSinceEpoch;
-    QPointer<DnsRelay> resolver;
-    QPointer<RouteGuard> guard;
+struct Snapshot : LineStatus {
+    string address;
+    bool smart = false;
+    Cause failure = Cause::unknown;
+    uint64_t started = 0, received = 0, sent = 0;
+    Strings rules;
+    DnsLine network;
 };
+struct Management {
+    Socket server{socket(AF_INET, SOCK_STREAM, 0)};
+    Socket channel{INVALID_SOCKET};
+    fs::path runtime;
+    Management() = default;
+    Management(const Management &) = delete;
+    ~Management();
+    void open(const string &config, std::stop_token stop);
+    void command(string line);
+    string input;
+};
+class Session {
+    DnsRelay *relay;
+    inline static std::atomic<uint64_t> nextOrder{0};
+    struct Run;
+    mutable std::mutex lock;
+    Snapshot state;
+    uint64_t challengeSerial = 0;
+    std::optional<string> answer;
+    std::atomic<bool> restart = false, waking = false;
+    std::jthread worker;
+    void run(Profile p, std::stop_token stop);
+    void connectOnce(Profile p, std::stop_token stop, Run &run);
+    void status(Phase phase, string details = {});
 
-class Session : public QObject {
-    Q_OBJECT
-public:
-    explicit Session(QObject *parent = nullptr, Engine engine = {});
-    ~Session() override;
+  public:
     Profile profile;
-    QString status = "未连接", address;
-    QElapsedTimer duration;
-    quint64 received = 0, sent = 0;
-    QStringList proxyRules() const;
-    const DnsLine &network() const { return dns; }
-    bool smartDns() const { return forwarding; }
-    void protectAddress(quint32 address);
-    void excludePools(QList<Prefix> pools);
-    void routeResult(RouteLease::Reply result);
-    bool active() const { return wanted; }
-    bool connected() const { return online; }
+    explicit Session(Profile p, DnsRelay *dns = nullptr) : relay(dns), profile(std::move(p)) {}
+    ~Session() { shutdown(); }
+    void replaceProfile(Profile saved, string note = {}) {
+        std::lock_guard g(lock);
+        require(!state.active(), "请先断开连接");
+        profile = std::move(saved);
+        state = {};
+        state.details = std::move(note);
+    }
+    void shutdown() {
+        stop();
+        if (worker.joinable())
+            worker.join();
+    }
+    Snapshot snapshot() const {
+        std::lock_guard g(lock);
+        return state;
+    }
     void start();
-    void stop(QString message = "已断开");
-    void reconnect();
-    void respond(QByteArray answer);
-signals:
-    void changed();
-    void challenge(QString prompt);
-private:
-    Engine engine;
-    QTcpServer listener;
-    QTcpSocket *socket = nullptr;
-    QTimer deadline, retry, otpWait, poll, probeTimer, monitor;
-    QTcpSocket probe;
-    QTemporaryFile runtime;
-    QByteArray token, extra;
-    QString learnedDns;
-    DnsLine dns;
-    struct PullRule { QByteArray prefix; bool accept; };
-    QList<PullRule> filters;
-    bool noPull = false;
-    bool acceptsPush(const QByteArray &option) const;
-    QHostAddress peer;
-    quint32 gateway = 0;
-    GatewayHealth health;
-    QList<Prefix> grants, excluded;
-    quint32 pid = 0;
-    int generation = 0, delay = 3, failures = 0, cause = 0, repairAttempts = 0;
-    bool online = false, wanted = false, established = false, staticChallenge = false;
-    bool pending = false, ready = false, checking = false, forwarding = false;
-    void setStatus(QString message);
-    void clear();
-    void launch();
-    void accept();
-    void read();
-    void line(const QByteArray &event);
-    void command(QByteArray data);
-    void authorize();
-    void lost(QString message);
-    void check();
-    void checkRoutes();
-    bool refine(Prefix target, const QList<SystemRoute> &table);
-    void probeDone(bool ok);
-    void grant(QByteArray option);
+    void respond(uint64_t id, string value) {
+        std::lock_guard g(lock);
+        if (!state.awaiting(id) || restart || answer)
+            return;
+        if (value.empty() || !singleLine(value)) {
+            worker.request_stop();
+            static_cast<LineStatus &>(state) = {Phase::stopping, {}};
+        } else {
+            answer = std::move(value);
+            static_cast<LineStatus &>(state) = {Phase::dial, "正在提交验证码"};
+        }
+    }
+    void stop() {
+        worker.request_stop();
+        std::lock_guard g(lock);
+        if (state.active())
+            static_cast<LineStatus &>(state) = {Phase::stopping, {}};
+    }
+    void reconnect() {
+        if (snapshot().desired())
+            restart = true;
+    }
+    void wake() {
+        if (snapshot().desired())
+            waking = true;
+    }
+    std::function<void(string &)> prepare;
 };

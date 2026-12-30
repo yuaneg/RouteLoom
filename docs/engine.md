@@ -4,13 +4,13 @@
 
 ## Windows 11 x64
 
-[Windows 安装包](../windows/README.md)包含 Qt 客户端、Rust 动态库、OpenVPN 2.7.10 x64 及 DCO 和 TAP 驱动。客户端安装位置可选。网络组件保留在 `Program Files\RouteLoom` 下。兼容的现有服务可直接复用，旧版或已停止的服务保留原状。卸载会保留共享驱动和用户配置。
+[Windows 安装包](../windows/README.md)包含 WinUI 3 客户端、应用本地的 Windows App SDK 运行时、OpenVPN 2.7.10 x64 及 DCO 和 TAP 驱动。客户端安装位置可选。网络组件保留在 `Program Files\RouteLoom` 下。兼容的现有服务可直接复用，旧版或已停止的服务保留原状。卸载会保留共享驱动和用户配置。
 
 ## macOS 13 及以上
 
 Intel 和 Apple Silicon Mac 均可打开 **RouteLoom-macOS-universal.dmg**，将 RouteLoom 拖到右侧的「应用程序」。ZIP 版包含相同的应用，二选一即可。把整个应用放入“应用程序”，不要单独拖出可执行文件。网络助手仍需要 macOS 管理员授权。
 
-下表使用[默认构建配置](../config.json)。自定义版本请按 `uiExecutableName` 和 `executableName` 核对可执行文件。智能 DNS、Fake-IP 探测和路由管理由 Rust 网络助手执行，升级后请按提示更新助手。
+下表使用[默认构建配置](../macos/config.json)。自定义版本请按 `uiExecutableName` 和 `executableName` 核对可执行文件。智能 DNS、Fake-IP 探测和路由管理由 Rust 网络助手执行，升级后请按提示更新助手。
 
 | 包内位置 | 用途 |
 | --- | --- |
@@ -44,10 +44,10 @@ otool -L "$app/Contents/MacOS/openvpn"
 
 可在 Release 附件或发布说明中的链接获取引擎源码。相同引擎版本可能共用一份源码包和对应的校验文件。`RouteLoom-engine-sources.tar.gz` 供开发者使用。当前构建使用上游引擎源码，无需网卡绑定补丁。在空目录解压后执行 `bash build-engine.sh`。脚本校验四个源码包的 SHA-256，使用本地缓存编译，输出到 `target/engine`。需要 Apple Silicon Mac 和 Xcode 命令行工具。完整应用还需要 Rust 的 aarch64-apple-darwin 和 x86_64-apple-darwin 两个目标。
 
-查看 [引擎构建脚本](../build-engine.sh)、[打包脚本](../build-app.sh) 和 [依赖检查](../tests/bundle-test.sh)。
+查看 [引擎构建脚本](../macos/build-engine.sh)、[打包脚本](../macos/build-app.sh) 和 [依赖检查](../macos/tests/bundle-test.sh)。
 
 ## 检查新版本
 
 在菜单栏点击「检查更新…」。应用通过临时 URLSession 向 [GitHub Latest](https://github.com/yuaneg/RouteLoom/releases/latest) 发送 HEAD 请求，读取重定向后的正式标签，按主、次、补丁版本比较。无法确认时会提示检查失败。打开发布页后可下载 DMG，退出旧应用再替换。升级助手可能需要一次管理员授权。
 
-开发者可执行 `swiftc -parse-as-library macos/desktop/Updates.swift tests/UpdateTests.swift -o target/update-tests`，然后执行 `target/update-tests --live` 核对线上版本。省略 `--live` 只测试本地解析。
+开发者可在 `macos/` 中执行 `swiftc -parse-as-library desktop/Updates.swift tests/UpdateTests.swift -o target/update-tests`，然后执行 `target/update-tests --live` 核对线上版本。省略 `--live` 只测试本地解析。

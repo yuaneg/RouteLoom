@@ -1,25 +1,41 @@
 #pragma once
-#include <QtCore>
-
-extern "C" {
-int profile_flags(const char *);
-int next_code(const char *, quint64, qint64);
-int event_kind(const char *);
-int route_prefix(const char *, quint32 *);
-}
+#include <filesystem>
+#include "service/reconnect.h"
+#include "network/dns_line.h"
 
 struct Profile {
-    QString id, name, file, user, password, seed, keyPassword;
-    QString dns, domains, probe, bypassDomains;
-    bool bypass = true, dynamic = false, certOnly = false;
-    bool automatic = true, repair = true, remember = false;
-    QString settingsKey() const { return "profiles/" + id + "/"; }
-    bool save(const QByteArray &replacement = {});
+    string id, name, user, password, seed, keyPassword, dns, domains, probe, bypassDomains;
+    std::filesystem::path file;
+    // Saved list position. Legacy profiles keep their previous display order.
+    uint64_t position = 0;
+    bool bypass = true, dynamic = false, certOnly = false, automatic = true, repair = true, remember = false;
+    bool vaultUnavailable = false;
+    wstring key() const;
+    void save(string replacement = {});
+    // Throws if the profile is retained. False means only the copy needs cleanup.
     bool remove() const;
-    static Profile load(const QString &id);
-    QByteArray config(QString &error, bool importing = false, QByteArray raw = {}) const;
+    bool needsLogin(Cause failure = Cause::unknown) const {
+        return failure == Cause::privateKey ||
+               (!certOnly &&
+                (user.empty() || (dynamic ? seed.empty() : password.empty() || failure == Cause::auth)));
+    }
+    bool hasCredentials() const {
+        return vaultUnavailable || remember || !password.empty() || !seed.empty() || !keyPassword.empty();
+    }
+    string storageSummary() const;
+    void clearCredentials();
+    static vector<Profile> load();
+    string config(bool importing = false, string raw = {}) const;
+    void validateCredentials() const;
+    void validate() const;
+    void retainCredentials(const Profile &old, bool changedFile);
+    std::optional<string> reserveCode(uint64_t now, std::optional<uint64_t> &previous) const;
 };
-
-QByteArray quoteField(QByteArray text);
-QString credentialsError(const Profile &p);
-QByteArray protect(const QByteArray &input, bool encrypt);
+std::optional<uint64_t> parseCounter(const std::optional<string> &stored);
+inline bool freshWindow(uint64_t now, std::optional<uint64_t> previous) {
+    return now % 30 < 25 && (!previous || now / 30 > *previous);
+}
+std::filesystem::path storage();
+void storeFile(const std::filesystem::path &, const string &);
+string quoteField(string);
+string otp(string seed, uint64_t step);

@@ -1,10 +1,10 @@
 [package]
 name = "routeloom"
-version = "2.0.32"
+version = "2.0.34"
 edition = "2021"
 license = "MIT"
 [dependencies]
-routeloom-core = { path = "../core" }
+routeloom-core = { path = "core" }
 anyhow = "1"
 libc = "0.2"
 ring = "0.17"
@@ -13,6 +13,12 @@ ctrlc = {version="3",features=["termination"]}
 base64 = "0.22.1"
 hickory-proto = "0.26.4"
 socket2 = "0.6"
+smoltcp = { version = "0.12", default-features = false, features = ["proto-ipv4", "medium-ip", "socket-tcp"] }
 
 [build-dependencies]
 cc = "1"
+
+[workspace]
+resolver = "2"
+members = ["core"]
+default-members = [".", "core"]

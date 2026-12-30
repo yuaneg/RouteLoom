@@ -1,68 +1,56 @@
 #pragma once
-#include "routes.h"
-#include <functional>
-
-struct DnsLine {
-    QString id;
-    QHostAddress local;
-    int index = 0;
-    QList<QHostAddress> servers;
-    QStringList only, domains;
-    QList<Prefix> routes;
-    bool full = false, tunnel = false;
-    Prefix synthetic{};
-    quint16 port = 53;
-    void observe(QByteArray option);
-    int scope(const QString &name) const;
-};
-
-struct DnsPacket {
-    char name[256];
-    quint32 addresses[16], count, ttl;
-    quint16 kind, code;
-    quint8 truncated, positive;
-};
-extern "C" bool rl_dns_packet(const char *, size_t, const char *, size_t, DnsPacket *);
-extern "C" size_t rl_dns_failure(const char *, size_t, char *, size_t);
-
-using DnsSources = QList<DnsLine>;
+#include "service/platform.h"
+#include "route_events.h"
+#include "forward/fake.h"
+#include <future>
+#include "forward/multi.h"
 DnsSources systemResolvers();
-Prefix fakeCandidate(quint32 first, quint32 second);
-Prefix fakePool(const QList<quint32> &answers);
-QStringList dnsDomains(const QString &value);
-bool validDnsDomain(const QString &domain);
-
-// All sessions use a single loopback endpoint. OpenVPN owns the lifetime of
-// the corresponding Windows DNS policies and removes them on tunnel exit.
-class DnsRelay : public QObject {
-public:
-    explicit DnsRelay(std::function<DnsSources()> discover = systemResolvers);
-    bool join(const DnsLine &line, quint16 port = 53);
-    void update(const DnsLine &line);
-    void leave(const QString &id);
-    quint16 port() const { return tcp.serverPort(); }
-    QString owner(const QString &host) const;
-    QList<Prefix> pools() const;
-    std::function<void(QString, quint32)> protect;
-    std::function<void(QList<Prefix>)> poolsChanged;
-
-private:
-    using Reply = std::function<void(QByteArray)>;
-    QTcpServer tcp;
-    QUdpSocket udp;
-    QTimer refresh, drain;
-    QDeadlineTimer nextProbe;
-    quint64 discovery = 0;
-    std::function<DnsSources()> discover;
+Packet inspect(const string &bytes, const string &request = {});
+class PendingDns {
+    struct Flight {
+        string wire;
+        std::shared_future<string> answer;
+    };
+    using Key = std::tuple<uint64_t, string, unsigned, bool>;
+    std::mutex mutex;
+    std::map<Key, Flight> pending;
+  public:
+    string lookup(uint64_t revision, const Packet &, bool stream, const string &query,
+                  uint64_t deadline, std::function<string()> exchange);
+};
+class DnsRelay {
+    std::mutex lock, lifecycle;
+    void shutdownRelay();
+    std::map<string, DnsLine> lines, nativeRoutes;
     DnsSources base;
-    QMap<QString, DnsLine> lines;
-    struct Preference { QString source; QDeadlineTimer until; };
-    QMap<QString, Preference> preferences;
-    quint64 revision = 0;
-    int pending = 0, clients = 0;
-    void reload();
-    void changed();
-    void probe();
-    void query(QByteArray request, bool stream, Reply send);
-    void accept();
+    ResolverHealth external;
+    std::function<DnsSources()> discover;
+    DnsPreferences preferences;
+    PendingDns pending;
+    std::map<string, std::set<Ip>> targets;
+    uint64_t revision = 0, probeDue = 0;
+    std::map<int, PassiveProbe> hints;
+    Socket udp{INVALID_SOCKET}, tcp{INVALID_SOCKET};
+    vector<std::jthread> workers;
+    void serve(std::stop_token, bool);
+    string resolve(const string &, bool);
+    void refresh(std::stop_token);
+
+  public:
+    RouteManager manager;
+    RouteEvents events{manager};
+    ~DnsRelay();
+    explicit DnsRelay(std::function<DnsSources()> sources = systemResolvers) : discover(std::move(sources)) {}
+    bool join(DnsLine, unsigned short requested = 53);
+    bool hasBase() {
+        std::lock_guard g(lock);
+        return !base.empty() && !external.degraded();
+    }
+    unsigned short port() const;
+    void leave(const string &);
+    void update(DnsLine);
+    void publishRoutes(const DnsLine &);
+    vector<SyntheticPool> pools();
+    vector<Ip> take(const string &);
+    string owner(const string &);
 };

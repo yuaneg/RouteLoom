@@ -108,6 +108,8 @@ Section
   !insertmacro SetupTools
   !insertmacro Provision prepare "检查现有 RouteLoom"
   SetOutPath "$INSTDIR"
+  ; Remove the incremental linker cache included in earlier WinUI builds.
+  Delete "$INSTDIR\RouteLoom.ilk"
   File /r /x engine /x RouteLoomRoutes.exe "..\..\target\windows-dist\*"
   SetOutPath "$PROGRAMFILES64\RouteLoom"
   File "..\..\target\windows-dist\RouteLoomRoutes.exe"
