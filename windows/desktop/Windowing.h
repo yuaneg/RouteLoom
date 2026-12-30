@@ -57,8 +57,8 @@ struct WindowSizing {
     }
 };
 
-// Scale from the original 256 px artwork on every monitor change, never
-// from the previous monitor's small caption icon. Only free icons we own.
+// Reload the matching ICO frame on each monitor change. Windows can scale
+// a larger frame for intermediate DPIs. Only free icons we own.
 struct WindowIcons {
     HICON largeIcon = nullptr, smallIcon = nullptr, notificationIcon = nullptr;
     WindowIcons() = default;
@@ -88,7 +88,7 @@ struct WindowIcons {
         set(SM_CXSMICON, ICON_SMALL, smallIcon);
     }
     void updateTray(NOTIFYICONDATAW &tray) {
-        // The notificationIcon area can stay on a different display from the window.
+        // The notification area can stay on a different display from the window.
         HICON icon = nullptr;
         if (SUCCEEDED(LoadIconMetric(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), LIM_SMALL, &icon))) {
             if (notificationIcon)
