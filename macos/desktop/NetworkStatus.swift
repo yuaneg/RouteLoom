@@ -43,6 +43,9 @@ struct LineRuntime {
     var job: Process?
     var pipe: Pipe?
     var network: LineNetwork?
+    var needsHelperHelp: Bool {
+        state == "连接中断" && (details.contains("网络助手") || details == "授权取消或安装失败")
+    }
 
     mutating func receive(_ event: EngineEvent) {
         network = event.network

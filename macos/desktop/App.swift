@@ -9,6 +9,7 @@ import AppKit
     @Published var failure=""
     @Published var lines = [LineRuntime]()
     var indices:[Int]{profiles.indices.filter{!profiles[$0].id.isEmpty}}
+    var helperHelp: (() -> Void)?
     private var wakeObserver:AnyCancellable?
     init(){
         signal(SIGPIPE,SIG_IGN)
@@ -272,6 +273,9 @@ struct LineCard:View{
                 Circle().fill(color).frame(width:8,height:8).padding(3).background(color.opacity(0.13),in:Circle())
                 Text(vpn.lines[i].state).font(.callout.weight(.medium))
                 Spacer()
+                if vpn.lines[i].needsHelperHelp {
+                    Button("授权失败怎么办？"){ vpn.helperHelp?() }.buttonStyle(.link)
+                }
                 if compact {
                     Text(vpn.lines[i].details).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     Divider().frame(height:12).padding(.horizontal,3)
@@ -358,6 +362,7 @@ struct Panel:View{
         return green ?? symbol
     }
     func applicationDidFinishLaunching(_ notification:Notification){
+        vpn.helperHelp = { [weak self] in self?.showSetupFailure(restore:false) }
         let main=NSMenu()
         let edit=NSMenu(title:"编辑")
         let root=main.addItem(withTitle:"编辑",action:nil,keyEquivalent:"")
@@ -401,21 +406,35 @@ struct Panel:View{
         DispatchQueue.main.async { [weak self] in if !UserDefaults.standard.bool(forKey:"helperRemoved"){self?.prepareHelper(restore:true)} }
     }
     var installing:Process?
-    func prepareHelper(restore:Bool=false) {
-        guard installing == nil,let binary=Bundle.main.url(forAuxiliaryExecutable:AppIdentity.client) else{return}
+    func prepareHelper(restore:Bool=false,repair:Bool=false) {
+        guard installing == nil else{return}
+        guard let binary=Bundle.main.url(forAuxiliaryExecutable:AppIdentity.client) else{
+            let alert=NSAlert()
+            alert.messageText="应用包缺少网络助手安装程序"
+            alert.informativeText="请将完整的应用复制到「应用程序」后再打开。"
+            alert.runModal()
+            return
+        }
         let process=Process()
         process.executableURL=binary
-        process.arguments=["--install-helper"]
+        process.arguments=[repair ? "--repair-helper" : "--install-helper"]
         installing=process
         process.terminationHandler={ [weak self] task in
             DispatchQueue.main.async {
                 guard let self else{return}
                 self.installing=nil
                 guard task.terminationStatus==0 else{
-                    self.showSetupFailure()
+                    self.showSetupFailure(restore:restore)
                     return
                 }
                 UserDefaults.standard.removeObject(forKey:"helperRemoved")
+                if repair {
+                    self.showPanel()
+                    let alert=NSAlert()
+                    alert.messageText="网络助手已就绪"
+                    alert.informativeText="已验证当前用户的授权和助手响应。"
+                    alert.runModal()
+                }
                 if restore && CommandLine.arguments.contains("--restore"){
                     for i in self.vpn.indices where !self.vpn.lines[i].desired && CommandLine.arguments.contains(self.vpn.profiles[i].id){
                         self.vpn.toggle(i)
@@ -423,15 +442,50 @@ struct Panel:View{
                 }
             }
         }
-        do{try process.run()}catch{installing=nil;showSetupFailure()}
+        do{try process.run()}catch{installing=nil;showSetupFailure(restore:restore)}
     }
-    private func showSetupFailure(){
+    private func showSetupFailure(restore:Bool){
         let alert=NSAlert()
+        alert.alertStyle = .warning
         alert.messageText="网络助手尚未就绪"
-        alert.informativeText="仍可导入和编辑线路。下次连接时可以重新授权。"
+        alert.informativeText="""
+        1. 请将完整的应用拖到「应用程序」，从那里打开。
+        2. 点击「重新授权」，在 macOS 弹窗中使用管理员账号确认。修复会重启共享助手，可能中断其他线路，保留配置和钥匙串。
+        3. 如果没有弹窗或仍然失败，请查看「手动修复指引」。
+        """
         alert.addButton(withTitle:"稍后")
         alert.addButton(withTitle:"重新授权")
-        if alert.runModal() == .alertSecondButtonReturn {prepareHelper()}
+        alert.addButton(withTitle:"手动修复指引")
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: prepareHelper(restore:restore,repair:true)
+        case .alertThirdButtonReturn: showHelperGuide()
+        default: break
+        }
+    }
+    func showHelperGuide(){
+        let alert=NSAlert()
+        alert.messageText="手动修复网络助手"
+        alert.informativeText="请先断开 VPN。打开「应用程序 → 实用工具 → 终端」，按下方说明逐行操作。输入管理员密码时终端不会显示字符。公司管理的 Mac 请联系管理员。"
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:510,height:300))
+        scroll.hasVerticalScroller=true
+        scroll.borderType = .bezelBorder
+        let text=NSTextView(frame:NSRect(origin:.zero,size:scroll.contentSize))
+        text.isEditable=false
+        text.isSelectable=true
+        text.isVerticallyResizable=true
+        text.autoresizingMask = [.width]
+        text.textContainerInset=NSSize(width:8,height:8)
+        text.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+        text.string=Cleanup.helperGuide
+        text.sizeToFit()
+        scroll.documentView=text
+        alert.accessoryView=scroll
+        alert.addButton(withTitle:"完成")
+        alert.addButton(withTitle:"仅复制检查命令")
+        if alert.runModal() == .alertSecondButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(Cleanup.helperChecks, forType:.string)
+        }
     }
     func updateLine(_ entry:NSMenuItem,_ i:Int){
         let state=vpn.lines[i].state

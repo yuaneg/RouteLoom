@@ -86,20 +86,78 @@ fn validate_request(
     Ok(())
 }
 
+// Reserved request with no tunnel endpoints. The service authenticates the
+// caller before replying, without creating an interface or changing routes.
+const HELPER_PROBE: [u8; 12] = [0; 12];
+
+fn check_helper_stream(mut stream: UnixStream) -> Result<()> {
+    use std::io::Read;
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(&HELPER_PROBE)?;
+    let mut response = [0];
+    stream.read_exact(&mut response)?;
+    ensure!(response == [READY], "网络助手响应异常");
+    Ok(())
+}
+
+#[test]
+fn helper_probe_requires_a_ready_reply() -> Result<()> {
+    use std::io::Read;
+    for response in [Some(READY), Some(0), None] {
+        let (client, mut service) = UnixStream::pair()?;
+        let worker = thread::spawn(move || {
+            let mut request = [1; 12];
+            service.read_exact(&mut request).unwrap();
+            assert_eq!(request, HELPER_PROBE);
+            if let Some(byte) = response {
+                service.write_all(&[byte]).unwrap();
+            }
+        });
+        assert_eq!(check_helper_stream(client).is_ok(), response == Some(READY));
+        worker.join().unwrap();
+    }
+    Ok(())
+}
+
+fn helper_responds(attempts: usize) -> bool {
+    for i in 0..attempts {
+        if stopped() {
+            break;
+        }
+        if let Ok(stream) = UnixStream::connect(CONTROL) {
+            if peer(&stream).ok() != Some(0) {
+                return false;
+            }
+            return check_helper_stream(stream).is_ok();
+        }
+        if i + 1 < attempts {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    false
+}
+
 fn ensure_helper() -> Result<()> {
+    install_helper(false)
+}
+
+fn install_helper(force: bool) -> Result<()> {
     let uid = unsafe { libc::getuid() };
     ensure!(uid >= 500, "请使用普通用户安装");
     let exe = env::current_exe()?;
     let lock = fs::File::open(&exe)?;
     checked(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) })?;
     ensure!(!stopped(), "手动断开");
-    let ready = || -> Result<bool> {
-        Ok(enrolled(uid)
+    let installed = || {
+        enrolled(uid)
             && trusted_file(TOOL)
             && trusted_file(PLIST)
-            && fs::read(TOOL)? == fs::read(&exe)?)
+            && fs::read(TOOL).is_ok_and(|data| fs::read(&exe).is_ok_and(|client| data == client))
     };
-    if !ready()? {
+    if force || !installed() || !helper_responds(6) {
+        ensure!(!stopped(), "手动断开");
         let installer = exe
             .parent()
             .context("安装路径无效")?
@@ -111,7 +169,9 @@ fn ensure_helper() -> Result<()> {
             .arg(installer)
             .arg(uid.to_string())
             .status()?;
-        ensure!(status.success() && ready()?, "授权取消或安装失败");
+        ensure!(status.success(), "授权取消或安装失败");
+        ensure!(installed(), "网络助手文件或授权记录未通过检查");
+        ensure!(helper_responds(50), "网络助手未响应，请在网络助手管理中重新授权");
     }
     Ok(())
 }

@@ -93,10 +93,14 @@ extension Delegate {
         let installed=Cleanup.helperExists
         a.informativeText=(installed ? (Cleanup.enrolled ? "当前用户已有授权记录。":"检测到助手文件，当前用户尚无新版授权记录。"):"未安装网络助手。")+"\n移除会撤销本机所有用户的助手授权，保留线路和钥匙串。下次连接时需重新授权。"
         a.addButton(withTitle:"完成")
-        a.addButton(withTitle:installed ? "检查并更新":"安装助手")
+        a.addButton(withTitle:installed ? "重新授权并修复…":"安装助手")
         if installed{a.addButton(withTitle:"移除助手…")}
         switch a.runModal(){
-        case .alertSecondButtonReturn:prepareHelper()
+        case .alertSecondButtonReturn:
+            if installed {
+                guard confirm("重新授权并修复网络助手？","将断开本应用的线路并重启共享助手，可能影响本机其他用户。保留线路、钥匙串和已有用户的授权记录。","断开并修复") else{return}
+                afterDisconnect { self.prepareHelper(repair:true) }
+            } else { prepareHelper() }
         case .alertThirdButtonReturn:
             guard confirm("移除网络助手和全部授权？","将断开本应用所有线路并停用本机共享助手。此操作需要管理员确认。","断开并移除") else{return}
             afterDisconnect {

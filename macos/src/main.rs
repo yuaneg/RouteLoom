@@ -491,8 +491,10 @@ fn start_app() -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "请用普通用户身份运行，网络权限由助手提供"
     );
-    if env::args().nth(1).as_deref() == Some("--install-helper") {
-        return ensure_helper();
+    match env::args().nth(1).as_deref() {
+        Some("--install-helper") => return ensure_helper(),
+        Some("--repair-helper") => return install_helper(true),
+        _ => {}
     }
     ctrlc::set_handler(|| STOP.store(true, std::sync::atomic::Ordering::Relaxed))?;
     let a = env::args().nth(1).unwrap_or("all".into());

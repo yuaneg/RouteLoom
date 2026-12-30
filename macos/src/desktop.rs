@@ -68,6 +68,10 @@ fn serve_one(mut s: UnixStream) -> Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(4)))?;
     let mut addr = [0u8; 12];
     s.read_exact(&mut addr)?;
+    if addr == HELPER_PROBE {
+        s.write_all(&[READY])?;
+        return Ok(());
+    }
     let field = |n: usize| Ip::new(addr[n], addr[n + 1], addr[n + 2], addr[n + 3]);
     let (ip, gw, dst) = (field(0), field(4), field(8));
     let mut routes = vec![];

@@ -63,6 +63,44 @@ enum Cleanup {
         "/Library/PrivilegedHelperTools/\(AppIdentity.bundleId).users",
         "/var/run/\(AppIdentity.bundleId).sock"
     ]
+    static var helperChecks:String {
+        """
+        launchctl print system/\(label)
+        xattr \(helperPaths[1])
+        xattr \(helperPaths[0])
+        """
+    }
+    static var helperGuide:String {
+        let plist = helperPaths[0], tool = helperPaths[1]
+        return """
+        第一步  检查服务和文件属性
+
+        \(helperChecks)
+
+        如果文件缺失，请回到「设置 → 网络助手管理」重新安装。不要直接粘贴整页内容。
+
+        可选  处理隔离属性
+
+        没有显示 com.apple.quarantine 时，跳过本段。以下命令会删除对应文件的隔离标记。仅在管理员已核实安装包来源、校验值及已安装文件可信，并允许解除隔离后，才对带有该标记的文件执行对应命令。无法确认时请停止。
+
+        sudo xattr -d com.apple.quarantine \(tool)
+        sudo xattr -d com.apple.quarantine \(plist)
+
+        第二步  重新加载已安装的服务
+
+        若第一步提示找不到服务，跳过 bootout。若服务正在运行，先执行
+
+        sudo launchctl bootout system \(plist)
+
+        再依次执行
+
+        sudo launchctl bootstrap system \(plist)
+        sudo launchctl kickstart -k system/\(label)
+        launchctl print system/\(label)
+
+        第三步  看到 state = running 后，重新打开应用并连接。若任一命令报错，请停止操作，记录报错并联系管理员。请勿发送管理员密码或 VPN 凭据。
+        """
+    }
     static var helperExists:Bool {helperPaths.contains{FileManager.default.fileExists(atPath:$0)}}
     static var enrolled:Bool {
         let ids=try? String(contentsOfFile:helperPaths[2],encoding:.utf8)
