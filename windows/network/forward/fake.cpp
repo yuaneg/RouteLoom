@@ -7,9 +7,9 @@ bool PassiveProbe::observe(Ip ip, Prefix known, uint64_t now) {
         if (!parseRoute("route " + ipText(ip)))
             return false;
         if (sample && sample != ip && now - sampled < 15000) {
-            bool near = (ip >> 8) == (sample >> 8) &&
+            bool sameSubnet = (ip >> 8) == (sample >> 8) &&
                         (privateAddress(ip) || std::max(ip, sample) - std::min(ip, sample) <= 4);
-            trigger = near || (known.length && !privateAddress(ip) && !privateAddress(sample));
+            trigger = sameSubnet || (known.length && !privateAddress(ip) && !privateAddress(sample));
         }
         sample = ip;
         sampled = now;
