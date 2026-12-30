@@ -7,7 +7,7 @@ struct Answer {
 struct Decision {
     Answer answer;
     string source;
-    bool reused = false;
+    bool reused = false, learn = false;
     bool failedExit = false;
     vector<std::pair<int, Ip>> samples;
 };

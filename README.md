@@ -93,11 +93,15 @@ RouteLoom is an open-source OpenVPN client for macOS 13+ and Windows 11 x64. Bot
 
 **代理和 VPN 应该先开哪个？** 两种顺序都支持自动重新评估。v2.0.28 起，RouteLoom 读取系统公布的 DNS 和路由表，不扫描代理进程或本机端口。普通 IPv4 查询优先选择命中 VPN 业务路由的真实地址。系统 DNS 经其他 TUN 时，其余地址优先使用该路径返回的回答。代理 TUN 最终使用哪个节点或是否直连，由代理自己的规则决定。
 
-![从并行 DNS 查询到真实 IP 和 Fake-IP 选路](assets/dns-routing.png)
+**VPN 只下发路由，代理又返回 Fake-IP，怎么办？** macOS 和 Windows 的智能 DNS 在比较普通域名的 IPv4 答案时，会保留系统 DNS 出口，并通过主网络接口直查可用的物理网卡 DNS。两条路径即便使用同一个 DNS 地址，也可能收到不同答案。图中以两条 VPN 为例，实际参与查询的线路取决于 DNS 配置。
+
+![系统 DNS 和物理网卡直连 DNS 并行查询，真实 IP 命中业务路由时优先走 VPN](assets/dns-routing.png)
+
+例如，VPN 只下发了 `203.0.113.42/32`，代理返回 `198.18.0.33`，物理网卡直查返回 `203.0.113.42`。智能 DNS 会选择命中该路由的真实地址。如果没有答案命中业务路由，就保留代理的有效回答。只有公司 DNS 能解析的域名仍需要可用的公司 DNS。
 
 **切换网络后需要重连吗？** 通常不需要。v2.0.29 起，网络助手监听 macOS 网卡、DNS 和路由变化，合并重复通知后重新选路。代理只在内部切换 Fake-IP 模式时，普通 DNS 回答也能触发后台复核。环境稳定时约每 5 分钟兜底检查一次。只有私有回环监听、缺少系统可见的 DNS 路径或真实业务网段和虚拟池重叠时，仍可能需要配置代理的域名例外。详见[触发条件和排查步骤](docs/recovery.md#dns-events)。
 
-**哪些 DNS 能看到域名？** 未指定归属的域名可能同时发给主网络、VPN 和其他已识别的虚拟网卡 DNS。对敏感域名，在对应线路的「仅本线路解析」中填写 `corp.example`，其子域名也生效。该线路在线且共享转发器正常时，查询失败也不会转给其他线路或本机。代理例外列表和专用 DNS 域名分别设置。
+**哪些 DNS 能看到域名？** 未指定归属的域名可能同时发给主网络、VPN 和其他已识别的虚拟网卡 DNS。物理网卡直查可能绕过代理和加密 DNS。对敏感域名，在对应线路的「仅本线路解析」中填写 `corp.example`，其子域名也生效。该线路在线且共享转发器正常时，查询失败也不会转给其他线路或本机。代理例外列表和专用 DNS 域名分别设置。
 
 **Fake-IP 保护如何工作？** 发现可用的外部隧道 DNS 后，后台会查询随机的 `.invalid` 域名，并按需用几个公开网站交叉验证。匹配的虚拟地址不参与 VPN 路由学习。v2.0.30 起，如果让出冲突地址后会走返回答案的外部隧道，RouteLoom 会拆分或撤回自己的 VPN 路由，包括 VPN 明确下发的单个 /32。代理退出后重新规划。[探测范围与限制](docs/routing.md#fake-ip)
 
@@ -343,7 +347,7 @@ git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom/macos
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.31 ./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.32 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 

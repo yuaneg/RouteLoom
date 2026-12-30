@@ -237,7 +237,7 @@ string DnsRelay::resolve(const string &q, bool stream) {
         return failure(q);
     if (query.kind == 1) {
         auto now = GetTickCount64();
-        if (!decision.reused && winner.packet.positive && ownerId.empty()) {
+        if (decision.learn && ownerId.empty()) {
             if (preferences.size() >= 4096)
                 std::erase_if(preferences, [&](auto &e) { return e.second.second <= now; });
             if (preferences.size() < 4096)

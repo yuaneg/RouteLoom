@@ -78,14 +78,33 @@ void testMulti() {
         return l.egress ? Answer{} : reply("1.1.1.1");
     };
     result = chooseAnswer(lines, {local, native}, "", false, 1, fail);
-    require(calls == 2 && result.source == "native", "fallback within same query");
+    require(calls == 2 && result.source == "native" && result.failedExit && !result.learn,
+            "reuse the parallel native answer without learning a proxy outage");
     calls = 0;
     result = chooseAnswer(lines, {local, native}, "native", false, 1, ask);
-    require(calls == 1 && result.source == "system", "proxy recovery without native query");
+    require(calls == 2 && result.source == "system", "compare both paths again after proxy recovery");
     calls = 0;
-    result = chooseAnswer(lines, {local, native}, "", false, 1, [&](auto &, auto) {
+    result = chooseAnswer(lines, {local, native}, "", false, 1, [&](auto &line, auto) {
         ++calls;
-        return Answer{"NXDOMAIN", {}};
+        return line.egress ? Answer{"NXDOMAIN", {}} : reply("1.1.1.1");
     });
-    require(calls == 1 && result.source == "system", "authoritative negative response");
+    require(calls == 2 && result.source == "system", "authoritative negative response");
+    DnsLine split;
+    split.tunnel = true;
+    split.id = "split";
+    calls = 0;
+    result = chooseAnswer(lines, {local, split, native, first}, "", false, 1, [&](auto &line, auto) {
+        ++calls;
+        return reply(line.id == native.id ? "10.20.1.1" : "10.1.1.1");
+    });
+    require(calls == 3 && result.source == "native", "longer VPN route wins, excluding unrelated tunnels");
+    calls = 0;
+    result = chooseAnswer(lines, {local, native}, "", false, 28, ask);
+    require(calls == 1 && result.source == "system", "non-A queries stay on a working proxy");
+    calls = 0;
+    result = chooseAnswer(lines, {local, native}, "", false, 28, fail);
+    require(calls == 2 && result.source == "native", "non-A queries defer direct DNS until proxy failure");
+    calls = 0;
+    result = chooseAnswer(lines, {local, native}, "system", false, 28, fail);
+    require(calls == 2 && result.source == "native", "preferred proxy failure still allows non-A fallback");
 }

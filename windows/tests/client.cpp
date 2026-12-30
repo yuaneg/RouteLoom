@@ -71,6 +71,91 @@ void testRelay(const string &request, const string &response) {
     require(relay.owner("www.example.com").empty(), "DNS teardown");
 }
 
+// Exercise the relay end to end on private sockets. Server counters tell us
+// which DNS providers actually received a name, independently of the result.
+struct LocalResolver {
+    DnsLine line;
+    Socket sock{socket(AF_INET, SOCK_DGRAM, 0)};
+    std::atomic<int> count = 0;
+    std::atomic<Ip> answer;
+    std::atomic<int> rcode = 0;
+    std::jthread thread;
+    LocalResolver(string id, Ip ip) : answer(ip) {
+        auto addr = endpoint(INADDR_LOOPBACK, 0);
+        int len = sizeof addr;
+        require(!bind(sock, (sockaddr *)&addr, len) && !getsockname(sock, (sockaddr *)&addr, &len),
+                "local DNS responder bind");
+        line.local = INADDR_LOOPBACK;
+        line.servers = {INADDR_LOOPBACK};
+        line.port = ntohs(addr.sin_port);
+        line.id = id;
+        thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                if (!ready(sock, 40))
+                    continue;
+                char raw[512];
+                sockaddr_in client{};
+                int len = sizeof client;
+                int n = recvfrom(sock, raw, sizeof raw, 0, (sockaddr *)&client, &len);
+                if (n < 12 || ntohl(client.sin_addr.s_addr) != INADDR_LOOPBACK)
+                    continue;
+                string bytes(raw, n);
+                const bool probe = has(bytes, "\7invalid");
+                if (!probe)
+                    ++count;
+                int code = probe ? 3 : rcode.load();
+                bytes[2] = char(0x81);
+                bytes[3] = char(0x80 | code);
+                if (auto ip = htonl(answer.load()); !code && ip) {
+                    bytes[7] = 1;
+                    bytes.append("\xc0\x0c\0\1\0\1\0\0\0\074\0\4", 12);
+                    bytes.append(reinterpret_cast<const char *>(&ip), sizeof ip);
+                }
+                sendto(sock, bytes.data(), int(bytes.size()), 0, (sockaddr *)&client, len);
+            }
+        });
+    }
+};
+
+void testDirectDns(const string &request) {
+    const auto host = ipv4("203.0.113.42"), other = host + 1, fake = ipv4("198.18.0.33");
+    LocalResolver direct("physical", host), proxy("system", fake);
+    proxy.line.egress = proxy.line.tunnel = true;
+    DnsLine vpn;
+    vpn.id = "business";
+    vpn.routes = {{host, 32}}; // Route only: there is no VPN resolver.
+    DnsRelay relay([&] { return DnsSources{proxy.line, direct.line}; });
+    require(relay.join(vpn, 0), "direct DNS relay");
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(3000);
+    require(dial(client, endpoint(INADDR_LOOPBACK, relay.port()), 1000), "direct DNS client");
+    auto ask = [&](vector<Ip> ips, int code, int hits) {
+        require(sendAll(client, request), "direct DNS query");
+        char data[512];
+        int n = recv(client, data, sizeof data, 0);
+        require(n > 12 && (data[3] & 15) == code && inspect(string(data, n), request).ips == ips,
+                "direct DNS answer or response code");
+        require(direct.count == hits && proxy.count == hits, "each eligible path queried once");
+    };
+    ask({host}, 0, 1);
+    require(relay.take(vpn.id) == vector<Ip>{host}, "direct /32 answer belongs to the VPN");
+    direct.answer = other;
+    ask({fake}, 0, 2);
+    proxy.answer = 0;
+    ask({}, 0, 3); // NODATA
+    proxy.rcode = 3;
+    ask({}, 3, 4); // NXDOMAIN
+    proxy.rcode = 2;
+    ask({other}, 0, 5); // SERVFAIL
+    proxy.rcode = 0;
+    proxy.answer = fake;
+    ask({fake}, 0, 6);
+    vpn.only = {"example.com"};
+    relay.update(vpn);
+    ask({}, 2, 6); // A pinned question never reaches either external resolver.
+    relay.leave(vpn.id);
+}
+
 void testDns() {
     using namespace std::string_literals;
     auto request = "\x12\x34\x01\0\0\1\0\0\0\0\0\0\3www\7example\3com\0\0\1\0\1"s;
@@ -84,6 +169,7 @@ void testDns() {
     response += "\3vpn\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\1"s;
     response += "\3bad\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\2"s;
     testRelay(request, response);
+    testDirectDns(request);
     auto packet = inspect(response, request);
     require(packet.positive && packet.ips == vector<Ip>{ipv4("10.0.0.1")} && packet.ttl == 60,
             "CNAME ownership");

@@ -8,8 +8,11 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
     using Rank = std::tuple<int, bool, int, bool, bool, bool, uint64_t>;
     Rank best{};
     auto consider = [&](const DnsLine &source, Answer answer, bool cached) {
-        if (answer.raw.empty())
+        if (answer.raw.empty()) {
+            if (proxy && source.egress)
+                result.failedExit = true;
             return false;
+        }
         bool vpn = lines.contains(source.id);
         if (!vpn && source.tunnel && !answer.packet.ips.empty())
             result.samples.emplace_back(source.index, answer.packet.ips.front());
@@ -33,21 +36,32 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
             return false;
         if (cached && kind == 1 && (!answer.packet.positive || !own))
             return false;
-        Rank rank{length, own, external, answer.packet.positive, synthetic, !vpn, UINT64_MAX - source.order};
+        // Without a VPN route the direct A response is a fallback, even
+        // below a valid proxy NXDOMAIN or NODATA. Never learn that fallback.
+        const bool fallback = proxy && kind == 1 && !vpn && !source.egress && !length;
+        Rank rank{fallback ? -1 : length, own, external, answer.packet.positive, synthetic, !vpn,
+                  UINT64_MAX - source.order};
         if (result.answer.raw.empty() || rank > best) {
             best = rank;
             result.source = source.id;
             result.answer = std::move(answer);
             result.reused = cached;
+            result.learn = kind == 1 && !cached && !fallback && result.answer.packet.positive &&
+                           result.answer.packet.ttl;
         }
         return true;
     };
-    DnsSources fallback;
+    std::optional<DnsLine> deferred;
     if (proxy)
-        std::erase_if(choices, [&](auto &line) {
+        std::erase_if(choices, [&](const DnsLine &line) {
             if (line.egress || lines.contains(line.id))
                 return false;
-            fallback.push_back(line);
+            // Bind both paths for A even if their DNS server IPs match.
+            if (!line.tunnel) {
+                if (kind == 1)
+                    return false;
+                deferred = line;
+            }
             return true;
         });
     auto prior =
@@ -58,19 +72,13 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         choices.erase(prior);
     }
     if (kind != 1 && !restricted && !choices.empty())
-        choices.resize(1);
+        choices.resize(result.failedExit ? 0 : 1);
     vector<std::future<Answer>> pending;
     for (auto &source : choices)
         pending.push_back(std::async(std::launch::async, ask, source, proxy ? deadline - 400 : deadline));
-    for (size_t i = 0; i < pending.size(); ++i) {
-        auto answer = pending[i].get();
-        if (proxy && choices[i].egress && answer.raw.empty())
-            result.failedExit = true;
-        consider(choices[i], std::move(answer), false);
-    }
-    if (result.failedExit && result.answer.raw.empty() && !fallback.empty()) {
-        // A scoped query never enters this path. Retry the real exit on the next request.
-        consider(fallback.front(), ask(fallback.front(), deadline), false);
-    }
+    for (size_t i = 0; i < pending.size(); ++i)
+        consider(choices[i], pending[i].get(), false);
+    if (result.failedExit && result.answer.raw.empty() && deferred)
+        consider(*deferred, ask(*deferred, deadline), false);
     return result;
 }
