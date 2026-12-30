@@ -1,4 +1,5 @@
 /target/
+/macos/target/
 *.app/
 .DS_Store
 *.ovpn
@@ -18,3 +19,5 @@ profiles.json
 /RouteLoom-macOS-arm64.dmg
 /RouteLoom-macOS-universal.dmg
 /dmg-SHA256SUMS.txt
+/macos/RouteLoom-macOS-universal.dmg
+/macos/dmg-SHA256SUMS.txt
