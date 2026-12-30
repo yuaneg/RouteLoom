@@ -1,3 +1,4 @@
+#include "service/platform.h"
 #include "routes.h"
 
 #include <winsock2.h>
@@ -17,6 +18,19 @@ ExitPath bestPath(Ip ip) {
 }
 int bestInterface(Ip ip) { return bestPath(ip).index; }
 
+static bool isTunnel(const MIB_IF_ROW2 &row, const string &description) {
+    return !row.InterfaceAndOperStatusFlags.HardwareInterface &&
+           (row.Type == IF_TYPE_TUNNEL || row.Type == IF_TYPE_PPP || has(description, "tun") ||
+            has(description, "openvpn") || has(description, "ovpn") || has(description, "tap-windows"));
+}
+
+bool tunnelInterface(int index) {
+    MIB_IF_ROW2 row{};
+    row.InterfaceIndex = index;
+    return index > 0 && GetIfEntry2(&row) == NO_ERROR &&
+           isTunnel(row, lower(text(row.Description) + " " + text(row.Alias)));
+}
+
 int localInterface(const Ip &address) {
     if (!address)
         return 0;
@@ -32,45 +46,6 @@ int localInterface(const Ip &address) {
             index = table->Table[i].InterfaceIndex;
     FreeMibTable(table);
     return index;
-}
-
-string Prefix::directive() const {
-    return "route " + ipText(base) + " " + ipText(0xffffffffu << (32 - length)) + " vpn_gateway\n";
-}
-// Never override an on-link LAN, another managed tunnel, the transport peer
-// or a /32. The optional route guard can only refine a live, granted route.
-vector<Prefix> repairs(const vector<Prefix> &grants, const vector<SystemRoute> &table, Ip peer) {
-    vector<Prefix> result;
-    if (table.empty())
-        return result;
-    auto add = [&](Prefix p) {
-        if (p.contains(peer) || result.size() >= 128)
-            return;
-        for (const auto &r : table) {
-            auto q = r.prefix;
-            if (r.own && q.length == p.length && q.base == p.base)
-                return;
-            if (!r.own && (r.local || r.otherVpn || q.length == 32) &&
-                (q.contains(p.base) || p.contains(q.base)))
-                return;
-        }
-        for (auto q : result)
-            if (q.length == p.length && q.base == p.base)
-                return;
-        result.push_back(p);
-    };
-    for (auto grant : grants) {
-        add(grant);
-        for (const auto &r : table) {
-            auto q = r.prefix;
-            if (r.own || r.local || r.otherVpn || q.length < grant.length || q.length >= 32 ||
-                !grant.contains(q.base))
-                continue;
-            add({q.base, q.length + 1});
-            add({q.base | (1u << (31 - q.length)), q.length + 1});
-        }
-    }
-    return result;
 }
 
 vector<SystemRoute> routeTable(const Ip &local) {
@@ -89,8 +64,7 @@ vector<SystemRoute> routeTable(const Ip &local) {
         auto d = lower(text(row.Description) + " " + text(row.Alias));
         if (has(d, "openvpn") || has(d, "ovpn") || has(d, "tap-windows"))
             vpn.insert(row.InterfaceIndex);
-        if (!row.InterfaceAndOperStatusFlags.HardwareInterface &&
-            (row.Type == IF_TYPE_TUNNEL || row.Type == IF_TYPE_PPP || has(d, "tun")))
+        if (isTunnel(row, d))
             virtualLinks.insert(row.InterfaceIndex);
     }
     FreeMibTable(adapters);
@@ -117,8 +91,6 @@ vector<SystemRoute> routeTable(const Ip &local) {
     return result;
 }
 
-bool privateAddress(Ip ip) { return ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8; }
-
 int gatewayEcho(Ip local, Ip gateway, int index) {
 
     if (!index || !privateAddress(gateway) || gateway == local || bestInterface(gateway) != index ||
@@ -130,29 +102,11 @@ int gatewayEcho(Ip local, Ip gateway, int index) {
     char payload[] = "RouteLoom";
     alignas(ICMP_ECHO_REPLY) char output[sizeof(ICMP_ECHO_REPLY) + sizeof(payload) + 16]{};
     DWORD count = IcmpSendEcho2Ex(handle, nullptr, nullptr, nullptr, htonl(local), htonl(gateway), payload,
-                                  sizeof(payload), nullptr, output, sizeof(output), 1500);
+                                  sizeof(payload), nullptr, output, sizeof(output), 2000);
     auto code = GetLastError();
     IcmpCloseHandle(handle);
     if (!count)
         return code == IP_REQ_TIMED_OUT ? 0 : -1;
     auto reply = reinterpret_cast<const ICMP_ECHO_REPLY *>(output);
     return reply->Address == htonl(gateway) && reply->Status == IP_SUCCESS ? 1 : -1;
-}
-std::optional<Prefix> parseRoute(const string &option) {
-    auto parts = split(option);
-    if (at(parts, 0) != "route" || at(parts, 3) == "net_gateway")
-        return {};
-    Ip mask = parts.size() < 3 ? UINT32_MAX : ipv4(parts[2]);
-    int bits = std::countl_one(mask);
-    if (!bits || mask != (UINT32_MAX << (32 - bits)))
-        return {};
-    Ip base = ipv4(at(parts, 1)) & mask;
-    if ((bits >= 8 && base >> 24 == 10) || (bits >= 12 && base >> 20 == 0xac1) ||
-        (bits >= 16 && base >> 16 == 0xc0a8))
-        return Prefix{base, bits};
-    auto a = base >> 24, b = base >> 16, c = base >> 8;
-    if (bits != 32 || !a || a == 127 || a >= 224 || base >> 22 == 0x191 || b == 0xa9fe || c == 0xc00000 ||
-        c == 0xc00002 || c == 0xc05863 || base >> 17 == 0x6309 || c == 0xc63364 || c == 0xcb0071)
-        return {};
-    return Prefix{base, 32};
 }

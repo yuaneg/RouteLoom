@@ -20,11 +20,11 @@ bool PassiveProbe::observe(Ip ip, Prefix known, uint64_t now) {
     }
     return trigger;
 }
-Prefix confirmPool(const std::function<Ip(string)> &query) {
-    auto a = query(randomId() + ".invalid");
+Prefix confirmPool(const string &nonce, const std::function<Ip(string)> &query) {
+    auto a = query(nonce + "a.invalid");
     if (!a)
         return {};
-    auto b = query(randomId() + ".invalid");
+    auto b = query(nonce + "b.invalid");
     if (!b || b == a)
         return {};
     Prefix pool{};

@@ -5,4 +5,4 @@ struct PassiveProbe {
     uint64_t sampled = 0, next = 0;
     bool observe(Ip ip, Prefix known, uint64_t now);
 };
-Prefix confirmPool(const std::function<Ip(string)> &query);
+Prefix confirmPool(const string &nonce, const std::function<Ip(string)> &query);

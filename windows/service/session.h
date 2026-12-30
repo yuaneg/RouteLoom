@@ -1,12 +1,13 @@
 #pragma once
 #include "profile.h"
+#include "line_state.h"
+#include "reconnect.h"
 #include "network/dns.h"
-#include "network/guard.h"
 
-struct Snapshot {
-    string status = "未连接", address;
-    bool online = false, active = false, challenge = false, smart = false, stopping = false;
-    bool rejected = false;
+struct Snapshot : LineStatus {
+    string address;
+    bool smart = false;
+    Cause failure = Cause::unknown;
     uint64_t started = 0, received = 0, sent = 0;
     Strings rules;
     DnsLine network;
@@ -22,36 +23,30 @@ struct Management {
     void command(string line);
     string input;
 };
-enum class Cause { unknown, network, auth, config };
-Cause classify(const string &);
-string connectionStage(const string &line);
-Strings bypassRules(const Profile &p, const DnsLine &dns);
 class Session {
     DnsRelay *relay;
     inline static std::atomic<uint64_t> nextOrder{0};
-    uint64_t order = 0;
-    string replacementFilters;
-    std::optional<vector<Prefix>> installed;
-    bool adjusting = false, adapterTried = false;
+    struct Run;
     mutable std::mutex lock;
     Snapshot state;
+    uint64_t challengeSerial = 0;
     std::optional<string> answer;
-    std::atomic<bool> restart = false;
+    std::atomic<bool> restart = false, waking = false;
     std::jthread worker;
     void run(Profile p, std::stop_token stop);
-    void connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &established, string &extra,
-                     int &attempts, string &learned, TapLease &tap);
-    void status(string s);
+    void connectOnce(Profile p, std::stop_token stop, Run &run);
+    void status(Phase phase, string details = {});
 
   public:
     Profile profile;
     explicit Session(Profile p, DnsRelay *dns = nullptr) : relay(dns), profile(std::move(p)) {}
     ~Session() { shutdown(); }
-    void replaceProfile(Profile saved) {
+    void replaceProfile(Profile saved, string note = {}) {
         std::lock_guard g(lock);
-        require(!state.active, "请先断开连接");
+        require(!state.active(), "请先断开连接");
         profile = std::move(saved);
         state = {};
+        state.details = std::move(note);
     }
     void shutdown() {
         stop();
@@ -63,23 +58,31 @@ class Session {
         return state;
     }
     void start();
-    void respond(string value) {
+    void respond(uint64_t id, string value) {
         std::lock_guard g(lock);
-        answer = value;
+        if (!state.awaiting(id) || restart || answer)
+            return;
+        if (value.empty() || !singleLine(value)) {
+            worker.request_stop();
+            static_cast<LineStatus &>(state) = {Phase::stopping, {}};
+        } else {
+            answer = std::move(value);
+            static_cast<LineStatus &>(state) = {Phase::dial, "正在提交验证码"};
+        }
     }
     void stop() {
         worker.request_stop();
         std::lock_guard g(lock);
-        if (state.active) {
-            state.stopping = true;
-            state.status = "正在断开";
-        }
+        if (state.active())
+            static_cast<LineStatus &>(state) = {Phase::stopping, {}};
     }
     void reconnect() {
-        if (snapshot().active)
+        if (snapshot().desired())
             restart = true;
-        else
-            start();
+    }
+    void wake() {
+        if (snapshot().desired())
+            waking = true;
     }
     std::function<void(string &)> prepare;
 };

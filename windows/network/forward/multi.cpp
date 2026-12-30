@@ -2,18 +2,45 @@
 #include <future>
 #include <semaphore>
 
-std::pair<int, string> routeOwner(const std::map<string, DnsLine> &lines, Ip ip) {
-    int length = 0;
-    uint64_t order = UINT64_MAX;
-    string owner;
-    for (auto &[id, line] : lines)
-        for (auto net : line.routes)
-            if (net.contains(ip) && (net.length > length || (net.length == length && line.order < order))) {
-                length = net.length;
-                order = line.order;
-                owner = id;
-            }
-    return {length, owner};
+string DnsPreferences::get(const string &host, uint64_t now) {
+    auto it = hosts.find(host);
+    if (it == hosts.end())
+        return {};
+    if (it->second.expiry > now)
+        return it->second.source;
+    hosts.erase(it);
+    return {};
+}
+
+void DnsPreferences::update(const string &host, const string &preferred, const Decision &decision,
+                            uint64_t now) {
+    // Comparing all external paths does not by itself invalidate a learned
+    // source. Only evict a preference that was actually tried and rejected.
+    if (decision.forget && get(host, now) == preferred)
+        hosts.erase(host);
+    auto ttl = std::min(300u, decision.answer.packet.ttl);
+    if (!decision.learn || !ttl)
+        return;
+    if (hosts.size() >= 1024)
+        std::erase_if(hosts, [&](auto &entry) { return entry.second.expiry <= now; });
+    if (hosts.size() >= 1024)
+        hosts.erase(hosts.begin());
+    hosts[host] = {decision.source, now + ttl * 1000};
+}
+
+vector<std::pair<Ip, string>> routeTargets(const std::map<string, DnsLine> &lines, const Packet &packet,
+                                           Prefix skip) {
+    vector<std::pair<Ip, string>> requests;
+    for (auto ip : std::set<Ip>(packet.ips.begin(), packet.ips.end())) {
+        if (skip.contains(ip))
+            continue;
+        auto [length, owner] = routeOwner(lines, ip);
+        if (length)
+            requests.emplace_back(ip, owner);
+        if (requests.size() == 16)
+            break;
+    }
+    return requests;
 }
 
 Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices, const string &preferred,
@@ -23,13 +50,11 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         return result;
     if (restricted) {
         result.source = choices.front().id;
-        result.answer = ask(choices.front(), GetTickCount64() + 1500);
+        result.answer = ask(choices.front());
         return result;
     }
     const bool proxy = choices.front().egress;
     const bool external = std::any_of(choices.begin(), choices.end(), [](auto &s) { return s.tunnel; });
-    const auto deadline = GetTickCount64() + 1500;
-    const auto upstreamDeadline = proxy ? deadline - 400 : deadline;
     bool complete = true, reusable = false;
     // Prefer a routed answer, then the owning VPN, then a valid external
     // path. Compare path specificity only after resolving VPN ownership.
@@ -37,13 +62,15 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
     Rank best{};
     std::map<Ip, ExitPath> paths;
     auto consider = [&](const DnsLine &source, Answer answer, bool first) {
+        bool vpn = lines.contains(source.id);
+        if (!vpn)
+            result.externalReply = result.externalReply.value_or(false) || !answer.raw.empty();
         if (answer.raw.empty()) {
             complete = false;
             if (source.egress)
                 result.failedExit = true;
             return false;
         }
-        bool vpn = lines.contains(source.id);
         auto &packet = answer.packet;
         if (!vpn && source.tunnel && kind == 1 && packet.positive && !packet.ips.empty())
             result.samples.emplace_back(source.index, packet.ips.front());
@@ -64,7 +91,7 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
             if (vpn)
                 continue;
             if (!paths.contains(ip))
-                paths[ip] = path(ip);
+                paths[ip] = path ? path(ip) : ExitPath{};
             auto via = paths.at(ip);
             if (via.index == source.index || (!via.index && !source.tunnel)) {
                 if (fake)
@@ -113,9 +140,9 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
     if (kind != 1 && prior == choices.end())
         prior = choices.begin();
     if (prior != choices.end() && (kind != 1 || !external || lines.contains(prior->id))) {
-        auto until = std::min<uint64_t>(upstreamDeadline, GetTickCount64() + 450);
-        if (consider(*prior, ask(*prior, until), true))
+        if (consider(*prior, ask(*prior), true))
             return result;
+        result.forget = kind == 1;
         choices.erase(prior);
     }
     // Bound parallel upstream requests across all clients, separately from
@@ -131,7 +158,7 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         try {
             pending.emplace_back(i, std::async(std::launch::async, [&, i] {
                 struct Release { ~Release() { slots.release(); } } release;
-                return ask(choices[i], upstreamDeadline);
+                return ask(choices[i]);
             }));
         } catch (...) {
             slots.release();
@@ -139,12 +166,13 @@ Decision chooseAnswer(const std::map<string, DnsLine> &lines, DnsSources choices
         }
     }
     if (!choices.empty())
-        consider(choices.front(), ask(choices.front(), upstreamDeadline), false);
+        consider(choices.front(), ask(choices.front()), false);
     for (auto &[i, reply] : pending)
         consider(choices[i], reply.get(), false);
     if (result.failedExit && result.answer.raw.empty() && deferred) {
         result.source = deferred->id;
-        result.answer = ask(*deferred, deadline);
+        result.answer = ask(*deferred);
+        result.externalReply = !result.answer.raw.empty();
         return result;
     }
     result.learn = kind == 1 && reusable && (complete || std::get<1>(best)) && result.answer.packet.ttl;

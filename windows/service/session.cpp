@@ -1,4 +1,8 @@
+#include "service/importer.h"
 #include "session.h"
+#include "network/monitor.h"
+#include "network/health.h"
+#include "network/proxy.h"
 Management::~Management() {
     if (channel.fd != INVALID_SOCKET)
         sendAll(channel, "signal SIGTERM\n");
@@ -48,208 +52,122 @@ void Management::open(const string &config, std::stop_token stop) {
     }
     throw std::runtime_error("引擎管理通道连接超时");
 }
-Cause classify(const string &line) {
-    // Servers may prefix a cipher negotiation error with AUTH_FAILED.
-    if (has(line, "Data channel cipher negotiation failed") || has(line, "no shared cipher"))
-        return Cause::config;
-    if (has(line, "AUTH_FAILED") || has(line, "auth-failure") ||
-        line.starts_with(">PASSWORD:Verification Failed"))
-        return Cause::auth;
-    for (auto e : {
-             "VERIFY ERROR",
-             "VERIFY X509NAME ERROR",
-             "VERIFY KU ERROR",
-             "VERIFY EKU ERROR",
-             "certificate verify failed",
-             "Options error",
-             "Cannot load",
-             "AUTH: Received control message: AUTH_PENDING_FAILED",
-             "TLS Error: TLS handshake failed due to certificate",
-         })
-        if (has(line, e))
-            return Cause::config;
-    for (auto e : {
-             "Connection reset",
-             "Cannot assign requested address",
-             "Can't assign requested address",
-             "Network dropped connection",
-             "TCP: connect to",
-             "Connection refused",
-             "Connection timed out",
-             "Network is unreachable",
-             "No route to host",
-             "Network is down",
-             "RESOLVE: Cannot resolve host address",
-             "Inactivity timeout (--ping-restart)",
-             "TLS Error: TLS key negotiation failed to occur within",
-             "[soft,ping-restart]",
-             "[soft,connection-reset]",
-             "[soft,connection_timeout]",
-             "[soft,connection-failed]",
-             "[soft,network-unreachable]",
-             "Broken pipe",
-             "Operation timed out",
-             "Host is down",
-         })
-        if (has(line, e))
-            return Cause::network;
-    return Cause::unknown;
-}
-// Render only known states. Never forward raw management messages, which
-// may contain credentials, private domains or server-supplied text, to XAML.
-string connectionStage(const string &line) {
-    if (line.starts_with(">STATE:")) {
-        auto stage = at(split(line, ','), 1);
-        if (stage == "RESOLVE") return "正在解析 VPN 服务器域名";
-        if (stage == "TCP_CONNECT") return "正在连接 VPN 服务器";
-        if (stage == "WAIT") return "正在等待 VPN 服务器响应";
-        if (stage == "AUTH") return "正在验证服务器与登录凭据";
-        if (stage == "GET_CONFIG") return "正在获取线路配置";
-        if (stage == "ASSIGN_IP") return "正在配置虚拟网卡";
-        if (stage == "ADD_ROUTES") return "正在设置分流路由";
-    }
-    if (line.starts_with(">LOG:")) {
-        if (has(line, "RESOLVE: Cannot resolve host address")) return "VPN 服务器域名解析失败，正在重试";
-        if (has(line, "Connection refused")) return "服务器拒绝连接，正在重试";
-        if (has(line, "Connection timed out")) return "服务器连接超时，正在重试";
-        if (has(line, "TCP connection established")) return "已连接服务器，正在建立安全通道";
-        if (has(line, "Peer Connection Initiated")) return "已通过握手，正在获取线路配置";
-        if (has(line, "PUSH_REPLY,")) return "已收到配置，正在设置虚拟网卡";
-        if (has(line, "SIGUSR1[soft,")) return "连接中断，正在重试";
-    }
-    return {};
-}
-void Session::status(string message) {
+void Session::status(Phase phase, string details) {
     std::lock_guard g(lock);
-    state.status = message;
+    if (!state.stopping())
+        static_cast<LineStatus &>(state) = {phase, std::move(details)};
 }
 void Session::start() {
-    if (snapshot().active)
+    if (snapshot().active())
         return;
     if (worker.joinable())
         worker.join();
     {
         std::lock_guard g(lock);
         state = {};
-        state.active = true;
-        state.status = "正在连接";
+        state.phase = Phase::dial;
         answer.reset();
     }
-    order = ++nextOrder;
     restart = false;
-    worker = std::jthread([this, p = profile](std::stop_token token) { run(p, token); });
+    waking = false;
+    try {
+        worker = std::jthread([this, p = profile](std::stop_token token) { run(p, token); });
+    } catch (...) {
+        status(Phase::error, "无法创建连接任务");
+        throw;
+    }
 }
-void Session::run(Profile p, std::stop_token stop) {
-    installed.reset();
-    adapterTried = false;
-    int delay = 3, attempts = 0;
-    bool established = false;
-    string extra, learned;
+// Owned by a single worker for one switch-on cycle. An automatic retry
+// keeps its TAP lease, endpoint order and repair budget without leaking
+// them into the next user-initiated connection.
+struct Session::Run {
+    RetryPlan retry;
+    std::optional<uint64_t> previousCodeWindow;
     TapLease tap;
+    Cause cause = Cause::unknown;
+    uint64_t order = 0;
+    bool established = false, adjusting = false, adapterTried = false;
+    int attempts = 0;
+    string extra, replacementFilters;
+    std::optional<vector<Prefix>> installed;
+};
+
+void Session::run(Profile p, std::stop_token stop) {
+    Run cycle;
+    cycle.order = p.position ? p.position : ++nextOrder;
+    Snapshot finalState;
     while (!stop.stop_requested()) {
-        adjusting = false;
-        Cause cause = Cause::unknown;
+        cycle.adjusting = false;
+        cycle.established = false;
+        cycle.cause = Cause::unknown;
         string error;
         try {
-            connectOnce(p, stop, cause, established, extra, attempts, learned, tap);
+            connectOnce(p, stop, cycle);
+        } catch (const RouteLimitError &e) {
+            // Reconnecting to the same oversized plan cannot repair it.
+            cycle.cause = Cause::config;
+            error = e.what();
         } catch (std::exception const &e) {
             error = e.what();
         } catch (...) {
             error = "系统调用失败";
-            cause = Cause::config;
+            cycle.cause = Cause::config;
         }
         if (relay) {
+            relay->manager.release(p.id);
             relay->leave(p.id);
-            if (!adjusting) {
-                relay->manager.release(p.id);
-                installed.reset();
-                extra.clear();
-            }
         }
-        {
-            std::lock_guard g(lock);
-            if (state.online)
-                delay = 3;
-            state = {};
-            state.active = true;
-            state.status = error;
-            state.rejected = cause == Cause::auth;
-            answer.reset();
+        if (!cycle.adjusting) {
+            cycle.installed.reset();
+            cycle.extra.clear();
         }
         if (stop.stop_requested())
             break;
-        bool retry = restart.exchange(false);
-        if (!retry && (cause == Cause::auth || cause == Cause::config || !p.automatic ||
-                       (!established && cause != Cause::network)))
+        bool requested = restart.exchange(false);
+        auto cause = cycle.cause;
+        if (!requested && (!p.automatic || !shouldRetry(cause, cycle.established))) {
+            finalState.phase = Phase::error;
+            finalState.details = error.empty() ? "连接已停止，请检查配置或重新连接" : error;
+            finalState.failure = cause;
             break;
-        auto seconds = retry ? 1 : delay;
-        status((retry ? "正在重新连接" : error) + "，" + to_string(seconds) + " 秒后重试");
-        for (int i = 0; i < 10 * seconds && !stop.stop_requested() && !restart; i++)
-            Sleep(100);
+        }
+        {
+            std::lock_guard g(lock);
+            if (state.stopping())
+                break;
+            state = {};
+            state.phase = Phase::retry;
+            answer.reset();
+        }
+        int delay = cycle.retry.advance(cause, cycle.established, requested);
+        for (int seconds = delay; seconds && !stop.stop_requested() && !restart && !waking; --seconds) {
+            status(Phase::retry,
+                   (requested ? "正在重新连接" : error) + "，" + to_string(seconds) + " 秒后重试");
+            for (int i = 0; i < 10 && !stop.stop_requested() && !restart && !waking; i++)
+                Sleep(100);
+        }
         restart = false;
-        if (!retry)
-            delay = std::min(60, delay * 2);
+        waking = false;
     }
     std::lock_guard g(lock);
-    if (relay)
-        relay->manager.release(p.id);
-    state.active = false;
-    state.stopping = false;
-    if (stop.stop_requested())
-        state.status = "已断开";
+    state = stop.stop_requested() ? Snapshot{} : std::move(finalState);
+    answer.reset();
 }
-Strings bypassRules(const Profile &p, const DnsLine &dns) {
-    if (!p.bypass)
-        return {};
-    auto custom = proxyDomainsOf(p.bypassDomains);
-    if (custom.empty())
-        custom.push_back("*.300.cn");
-    std::set<string> rules;
-    auto add = [&](const string &domain) {
-        if (domain.starts_with("*.")) {
-            if (validSuffix(domain.substr(2)))
-                rules.insert(domain);
-        } else if (validSuffix(domain)) {
-            rules.insert(domain);
-            rules.insert("*." + domain);
-        }
-    };
-    for (const auto &domain : custom)
-        add(domain);
-    for (const auto &domain : dns.domains)
-        add(domain);
-    for (const auto &domain : dns.only)
-        add(domain);
-    // WinINet accepts octet wildcards rather than CIDR. Split a /20 into
-    // sixteen /24s, for example, without including any adjacent network.
-    for (auto prefix : dns.routes) {
-        if (prefix.length < 1 || prefix.length > 32)
-            continue;
-        int width = (prefix.length + 7) / 8 * 8;
-        unsigned count = 1u << (width - prefix.length);
-        for (unsigned n = 0; n < count; ++n) {
-            auto parts = split(ipText(prefix.base | (n << (32 - width))), '.');
-            for (int i = width / 8; i < 4; i++)
-                parts[i] = "*";
-            rules.insert(join(parts, '.'));
-        }
-    }
-    return {rules.begin(), rules.end()};
-}
-void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &established, string &extra,
-                          int &attempts, string &learned, TapLease &tap) {
-    status("正在启动引擎");
+void Session::connectOnce(Profile p, std::stop_token stop, Run &cycle) {
+    auto &cause = cycle.cause;
+    status(Phase::dial, "正在启动引擎");
     cause = Cause::config;
-    if (!learned.empty())
-        p.dns = learned;
+    if (!cycle.retry.learnedDns.empty())
+        p.dns = cycle.retry.learnedDns;
     auto data = p.config();
+    if (p.automatic)
+        data = selectRemote(data, cycle.retry.endpoint, GetCurrentProcessId());
     DnsLine dns;
     dns.id = p.id;
-    dns.order = order;
+    dns.order = cycle.order;
     dns.only = domainsOf(p.domains);
     Ip gateway = 0, peer = 0;
     string pushedRoutes;
-    vector<Prefix> publishedPlan, originalRoutes;
     bool noPull = false, compatible = true, needsTap = false;
     vector<std::pair<string, bool>> filters;
     auto observe = [&](string option, bool pushed) {
@@ -284,11 +202,8 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
         if (option.starts_with("block-outside-dns") || option.starts_with("dns server -128 ") ||
             (option.starts_with("dns ") && (has(option, " transport ") || has(option, " dnssec "))))
             compatible = false;
-        if (auto r = parseRoute(option);
-            r && dns.routes.size() < 128 &&
-            std::find(dns.routes.begin(), dns.routes.end(), *r) == dns.routes.end()) {
-            dns.routes.push_back(*r);
-        }
+        if (auto route = parseRoute(option))
+            dns.addRoute(*route);
         if (pushed && at(words, 0) == "route" && pushedRoutes.size() < 16384) {
             auto filter = routeFilter(option);
             if (!filter.empty() && !has(pushedRoutes, filter))
@@ -299,114 +214,138 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
         if (!pushed || p.dns.empty())
             dns.observe(option);
     };
-    for (auto &line : split(data, '\n'))
-        observe(line, false);
+    ConfigDirectives options;
+    for (const auto &raw : split(data, '\n'))
+        if (auto option = options.read(raw); !option.empty())
+            observe(std::move(option), false);
     if (needsTap) {
-        auto choice = tap.acquire();
-        if (!choice && !adapterTried && !stop.stop_requested()) {
-            adapterTried = true;
-            status("正在等待添加并发网卡授权");
-            if (provisionAdapter(true))
-                choice = tap.acquire();
+        auto choice = cycle.tap.acquire();
+        if (!choice && !cycle.adapterTried && !stop.stop_requested()) {
+            cycle.adapterTried = true;
+            status(Phase::authorization, "正在等待添加并发网卡授权");
+            if (provisionAdapter(true, stop))
+                choice = cycle.tap.acquire();
         }
+        if (!choice)
+            cause = Cause::helper;
         require(choice.has_value(), "专用 TAP 网卡不足，请断开其他线路或添加网卡");
         data += *choice;
     }
-    bool smart = compatible && relay && relay->join(dns);
+    if (stop.stop_requested() || restart)
+        return;
+    bool smart = compatible && relay && relay->join(dns.pending());
     if (smart)
         data += "dns server -128 address 127.0.0.1\n";
-    if (installed) {
+    if (cycle.installed) {
         // OpenVPN still owns installation and cleanup. Do not edit another
         // tunnel's table or grant the elevated helper new permissions.
-        string filtered = replacementFilters;
-        for (auto &option : split(data, '\n')) {
-            auto clean = option;
-            std::replace(clean.begin(), clean.end(), '\t', ' ');
-            if (!parseRoute(clean))
+        string filtered = cycle.replacementFilters;
+        ConfigDirectives original;
+        for (const auto &option : split(data, '\n'))
+            if (!parseRoute(original.read(option)))
                 filtered += option + "\n";
-        }
-        for (auto r : *installed)
+        for (auto r : *cycle.installed)
             filtered += r.directive();
         data = std::move(filtered);
     } else
-        data += extra;
+        data += cycle.extra;
     if (prepare)
         prepare(data);
+    HealthProbes probes(p.probe);
     Management m;
+    if (stop.stop_requested() || restart)
+        return;
+    cause = Cause::helper;
     m.open(data, stop);
     cause = Cause::unknown;
     m.command("state on\nlog on all\nbytecount 5\nhold release");
-    status("正在连接");
-    RouteGuard guard;
-    GatewayHealth health;
+    status(Phase::dial);
+    RouteMonitor routes(relay, smart, p.repair);
+    LineHealth health;
     bool online = false;
-    int failures = 0;
-    uint64_t deadline = GetTickCount64() + 120000, check = 0, monitor = 0;
+    uint64_t deadline = GetTickCount64() + 120000, revision = 0;
     auto authorize = [&](bool challenge) {
         string code;
-        if (!p.seed.empty()) {
-            auto prev = std::strtoll(readKey(p.key(), L"counter", "-1").c_str(), nullptr, 10);
+        if (p.dynamic) {
+            cause = Cause::config;
             for (;;) {
                 if (stop.stop_requested() || restart)
                     return;
-                auto now = std::time(nullptr), step = now / 30;
-                code = otp(p.seed, step);
-                if (now % 30 < 25 && step > prev && (prev < 0 || otp(p.seed, prev) != code)) {
-                    writeKey(p.key(), L"counter", to_string(step));
+                auto now = std::time(nullptr);
+                require(now >= 0, "验证码时间异常");
+                if (auto fresh = p.reserveCode(uint64_t(now), cycle.previousCodeWindow)) {
+                    code = std::move(*fresh);
                     break;
                 }
-                status("等待下一轮动态口令");
+                status(Phase::otp);
                 Sleep(250);
             }
+            cause = Cause::unknown;
         } else if (challenge) {
-            status("等待二次验证码");
+            {
+                std::lock_guard g(lock);
+                if (stop.stop_requested() || restart || state.stopping())
+                    return;
+                static_cast<LineStatus &>(state) = {Phase::challenge, {}, ++challengeSerial};
+            }
             while (!stop.stop_requested() && !restart) {
                 {
                     std::lock_guard g(lock);
-                    state.challenge = true;
                     if (answer) {
-                        code = *answer;
+                        code = std::move(*answer);
                         answer.reset();
-                        state.challenge = false;
                         break;
                     }
                 }
                 Sleep(100);
             }
+            if (stop.stop_requested() || restart)
+                return;
             cause = Cause::auth;
-            require(!code.empty() && code.size() <= 128 && code.find_first_of("\r\n\0", 0, 3) == string::npos,
-                    "验证码已取消或格式错误");
+            require(!code.empty() && code.size() <= 128 && singleLine(code), "验证码已取消或格式错误");
             cause = Cause::unknown;
         }
+        if (stop.stop_requested() || restart)
+            return;
         string password = challenge ? "SCRV1:" + base64(p.password) + ":" + base64(code) : p.password + code;
         // On Windows two back-to-back management writes can leave OpenVPN
         // waiting indefinitely after accepting only the username. Queue both
         // complete lines together, as we do for the initial management setup.
         m.command("username \"Auth\" " + quoteField(p.user) + "\npassword \"Auth\" " + quoteField(password));
         deadline = GetTickCount64() + 120000;
-        status("正在准备身份验证");
+        status(Phase::dial, "正在准备身份验证");
     };
     while (!stop.stop_requested() && !restart) {
         auto now = GetTickCount64();
-        if (now > deadline) {
-            cause = Cause::network;
-            throw std::runtime_error(online ? "隧道响应超时" : "连接超时（" + snapshot().status + "）");
+        if (waking.exchange(false) && online) {
+            health.wake(now);
+            probes.reset();
+            routes.wake(now);
         }
-        if (ready(m.channel, 120)) {
+        if (!online && now > deadline) {
+            cause = Cause::network;
+            throw std::runtime_error("连接超时（" + snapshot().summary() + "）");
+        }
+        if (ready(m.channel, online ? routes.timeout(now) : 120)) {
             char b[8192];
             int n = recv(m.channel, b, sizeof b, 0);
             require(n > 0, "引擎已退出");
             m.input.append(b, n);
         }
+        now = GetTickCount64();
         require(m.input.size() < 131072, "管理消息过长");
-        while (has(m.input, "\n")) {
+        while (!stop.stop_requested() && !restart && has(m.input, "\n")) {
             auto end = m.input.find('\n');
             auto line = trim(m.input.substr(0, end));
             m.input.erase(0, end + 1);
             auto kind = classify(line);
             if (!online) {
                 if (auto label = connectionStage(line); !label.empty())
-                    status(std::move(label));
+                    status(has(line, ",GET_CONFIG,") || has(line, ",ASSIGN_IP,") ||
+                                   has(line, ",ADD_ROUTES,") || has(line, "PUSH_REPLY,")
+                               ? Phase::authenticated
+                               : Phase::dial,
+                           std::move(label));
                 if (line.starts_with("ERROR:")) {
                     cause = Cause::config;
                     throw std::runtime_error("本机引擎未接受管理指令，请检查引擎版本和认证方式");
@@ -414,6 +353,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
             }
             if (kind != Cause::unknown)
                 cause = kind;
+            require(kind != Cause::privateKey, "私钥密码验证失败，请重新填写");
             require(kind != Cause::auth, "身份验证失败，请检查凭据");
             if (kind == Cause::config) {
                 if (has(line, "cipher negotiation failed") || has(line, "no shared cipher"))
@@ -423,22 +363,23 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
             if (has(line, "All ovpn-dco adapters") || has(line, "All TAP-Windows") ||
                 has(line, "There are no available TAP-Windows")) {
                 cause = Cause::config;
-                if (!adapterTried && !stop.stop_requested()) {
-                    adapterTried = true;
+                if (!cycle.adapterTried && !stop.stop_requested()) {
+                    cycle.adapterTried = true;
                     bool tap = has(line, "TAP-Windows");
-                    status("正在等待添加并发网卡授权");
-                    if (provisionAdapter(tap)) {
+                    status(Phase::authorization, "正在等待添加并发网卡授权");
+                    if (provisionAdapter(tap, stop)) {
                         restart = true;
                         return;
                     }
                 }
+                cause = Cause::helper;
                 throw std::runtime_error("虚拟网卡不足，请检查驱动或添加并发网卡");
             }
             if (line.starts_with(">PASSWORD:Need 'Auth'"))
                 authorize(has(line, " SC:"));
             else if (line.starts_with(">PASSWORD:Need 'Private Key'")) {
                 if (p.keyPassword.empty()) {
-                    cause = Cause::auth;
+                    cause = Cause::privateKey;
                     throw std::runtime_error("需要私钥密码");
                 }
                 m.command("password \"Private Key\" " + quoteField(p.keyPassword));
@@ -453,7 +394,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                 for (auto &option : split(push, ','))
                     observe(option, true);
                 if (!smart && p.dns.empty() && !dns.only.empty() && !dns.servers.empty()) {
-                    learned = ipText(dns.servers[0]);
+                    cycle.retry.learnedDns = ipText(dns.servers[0]);
                     restart = true;
                     return;
                 }
@@ -461,36 +402,24 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
             if (line.starts_with(">STATE:")) {
                 auto v = split(line, ',');
                 if (at(v, 1) == "CONNECTED" && at(v, 2) == "SUCCESS") {
-                    if (!dns.only.empty() && dns.servers.empty()) {
+                    // The relay keeps pinned suffixes private even without an
+                    // upstream. Native split DNS needs a server to install them.
+                    if (!smart && dns.missingPinnedResolver()) {
                         cause = Cause::config;
                         throw std::runtime_error("未获取专用 DNS，请填写服务器地址");
                     }
-                    online = established = true;
+                    online = cycle.established = true;
                     cause = Cause::unknown;
-                    deadline = now + 45000;
-                    monitor = now + 2000;
-                    check = now + 10000;
                     dns.local = ipv4(at(v, 3));
                     peer = ipv4(at(v, 4));
-                    dns.index = localInterface(dns.local);
-                    originalRoutes = dns.routes;
-                    if (smart)
-                        dns.extendRoutes(gateway);
-                    publishedPlan = installed.value_or(originalRoutes);
-                    if (relay)
-                        relay->manager.publish(p.id, {p.position ? p.position : order, dns.routes});
-                    auto current = smart ? dns.reachable(publishedPlan, gateway) : dns;
-                    current.routes = publishedPlan;
-                    if (smart)
-                        relay->update(current);
+                    routes.start(dns, gateway, peer, cycle.installed, now);
                     std::lock_guard g(lock);
-                    state.status = "已连接";
-                    state.online = true;
-                    state.smart = smart;
+                    if (state.stopping())
+                        return;
+                    state.phase = Phase::authenticated;
+                    state.details.clear();
                     state.started = now;
                     state.address = at(v, 3);
-                    state.network = current;
-                    state.rules = bypassRules(p, current);
                 } else if (at(v, 1) == "RECONNECTING") {
                     cause = Cause::network;
                     throw std::runtime_error("隧道中断");
@@ -500,127 +429,81 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
             if (online && line.starts_with(">BYTECOUNT:")) {
                 auto v = split(line.substr(11), ',');
                 auto rx = strtoull(at(v, 0).c_str(), nullptr, 10);
+                auto tx = strtoull(at(v, 1).c_str(), nullptr, 10);
+                health.counters(rx, tx, now);
                 std::lock_guard g(lock);
-                if (rx > state.received)
-                    health.alive(now);
                 state.received = rx;
-                state.sent = strtoull(at(v, 1).c_str(), nullptr, 10);
-                deadline = now + 45000;
+                state.sent = tx;
             }
-            if (online && line.starts_with("Auth read bytes,")) {
-                auto n = strtoull(line.c_str() + 16, nullptr, 10);
-                if (n > health.authenticated)
-                    health.alive(now);
-                health.authenticated = n;
-            }
+            if (online && line.starts_with("Auth read bytes,"))
+                health.stats(strtoull(line.c_str() + 16, nullptr, 10), now);
             require(!line.starts_with(">FATAL:"), "引擎启动失败，请检查配置和驱动");
         }
-        if (!online)
+        if (!online || stop.stop_requested() || restart)
             continue;
-        if (now >= check) {
-            check = now + 10000;
-            m.command("status");
-            if (gateway && dns.index) {
-                health.observe(gatewayEcho(dns.local, gateway, dns.index), now);
-                require(!health.lost(now), "网关持续超时");
-            }
-            if (!p.probe.empty()) {
-                auto v = split(p.probe, ':');
-                auto ip = ipv4(v[0]);
-                Socket s(socket(AF_INET, SOCK_STREAM, 0));
-                auto addr = endpoint(dns.local, 0);
-                bool ok = dns.index && bestInterface(ip) == dns.index &&
-                          !bind(s, (sockaddr *)&addr, sizeof addr) &&
-                          dial(s, endpoint(ip, std::stoi(v[1])), 2000);
-                failures = ok ? 0 : failures + 1;
-                if (failures >= 3)
-                    status("已连接，内网服务检测异常");
-                else if (ok && has(snapshot().status, "服务检测"))
-                    status("已连接");
-            }
+        routes.poll(now, health.gateway.lastReply);
+        if (routes.switched) {
+            cause = Cause::pathChanged;
+            throw std::runtime_error("VPN 服务器出口已切换");
         }
-        if (now >= monitor && dns.local) {
-            if (!dns.index) {
-                dns.index = localInterface(dns.local);
-                if (dns.index) {
-                    if (smart)
-                        relay->update(dns.reachable(publishedPlan, gateway));
-                    std::lock_guard g(lock);
-                    state.network.index = dns.index;
-                }
-            }
-            if (!dns.index) {
-                monitor = now + 2000;
-                continue;
-            }
-            monitor = now + 2000;
-            auto table = routeTable(dns.local);
-            auto grants = dns.routes;
-            if (relay && !table.empty()) {
-                vector<Prefix> blocked;
-                for (auto &e : table)
-                    if (e.prefix.length && !e.own && e.local && !e.otherVpn)
-                        blocked.push_back(e.prefix);
-                if (peer)
-                    blocked.push_back({peer, 32});
-                if (smart) {
-                    auto reserved = dns.servers;
-                    reserved.insert(reserved.end(), {dns.local, gateway, peer});
-                    auto cuts = verifiedExclusions(relay->pools(), table, dns.routes, reserved, dns.index);
-                    blocked.insert(blocked.end(), cuts.begin(), cuts.end());
-                }
-                auto selected = relay->manager.plan(p.id, blocked);
-                if (selected.install != (installed ? *installed : originalRoutes)) {
-                    replacementFilters = pushedRoutes;
-                    installed = std::move(selected.install);
-                    extra.clear();
-                    adjusting = true;
-                    restart = true;
-                    status("正在重新分配多线路路由");
-                    return;
-                }
-                grants = std::move(selected.install);
-                if (publishedPlan != selected.effective) {
-                    publishedPlan = selected.effective;
-                    auto effective = smart ? dns.reachable(publishedPlan, gateway) : dns;
-                    effective.routes = publishedPlan;
-                    if (smart)
-                        relay->update(effective);
-                    std::lock_guard g(lock);
-                    state.network = effective;
-                    state.rules = bypassRules(p, effective);
-                }
-            }
-            if (!p.repair)
-                continue;
-            auto plan = repairs(grants, table, peer);
-            if (smart)
-                for (auto ip : relay->take(p.id))
-                    if (bestInterface(ip) != dns.index)
-                        plan.push_back({ip, 32});
-            bool unresolved = false;
-            for (auto r : plan) {
-                if (std::none_of(publishedPlan.begin(), publishedPlan.end(), [&](Prefix grant) {
-                        return grant.length <= r.length && grant.contains(r.base);
-                    }))
-                    continue;
-                if (guard.refine(r, grants, table, dns.local, peer, dns.index))
-                    continue;
-                unresolved = true;
+        if (routes.replacement) {
+            cycle.replacementFilters = pushedRoutes;
+            cycle.installed = std::move(routes.replacement);
+            cycle.extra.clear();
+            cycle.adjusting = true;
+            restart = true;
+            status(Phase::authenticated, "正在重新分配多线路路由");
+            return;
+        }
+        if (!cycle.installed && cycle.attempts < 2 && !routes.missing.empty()) {
+            for (auto r : routes.missing) {
                 auto rule = r.directive();
-                if (!installed && attempts < 2 && !has(extra, rule) &&
-                    std::count(extra.begin(), extra.end(), '\n') < 128 &&
-                    std::find(dns.routes.begin(), dns.routes.end(), r) != dns.routes.end()) {
-                    extra += rule;
+                if (!has(cycle.extra, rule) &&
+                    std::count(cycle.extra.begin(), cycle.extra.end(), '\n') < 128) {
+                    cycle.extra += rule;
                     restart = true;
                 }
             }
             if (restart) {
-                adjusting = true;
-                ++attempts;
+                cycle.adjusting = true;
+                ++cycle.attempts;
+                return;
             }
-            if (unresolved)
-                status("已连接，部分路由冲突");
+        }
+        const auto &network = routes.effective;
+        bool changed = revision != routes.revision;
+        if (changed) {
+            revision = routes.revision;
+            probes.rebind(health, network, gateway, now);
+        }
+        health.conflict = routes.conflict;
+        health.waitingForAdapter = routes.waitingForAdapter();
+        health.missingTransport = routes.transport.unavailable(now);
+        if (probes.poll(health, network, now))
+            m.command("status");
+        // Poll completed checks first. A fresh reply can still prevent a
+        // false disconnect exactly at the end of the grace period.
+        const bool lostPath = routes.transport.lost(now, health.gateway.lastReply);
+        if (health.stalled(now) || lostPath || health.gateway.lost(now)) {
+            cause = Cause::network;
+            throw std::runtime_error(health.stalled(now) ? "OpenVPN 进程持续无响应"
+                                     : lostPath          ? "VPN 服务器出口持续不可用"
+                                                         : "隧道网关连续超时且未收到 VPN 回包");
+        }
+        auto dnsState = smart                 ? network.relayState(relay->hasBase())
+                        : compatible && relay ? DnsState::fallback
+                                              : DnsState::native;
+        auto current = health.evaluate(now, !network.routes.empty(), dnsState);
+        std::lock_guard g(lock);
+        if (!state.stopping()) {
+            static_cast<LineStatus &>(state) = std::move(current);
+            state.smart = dnsState == DnsState::ready;
+            if (changed) {
+                state.network = network;
+                bool bound = network.index && (!network.routes.empty() || !network.servers.empty());
+                state.rules = bypassRules(p.bypass && bound, p.bypassDomains,
+                                          p.dns.empty() ? dns.domains : Strings{}, network.routes);
+            }
         }
     }
 }

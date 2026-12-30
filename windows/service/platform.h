@@ -2,64 +2,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <algorithm>
+#include "common.h"
 #include <array>
-#include <atomic>
-#include <bit>
-#include <charconv>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <map>
-#include <mutex>
-#include <optional>
 #include <regex>
-#include <set>
-#include <sstream>
 #include <thread>
-#include <utility>
-#include <vector>
 
 namespace fs = std::filesystem;
-using std::string, std::wstring, std::vector, std::to_string;
-using Ip = uint32_t;
-using Strings = vector<string>;
-using namespace std::chrono_literals;
-inline void require(bool ok, const string &message) {
-    if (!ok)
-        throw std::runtime_error(message);
-}
-inline string trim(string s) {
-    auto i = s.find_first_not_of(" \r\n\t");
-    return i == string::npos ? "" : s.substr(i, s.find_last_not_of(" \r\n\t") - i + 1);
-}
-inline string lower(string s) {
-    for (auto &c : s)
-        if (c >= 'A' && c <= 'Z')
-            c += 32;
-    return s;
-}
-inline Strings split(const string &s, char sep = ' ') {
-    Strings r;
-    std::istringstream stream(s);
-    string v;
-    while (std::getline(stream, v, sep))
-        if (!v.empty() || sep != ' ')
-            r.push_back(v);
-    return r;
-}
-inline string at(const Strings &v, size_t i) { return i < v.size() ? v[i] : ""; }
-inline bool has(const string &s, const string &part) { return s.find(part) != string::npos; }
-inline string join(const Strings &list, char sep) {
-    string r;
-    for (auto &s : list) {
-        if (!r.empty())
-            r += sep;
-        r += s;
-    }
-    return r;
-}
 inline wstring wide(std::string_view s) {
     if (s.empty())
         return {};
@@ -76,17 +26,6 @@ inline string text(std::wstring_view s) {
     string v(n, 0);
     WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), v.data(), n, nullptr, nullptr);
     return v;
-}
-inline Ip ipv4(const string &s) {
-    in_addr a{};
-    return InetPtonA(AF_INET, s.c_str(), &a) == 1 ? ntohl(a.s_addr) : 0;
-}
-inline string ipText(Ip ip) {
-    in_addr a{};
-    a.s_addr = htonl(ip);
-    char out[32]{};
-    InetNtopA(AF_INET, &a, out, sizeof out);
-    return out;
 }
 inline sockaddr_in endpoint(Ip addr, unsigned short port) {
     sockaddr_in a{};
@@ -145,13 +84,43 @@ string protect(const string &, bool);
 string randomId();
 string base64(const string &);
 string readKey(const wstring &, const wstring &, string fallback = {});
+// The fields of a profile and the pair of proxy values are each one
+// logical update. Leaving scope before commit preserves the previous data.
+class SettingsTransaction {
+    HANDLE transaction;
+
+  public:
+    class Values {
+        HKEY handle;
+
+      public:
+        explicit Values(HKEY h) : handle(h) {}
+        Values(const Values &) = delete;
+        Values &operator=(const Values &) = delete;
+        ~Values() { RegCloseKey(handle); }
+        std::optional<string> read(const wstring &, DWORD types = RRF_RT_REG_SZ) const;
+        void write(const wstring &, const string &, DWORD type = REG_SZ) const;
+        void erase(const wstring &) const;
+    };
+    SettingsTransaction();
+    SettingsTransaction(const SettingsTransaction &) = delete;
+    SettingsTransaction &operator=(const SettingsTransaction &) = delete;
+    ~SettingsTransaction() { CloseHandle(transaction); }
+    Values open(const wstring &path) const;
+    void commit() const;
+};
 void writeKey(const wstring &, const wstring &, const string &, DWORD type = REG_SZ);
 void eraseKey(const wstring &, const wstring &);
-void applyBypass(Strings);
+class SystemProxy {
+    bool refreshPending = false;
+
+  public:
+    void apply(const Strings &rules);
+};
 bool addAdapter(bool tap);
 inline const wstring settings = L"Software\\RouteLoom\\RouteLoom";
 
-bool provisionAdapter(bool tap);
+bool provisionAdapter(bool tap, std::stop_token stop);
 // A named TAP stays assigned to a single session across route adjustments.
 // No adapter name is taken from imported profiles or management log text.
 class TapLease {

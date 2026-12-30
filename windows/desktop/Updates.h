@@ -1,27 +1,8 @@
 #pragma once
 #include "service/platform.h"
+#include "service/version.h"
 #include <winhttp.h>
 
-inline std::array<unsigned, 3> versionParts(const string &version) {
-    require(!version.ends_with('.'), "版本格式无效");
-    auto parts = split(version, '.');
-    std::array<unsigned, 3> result{};
-    require(parts.size() == 3, "版本格式无效");
-    for (size_t i = 0; i < 3; ++i) {
-        auto &part = parts[i];
-        auto end = part.data() + part.size();
-        auto parsed = std::from_chars(part.data(), end, result[i]);
-        require(parsed.ec == std::errc{} && parsed.ptr == end, "版本格式无效");
-    }
-    return result;
-}
-inline string updateTag(const string &redirect) {
-    constexpr std::string_view base = "https://github.com/yuaneg/RouteLoom/releases/tag/v";
-    require(redirect.starts_with(base), "发布地址无效");
-    auto version = redirect.substr(base.size());
-    versionParts(version);
-    return version;
-}
 inline string latestVersion() {
     struct InternetHandle {
         HINTERNET value;

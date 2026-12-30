@@ -1,4 +1,5 @@
 #pragma once
+#include "service/platform.h"
 #include "lease.h"
 #include "routes.h"
 class RouteGuard {

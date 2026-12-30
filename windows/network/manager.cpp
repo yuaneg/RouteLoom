@@ -70,58 +70,156 @@ vector<Prefix> verifiedExclusions(const vector<SyntheticPool> &pools, const vect
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
-vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vector<Prefix> &blocked,
-                              bool install) {
+static vector<Prefix> partitionRoutes(const Claims &claims, const string &id, const vector<Prefix> &blocked,
+                                      bool native) {
     vector<Prefix> result;
-    if (!claims.contains(id))
-        return result;
-    auto &own = claims.at(id);
+    const auto &own = claims.at(id);
+    auto byPrefix = [](Prefix a, Prefix b) {
+        return std::tie(a.length, a.base) < std::tie(b.length, b.base);
+    };
     for (auto grant : own.grants) {
+        vector<Prefix> cuts = blocked, nested;
+        for (const auto &[key, other] : claims) {
+            if (key == id)
+                continue;
+            auto earlier = std::tie(other.order, key) < std::tie(own.order, id);
+            for (auto r : other.grants) {
+                if (r.length < grant.length || !grant.contains(r.base) ||
+                    (r.length == grant.length && !earlier))
+                    continue;
+                if (native && r.length > grant.length)
+                    nested.push_back(r);
+                else
+                    cuts.push_back(r);
+            }
+        }
+        // Broad exclusions first: many rival hosts can fall inside a single
+        // LAN. The limit applies to the final plan, not intermediate splits.
+        std::sort(cuts.begin(), cuts.end(), byPrefix);
         vector<Prefix> fragments{grant};
-        auto exclude = [&](Prefix cut) {
+        for (auto cut : cuts) {
+            if (fragments.empty())
+                break;
+            if (!grant.contains(cut.base) && !cut.contains(grant.base))
+                continue;
             vector<Prefix> next;
             for (auto p : fragments)
                 subtract(p, cut, next);
-            require(next.size() <= 128, "分流规则超过 128 条");
             fragments.swap(next);
-        };
-        for (auto cut : blocked)
-            exclude(cut);
-        for (auto &[key, other] : claims)
-            if (key != id)
-                for (auto r : other.grants)
-                    if ((r.length > grant.length &&
-                         (!install || std::any_of(fragments.begin(), fragments.end(),
-                                                  [&](Prefix f) {
-                                                      return f.length >= r.length && r.contains(f.base);
-                                                  }))) ||
-                        (r.length == grant.length &&
-                         std::tie(other.order, key) < std::tie(own.order, id)))
-                        exclude(r);
-        for (auto r : fragments)
-            if (std::find(result.begin(), result.end(), r) == result.end())
-                result.push_back(r);
-        require(result.size() <= 128, "分流规则超过 128 条");
+        }
+        for (auto r : fragments) {
+            // Windows already prefers a nested route. Withhold only fragments
+            // whose new mask could tie or shadow that route after a LAN split.
+            if (native &&
+                (ownsRange(nested, r) || std::find(result.begin(), result.end(), r) != result.end()))
+                continue;
+            result.push_back(r);
+            // If the native representation is too large, install the exact
+            // partition instead. It can collapse redundant nested grants.
+            if (native && result.size() > maxRoutes)
+                return partitionRoutes(claims, id, blocked, false);
+        }
     }
-    return result;
+    if (native)
+        return result;
+    std::sort(result.begin(), result.end(), byPrefix);
+    vector<Prefix> unique;
+    for (auto r : result) {
+        if (!ownsRange(unique, r))
+            unique.push_back(r);
+        if (unique.size() > maxRoutes)
+            throw RouteLimitError();
+    }
+    return unique;
+}
+vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vector<Prefix> &blocked,
+                              bool install) {
+    if (!claims.contains(id))
+        return {};
+    if (install)
+        return partitionRoutes(claims, id, blocked, true);
+    // Reserve the tunnel endpoints for the native adapter, even when
+    // they sit inside a pushed business subnet.
+    const auto &own = claims.at(id);
+    auto skip = blocked;
+    for (auto host : {own.local, own.gateway})
+        if (host)
+            skip.push_back({host, 32});
+    return partitionRoutes(claims, id, skip, false);
 }
 void RouteManager::publish(const string &id, Claim c) {
     std::lock_guard g(mutex);
+    if (auto it = active.find(id); it != active.end() && it->second == c)
+        return;
     active[id] = std::move(c);
+    changed();
 }
 void RouteManager::release(const string &id) {
     std::lock_guard g(mutex);
-    active.erase(id);
+    if (active.erase(id))
+        changed();
 }
-RoutePlan RouteManager::plan(const string &id, const vector<Prefix> &blocked) {
-    std::lock_guard g(mutex);
-    // Windows already gives a nested prefix priority. Changing another
-    // session's narrower routes must not reconnect the broad tunnel.
-    return {allocateRoutes(active, id, blocked), allocateRoutes(active, id, blocked, true)};
+static RoutePlan planFor(const Claims &active, const string &id, const vector<Prefix> &blocked) {
+    // The effective table is shared by DNS, health checks, proxy and UI.
+    // The install table can be smaller because Windows prefers nested routes.
+    RoutePlan plan{allocateRoutes(active, id, blocked), allocateRoutes(active, id, blocked, true), {}};
+    if (!active.contains(id))
+        return plan;
+    const auto &own = active.at(id);
+    for (auto host : own.grants) {
+        if (host.length != 32 || longestMatch(blocked, host.base) || longestMatch(plan.effective, host.base))
+            continue;
+        auto winner = active.find(id);
+        for (auto it = active.begin(); it != active.end(); ++it) {
+            const auto &rival = it->second;
+            if (std::tie(rival.order, it->first) < std::tie(winner->second.order, winner->first) &&
+                std::find(rival.grants.begin(), rival.grants.end(), host) != rival.grants.end())
+                winner = it;
+        }
+        if (winner->first != id && winner->second.index && winner->second.index != own.index)
+            plan.standby.emplace(host.base, winner->second.index);
+    }
+    return plan;
 }
-string routeFilter(const string &option) {
-    if (!parseRoute(option) || !option.starts_with("route ") || option.size() > 180 ||
-        option.find_first_not_of("0123456789. _abcdefghijklmnopqrstuvwxyz") != string::npos)
-        return {};
-    return "pull-filter ignore \"" + option + "\"\n";
+
+RoutePlan RouteManager::plan(const string &id, const vector<Prefix> &blocked, const Claim *candidate) {
+    Claims snapshot;
+    {
+        std::lock_guard g(mutex);
+        snapshot = active;
+    }
+    // Checking a new connection may itself require a second OpenVPN pass.
+    // Keep it out of peers' plans until it can accept the selected routes.
+    if (candidate)
+        snapshot[id] = *candidate;
+    return planFor(snapshot, id, blocked);
+}
+
+bool RoutePlan::needsRestart(const vector<Prefix> &installed, const vector<SystemRoute> &table,
+                             const std::function<ExitPath(Ip)> &lookup) const {
+    // Never withdraw unrelated routes, and never treat an external /32 as
+    // evidence that the other managed VPN has taken over this host.
+    for (auto p : install)
+        if (std::find(installed.begin(), installed.end(), p) == installed.end())
+            return true;
+    for (auto p : installed) {
+        if (std::find(install.begin(), install.end(), p) != install.end())
+            continue;
+        if (p.length != 32 || !standby.contains(p.base))
+            return true;
+        int winner = standby.at(p.base);
+        bool ownRoute = false, preferredRoute = false;
+        for (const auto &row : table) {
+            if (row.prefix != p)
+                continue;
+            ownRoute |= row.own;
+            preferredRoute |= !row.own && row.index == winner;
+        }
+        if (!ownRoute || !preferredRoute)
+            return true;
+        auto path = lookup(p.base);
+        if (path.index != winner || path.length != 32)
+            return true;
+    }
+    return false;
 }

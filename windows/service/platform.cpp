@@ -1,7 +1,9 @@
 #include "platform.h"
+#include "network/proxy.h"
 #include <shellapi.h>
 #include "engine.h"
 #include <bcrypt.h>
+#include <ktmw32.h>
 #include <wininet.h>
 #include <shlobj.h>
 
@@ -75,20 +77,44 @@ static DWORD transfer(HANDLE pipe, void *buffer, DWORD size, bool writing) {
     return GetOverlappedResult(pipe, &operation, &count, FALSE) ? count : 0;
 }
 
-Launch startEngine(fs::path path, unsigned short port, string token) {
-    // Prefer our isolated instance. Never hand credentials to an unauthenticated
-    // pipe or silently switch engines if the selected service fails.
+OpenVpn::ServiceInfo OpenVpn::inspectService() {
     auto scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm)
-        return {0, "无法访问 Windows 服务管理器"};
-    auto owned = OpenServiceW(scm, OpenVpn::local.service, SERVICE_QUERY_STATUS);
-    auto error = owned ? ERROR_SUCCESS : GetLastError();
-    if (owned)
-        CloseServiceHandle(owned);
+        return {nullptr, ServiceState::unavailable, GetLastError()};
+    // Only a missing dedicated service permits selecting the system service.
+    // Opening the settings page must not open the management pipe.
+    const Endpoint *selected = &local;
+    auto service = OpenServiceW(scm, selected->service, SERVICE_QUERY_STATUS);
+    if (!service && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
+        selected = &OpenVpn::system;
+        service = OpenServiceW(scm, selected->service, SERVICE_QUERY_STATUS);
+    }
+    auto error = service ? ERROR_SUCCESS : GetLastError();
     CloseServiceHandle(scm);
-    if (error != ERROR_SUCCESS && error != ERROR_SERVICE_DOES_NOT_EXIST)
-        return {0, "无法检查专用服务 " + to_string(error)};
-    const auto &endpoint = error == ERROR_SUCCESS ? OpenVpn::local : OpenVpn::system;
+    if (!service)
+        return {selected,
+                error == ERROR_SERVICE_DOES_NOT_EXIST ? ServiceState::missing : ServiceState::unavailable,
+                error};
+    SERVICE_STATUS_PROCESS state{};
+    DWORD bytes = 0;
+    bool ok = QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE *>(&state),
+                                   sizeof state, &bytes);
+    error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseServiceHandle(service);
+    if (!ok)
+        return {selected, ServiceState::unavailable, error};
+    return {selected, state.dwCurrentState == SERVICE_RUNNING ? ServiceState::running : ServiceState::stopped,
+            0};
+}
+
+Launch startEngine(fs::path path, unsigned short port, string token) {
+    const auto service = OpenVpn::inspectService();
+    if (service.state == OpenVpn::ServiceState::missing)
+        return {0, "未安装 OpenVPN 交互服务，请重新运行安装程序"};
+    if (service.state == OpenVpn::ServiceState::unavailable)
+        return {0, "无法检查 OpenVPN 交互服务，代码 " + to_string(service.error)};
+    const auto &endpoint = *service.endpoint;
+    DWORD error = ERROR_SUCCESS;
     Handle pipe{INVALID_HANDLE_VALUE};
     for (int i = 0; i < 20; ++i) {
         pipe.value = CreateFileW(endpoint.pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -168,16 +194,17 @@ string base64(const string &b) {
     s.resize(n);
     return s;
 }
-string readKey(const wstring &path, const wstring &key, string fallback) {
+static std::optional<string> readValue(HKEY root, const wchar_t *path, const wstring &key,
+                                       DWORD types = RRF_RT_ANY) {
     DWORD size = 0, type = 0;
-    auto get = [&](void *dest) {
-        return RegGetValueW(HKEY_CURRENT_USER, path.c_str(), key.c_str(), RRF_RT_ANY, &type, dest, &size);
-    };
-    if (get(nullptr) || size > 1024 * 1024)
-        return fallback;
+    auto get = [&](void *dest) { return RegGetValueW(root, path, key.c_str(), types, &type, dest, &size); };
+    auto status = get(nullptr);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
+        return {};
+    require(status == ERROR_SUCCESS && size <= 1024 * 1024, "无法读取设置或数据过大");
     string raw(size, 0);
-    if (get(raw.data()))
-        return fallback;
+    require(get(raw.data()) == ERROR_SUCCESS && size <= raw.size(), "读取设置时数据已变化");
+    raw.resize(size);
     if (type == REG_DWORD && size == 4) {
         DWORD n;
         memcpy(&n, raw.data(), 4);
@@ -185,66 +212,108 @@ string readKey(const wstring &path, const wstring &key, string fallback) {
     }
     if (type == REG_BINARY)
         return raw;
-    if (type != REG_SZ && type != REG_MULTI_SZ)
-        return fallback;
-    wstring s((wchar_t *)raw.data(), size / 2);
+    require((type == REG_SZ || type == REG_MULTI_SZ) && size % sizeof(wchar_t) == 0, "设置类型无效");
+    wstring s(size / sizeof(wchar_t), 0);
+    memcpy(s.data(), raw.data(), size);
     while (!s.empty() && !s.back())
         s.pop_back();
     std::replace(s.begin(), s.end(), L'\0', L';');
     return text(s);
 }
-void writeKey(const wstring &path, const wstring &key, const string &v, DWORD type) {
+string readKey(const wstring &path, const wstring &key, string fallback) {
+    return readValue(HKEY_CURRENT_USER, path.c_str(), key).value_or(std::move(fallback));
+}
+SettingsTransaction::SettingsTransaction()
+    : transaction(CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr)) {
+    require(transaction != INVALID_HANDLE_VALUE, "无法开始保存设置");
+}
+SettingsTransaction::Values SettingsTransaction::open(const wstring &path) const {
     HKEY h = nullptr;
+    require(RegCreateKeyTransactedW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0,
+                                    KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &h, nullptr, transaction,
+                                    nullptr) == ERROR_SUCCESS,
+            "无法打开设置");
+    return Values(h);
+}
+void SettingsTransaction::commit() const {
+    require(CommitTransaction(transaction) != FALSE, "保存设置失败，已保留原有设置");
+}
+std::optional<string> SettingsTransaction::Values::read(const wstring &key, DWORD types) const {
+    return readValue(handle, nullptr, key, types);
+}
+void SettingsTransaction::Values::write(const wstring &key, const string &v, DWORD type) const {
     auto s = type == REG_SZ ? wide(v) : wstring();
-    require(
-        !RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &h, nullptr),
-        "无法创建设置");
-    auto err = type == REG_SZ
-                   ? RegSetValueExW(h, key.c_str(), 0, type, (BYTE *)s.c_str(), DWORD((s.size() + 1) * 2))
-                   : RegSetValueExW(h, key.c_str(), 0, type, (BYTE *)v.data(), DWORD(v.size()));
-    RegCloseKey(h);
+    auto err =
+        type == REG_SZ
+            ? RegSetValueExW(handle, key.c_str(), 0, type, (BYTE *)s.c_str(), DWORD((s.size() + 1) * 2))
+            : RegSetValueExW(handle, key.c_str(), 0, type, (BYTE *)v.data(), DWORD(v.size()));
     require(!err, "无法写入设置");
+}
+void SettingsTransaction::Values::erase(const wstring &key) const {
+    auto e = RegDeleteValueW(handle, key.c_str());
+    require(e == ERROR_SUCCESS || e == ERROR_FILE_NOT_FOUND, "无法删除设置");
+}
+void writeKey(const wstring &path, const wstring &key, const string &v, DWORD type) {
+    SettingsTransaction update;
+    update.open(path).write(key, v, type);
+    update.commit();
 }
 void eraseKey(const wstring &path, const wstring &key) {
     auto e = RegDeleteKeyValueW(HKEY_CURRENT_USER, path.c_str(), key.c_str());
     require(e == 0 || e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND, "无法删除设置");
 }
-void applyBypass(Strings desired) {
+static bool proxyEnabled() {
+    // WinINet's per-connection flags cover manual, PAC and auto-detect modes.
+    INTERNET_PER_CONN_OPTIONW option{};
+    INTERNET_PER_CONN_OPTION_LISTW list{};
+    list.dwSize = sizeof list;
+    list.dwOptionCount = 1;
+    list.pOptions = &option;
+    for (DWORD type : {INTERNET_PER_CONN_FLAGS_UI, INTERNET_PER_CONN_FLAGS}) {
+        option.dwOption = type;
+        DWORD size = sizeof list;
+        if (InternetQueryOptionW(nullptr, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &size))
+            return option.Value.dwValue &
+                   (PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT);
+    }
+    throw std::runtime_error("无法读取系统代理模式");
+}
+void SystemProxy::apply(const Strings &rules) {
     const wstring internet = LR"(Software\Microsoft\Windows\CurrentVersion\Internet Settings)",
                   journal = settings + L"\\proxy";
-    const auto old = readKey(internet, L"ProxyOverride", "\x01");
-    auto existing = old == "\x01" ? Strings() : split(old, ';');
-    auto added = readKey(journal, L"added");
-    auto previous = split(added, ';');
-    std::multiset<string> pending(previous.begin(), previous.end());
-    std::erase_if(existing, [&](const string &s) {
-        auto it = pending.find(s);
-        if (it == pending.end())
-            return false;
-        pending.erase(it);
-        return true;
-    });
-    std::set<string> present;
-    for (auto &s : existing)
-        present.insert(lower(s));
-    Strings owned;
-    for (auto &v : desired)
-        if (!v.empty() && present.insert(lower(v)).second) {
-            existing.push_back(v);
-            owned.push_back(v);
+    bool enabled = !rules.empty() && proxyEnabled();
+    if (enabled || !readKey(journal, L"added").empty()) {
+        SettingsTransaction update;
+        auto system = update.open(internet);
+        auto record = update.open(journal);
+        ProxyOverrides before{system.read(L"ProxyOverride"), record.read(L"added").value_or(""),
+                              record.read(L"existed") == "true"};
+        auto after = before.reconcile(rules, enabled);
+        if (before != after) {
+            // Keep the value and its ownership journal in the same commit.
+            // A failed update must not record unrelated user entries as ours.
+            if (after.value != before.value) {
+                if (after.value) {
+                    require(wide(*after.value).size() < 512 * 1024, "代理例外过多，已保留原有设置");
+                    system.write(L"ProxyOverride", *after.value);
+                } else
+                    system.erase(L"ProxyOverride");
+            }
+            if (after.added.empty()) {
+                record.erase(L"added");
+                record.erase(L"existed");
+            } else {
+                record.write(L"added", after.added);
+                record.write(L"existed", after.existed ? "true" : "false");
+            }
+            update.commit();
+            refreshPending |= after.value != before.value;
         }
-    if (added.empty() && owned.empty())
-        return;
-    auto merged = join(existing, ';');
-    // The cleanup journal and WinINet value must both be readable by readKey.
-    require(wide(merged).size() < 512 * 1024, "代理例外过多，已保留原有设置");
-    if (added.empty())
-        writeKey(journal, L"existed", old == "\x01" ? "false" : "true");
-    writeKey(journal, L"added", join(owned, ';'));
-    if (existing.empty() && readKey(journal, L"existed") == "false")
-        eraseKey(internet, L"ProxyOverride");
-    else
-        writeKey(internet, L"ProxyOverride", merged);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
-    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+    }
+    if (refreshPending) {
+        require(InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0) &&
+                    InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0),
+                "系统代理设置待刷新");
+        refreshPending = false;
+    }
 }

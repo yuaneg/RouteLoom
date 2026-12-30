@@ -1,39 +1,36 @@
+#include "network/manager.h"
+#include "network/forward/fake.h"
 #include "network/forward/multi.h"
 namespace {
-void testPartition() {
-    Prefix broad{ipv4("10.77.0.0"), 16}, child{ipv4("10.77.21.0"), 24},
-        narrow{ipv4("10.77.21.128"), 25}, lan{ipv4("10.77.21.192"), 26};
-    RouteManager manager;
-    // Connect in reverse order, including a lexical ID tie-break trap.
-    manager.publish("a", {4, {child}});
-    manager.publish("b", {3, {narrow}});
-    manager.publish("z", {2, {child}});
-    manager.publish("c", {1, {broad}});
-    vector<RoutePlan> plans;
-    for (auto id : {"c", "z", "b", "a"})
-        plans.push_back(manager.plan(id, {lan}));
-    for (Ip ip = broad.base; ip < broad.base + 65536; ++ip) {
-        int expected = lan.contains(ip) ? -1 : narrow.contains(ip) ? 2 : child.contains(ip) ? 1 : 0;
-        int effective = -1, installed = -1, length = 0;
-        for (int i = 0; i < 4; ++i) {
-            for (auto r : plans[i].effective)
-                if (r.contains(ip)) {
-                    require(effective == -1, "duplicate ownership");
-                    effective = i;
-                }
-            for (auto r : plans[i].install)
-                if (r.contains(ip) && r.length >= length) {
-                    require(r.length != length, "ambiguous route metric");
-                    length = r.length;
-                    installed = i;
-                }
-        }
-        require(effective == expected && installed == expected, "every IPv4 address has the intended owner");
-    }
-    manager.release("z");
-    require(!manager.plan("a", {lan}).effective.empty(), "failover to saved backup");
-    manager.publish("z", {2, {child}});
-    require(manager.plan("a", {lan}).effective.empty(), "restored saved priority after reconnect");
+void testPreferences() {
+    DnsPreferences prefs;
+    const string host = "service.example";
+    Decision learned;
+    learned.learn = true;
+    learned.source = "native";
+    learned.answer.packet.ttl = 20;
+    prefs.update(host, {}, learned, 100);
+    Decision comparison;
+    prefs.update(host, "native", comparison, 10000);
+    require(prefs.get(host, 20099) == "native" && prefs.get(host, 20100).empty(),
+            "parallel comparison neither discards the previous source nor extends its TTL");
+    learned.answer.packet.ttl = 600;
+    prefs.update(host, {}, learned, 21000);
+    require(prefs.get(host, 320999) == "native" && prefs.get(host, 321000).empty(),
+            "a resolver preference expires after at most five minutes");
+    learned.answer.packet.ttl = 0;
+    prefs.update(host, {}, learned, 322000);
+    require(prefs.get(host, 322000).empty(), "do not retain a zero TTL");
+    learned.answer.packet.ttl = 30;
+    for (int i = 0; i < 1025; ++i)
+        prefs.update(to_string(i), {}, learned, 323000);
+    require(prefs.get("0", 323001).empty() && prefs.get("1", 323001) == "native",
+            "the preference map holds at most 1024 names");
+    comparison.forget = true;
+    prefs.update("1", "previous", comparison, 323002);
+    require(prefs.get("1", 323002) == "native", "an old lookup cannot discard a new preference");
+    prefs.update("1", "native", comparison, 323003);
+    require(prefs.get("1", 323003).empty(), "forget a failed preferred resolver");
 }
 
 void testExclusions() {
@@ -66,14 +63,14 @@ void testExclusions() {
     require(verifiedExclusions({{{ipv4("8.8.8.0"), 24}, 7}}, table, {host}, {}, 12) ==
                 vector<Prefix>{host}, "public host inside a confirmed custom pool");
     int queries = 0;
-    auto detected = confirmPool([&](string name) -> Ip {
+    auto detected = confirmPool("fixture", [&](string name) -> Ip {
         if (name.ends_with(".invalid") || name == "www.wikipedia.org" || name == "www.github.com")
             return pool.base + ++queries;
         return ipv4("8.8.8.8");
     });
     require(detected == pool, "confirm via alternate domains when domestic names bypass proxy");
     queries = 0;
-    auto mixed = confirmPool([&](string name) -> Ip {
+    auto mixed = confirmPool("fixture", [&](string name) -> Ip {
         if (name.ends_with(".invalid") || name == "www.baidu.com" || name == "www.github.com")
             return pool.base + ++queries;
         return 0;
@@ -83,7 +80,10 @@ void testExclusions() {
 } // namespace
 
 void testMulti() {
-    testPartition();
+    testPreferences();
+    require(resolverTimeout(1, true) == 1400 && resolverTimeout(2, true) == 700 &&
+                resolverTimeout(3, true) == 466 && resolverTimeout(3, false) == 1400,
+            "share the comparison budget while preserving the full timeout for scoped DNS");
     testExclusions();
     PassiveProbe hint;
     require(!hint.observe(ipv4("10.40.0.1"), {}, 1000) && hint.observe(ipv4("10.40.0.2"), {}, 2000),
@@ -91,9 +91,10 @@ void testMulti() {
     require(!hint.observe(ipv4("198.18.0.3"), {}, 3000) && hint.observe(ipv4("198.18.0.3"), {}, 32000),
             "passive cooldown");
     int sample = 0;
-    auto pool = confirmPool([&](string) { return ipv4("198.18.1.1") + sample++; });
+    auto pool = confirmPool("fixture", [&](string) { return ipv4("198.18.1.1") + sample++; });
     require(pool.length == 15 && sample == 5, "benchmark pool");
-    require(!confirmPool([](string) { return ipv4("10.0.0.4"); }).length, "fixed reply is not a pool");
+    require(!confirmPool("fixture", [](string) { return ipv4("10.0.0.4"); }).length,
+            "fixed reply is not a pool");
     auto broad = *parseRoute("route 10.0.0.0 255.0.0.0"), child = *parseRoute("route 10.20.0.0 255.255.0.0");
     require(routeFilter("route 10.0.0.0 255.0.0.0") == "pull-filter ignore \"route 10.0.0.0 255.0.0.0\"\n" &&
                 routeFilter("route 10.0.0.0 255.0.0.0 net_gateway").empty() &&
@@ -132,7 +133,7 @@ void testMulti() {
         return Answer{"ok", p};
     };
     std::atomic<int> calls = 0;
-    auto ask = [&](auto &line, uint64_t until) {
+    auto ask = [&](auto &line) {
         ++calls;
         return reply(line.id == "a" ? "10.20.1.1" : line.id == "z" ? "10.1.1.1" : "8.8.8.8");
     };
@@ -141,35 +142,53 @@ void testMulti() {
     calls = 0;
     result = chooseAnswer(lines, {local, first, second}, "a", false, 1, ask);
     require(result.reused && calls == 1, "private DNS preference");
-    auto changed = [&](auto &l, uint64_t until) { return l.id == "a" ? reply("8.8.8.8") : ask(l, until); };
+    auto changed = [&](auto &l) { return l.id == "a" ? reply("8.8.8.8") : ask(l); };
     result = chooseAnswer(lines, {local, first, second}, "a", false, 1, changed);
-    require(!result.reused && result.source == "z", "preference relearning");
-    result = chooseAnswer(lines, {first}, "", true, 1, [](auto &, auto) { return Answer{}; });
-    require(result.answer.raw.empty(), "restricted lookup failed closed");
+    require(!result.reused && result.forget && result.source == "z", "preference relearning");
+    result = chooseAnswer(lines, {first}, "", true, 1, [](auto &) { return Answer{}; });
+    require(result.answer.raw.empty() && !result.externalReply.has_value(),
+            "restricted lookup cannot affect external resolver health");
+    Packet many;
+    for (Ip ip = ipv4("10.20.1.25"); ip > ipv4("10.20.1.0"); --ip) {
+        many.ips.push_back(ip);
+        many.ips.push_back(ip);
+    }
+    auto requests = routeTargets(lines, many, {ipv4("10.20.1.0"), 30});
+    require(requests.size() == 16 && requests.front().first == ipv4("10.20.1.4") &&
+                requests.back().first == ipv4("10.20.1.19") && requests.back().second == "a",
+            "deduplicate and skip synthetic addresses before limiting repairs to 16 per response");
     local.egress = true;
     local.tunnel = true;
     local.synthetic = broad;
-    result =
-        chooseAnswer(lines, {local, second}, "", false, 1, [&](auto &, auto) { return reply("10.20.1.1"); });
+    result = chooseAnswer(lines, {local, second}, "", false, 1, [&](auto &) { return reply("10.20.1.1"); });
     require(result.source == "a", "synthetic pool isolation");
     result = chooseAnswer(lines, {local, first}, "", false, 1,
-                          [&](auto &l, auto) { return l.egress ? Answer{} : reply("8.8.8.8"); });
-    require(result.failedExit && result.answer.raw.empty(), "proxy outage");
+                          [&](auto &l) { return l.egress ? Answer{} : reply("8.8.8.8"); });
+    require(result.failedExit && result.answer.raw.empty() && result.externalReply == false, "proxy outage");
+    ResolverHealth health;
+    health.record(result.externalReply);
+    health.record(result.externalReply);
+    health.record({});
+    require(!health.degraded(), "two incomplete lookups do not disable external DNS");
+    health.record(result.externalReply);
+    require(health.degraded(), "three external DNS failures");
     DnsLine native;
     native.id = "native";
     calls = 0;
-    auto fail = [&](auto &l, auto) {
+    auto fail = [&](auto &l) {
         ++calls;
         return l.egress ? Answer{} : reply("1.1.1.1");
     };
     result = chooseAnswer(lines, {local, native}, "", false, 1, fail);
+    health.record(result.externalReply);
+    require(!health.degraded(), "a working physical fallback restores external DNS");
     require(calls == 2 && result.source == "native" && result.failedExit && !result.learn,
             "reuse the parallel native answer without learning a proxy outage");
     calls = 0;
     result = chooseAnswer(lines, {local, native}, "native", false, 1, ask);
     require(calls == 2 && result.source == "system", "compare both paths again after proxy recovery");
     calls = 0;
-    result = chooseAnswer(lines, {local, native}, "", false, 1, [&](auto &line, auto) {
+    result = chooseAnswer(lines, {local, native}, "", false, 1, [&](auto &line) {
         ++calls;
         return line.egress ? Answer{"NXDOMAIN", {}} : reply("1.1.1.1");
     });
@@ -178,7 +197,7 @@ void testMulti() {
     split.tunnel = true;
     split.id = "split";
     calls = 0;
-    result = chooseAnswer(lines, {local, split, native, first}, "", false, 1, [&](auto &line, auto) {
+    result = chooseAnswer(lines, {local, split, native, first}, "", false, 1, [&](auto &line) {
         ++calls;
         return reply(line.id == native.id ? "10.20.1.1" : "10.1.1.1");
     });
@@ -216,36 +235,40 @@ void testMulti() {
     auto paths = [](Ip ip) -> ExitPath {
         return ip == ipv4("8.8.8.8") ? ExitPath{4, 0} : ExitPath{9, 24};
     };
-    auto peers = [&](auto &l, auto) {
+    auto peers = [&](auto &l) {
         ++calls;
         return reply(l.index == 4 ? "8.8.8.8" : "1.1.1.1");
     };
     result = chooseAnswer({}, {native, tunnel}, "native", false, 1, peers, paths);
-    require(result.source == "tun9" && !result.reused, "route specificity across non-VPN interfaces");
+    require(result.source == "tun9" && !result.reused && !result.forget,
+            "route specificity across non-VPN interfaces");
     calls = 0;
     result = chooseAnswer(lines, {native, first}, "native", false, 1, ask, paths);
     require(result.reused && calls == 1, "reuse native answer while exit still matches");
-    result = chooseAnswer(lines, {native, first}, "", false, 1, [&](auto &l, auto) {
-        return l.id == "z" ? Answer{} : reply("8.8.8.8");
-    }, paths);
+    result = chooseAnswer(
+        lines, {native, first}, "", false, 1,
+        [&](auto &l) { return l.id == "z" ? Answer{} : reply("8.8.8.8"); }, paths);
     require(!result.learn && result.source == "native", "incomplete comparison cannot pin public answer");
-    result = chooseAnswer(lines, {native, first}, "", false, 1, [&](auto &l, auto) {
-        return l.id == "z" ? reply("10.1.2.3") : Answer{};
-    }, paths);
+    result = chooseAnswer(
+        lines, {native, first}, "", false, 1,
+        [&](auto &l) { return l.id == "z" ? reply("10.1.2.3") : Answer{}; }, paths);
     require(result.learn && result.source == "z", "routed answers can be learned during outage");
-    result = chooseAnswer(lines, {first}, "", false, 1, [&](auto &, auto) {
-        auto a = reply("10.1.2.3");
-        a.packet.ttl = 0;
-        return a;
-    }, paths);
+    result = chooseAnswer(
+        lines, {first}, "", false, 1,
+        [&](auto &) {
+            auto a = reply("10.1.2.3");
+            a.packet.ttl = 0;
+            return a;
+        },
+        paths);
     require(!result.learn, "zero TTL never learned");
-    result = chooseAnswer(lines, {native, first}, "", false, 28, [&](auto &l, auto) {
-        return l.id == "native" ? Answer{"NXDOMAIN", {}} : reply("10.1.2.3");
-    }, paths);
+    result = chooseAnswer(
+        lines, {native, first}, "", false, 28,
+        [&](auto &l) { return l.id == "native" ? Answer{"NXDOMAIN", {}} : reply("10.1.2.3"); }, paths);
     require(result.source == "z", "non-A fallback after native negative answer");
     auto rival = first;
     rival.id = "a";
     rival.order = 2;
     require(routeOwner({{"a", rival}, {"z", first}}, ipv4("10.1.1.1")).second == "z",
-            "DNS route tie follows registration, not lexical order");
+            "DNS route tie follows saved priority");
 }

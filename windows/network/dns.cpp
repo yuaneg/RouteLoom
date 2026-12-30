@@ -1,6 +1,6 @@
 #include "dns.h"
-#include "service/profile.h"
 #include "forward/multi.h"
+#include <bcrypt.h>
 
 // Limit pointer jumps and expanded names independently of packet size. Only
 // addresses on the question's CNAME chain may trigger a route refinement.
@@ -51,7 +51,7 @@ string frame(const string &b) { return string{char(b.size() >> 8), char(b.size()
 int remaining(uint64_t deadline) {
     auto now = GetTickCount64();
     require(deadline > now, "DNS deadline");
-    return int(std::min<uint64_t>(850, deadline - now));
+    return int(std::min(dnsLimitMs, deadline - now));
 }
 string receive(SOCKET s, int n, uint64_t deadline) {
     string b(n, 0);
@@ -65,7 +65,7 @@ string receive(SOCKET s, int n, uint64_t deadline) {
     }
     return b;
 }
-string readFrame(SOCKET s, uint64_t deadline = GetTickCount64() + 1500) {
+string readFrame(SOCKET s, uint64_t deadline = GetTickCount64() + dnsLimitMs) {
     auto len = receive(s, 2, deadline);
     return len.size() == 2 ? receive(s, Reader{len}.word(), deadline) : "";
 }
@@ -78,46 +78,61 @@ string failure(string q) {
     std::fill(q.begin() + 6, q.begin() + 12, 0);
     return q;
 }
-Answer exchangeDns(const DnsLine &line, const string &q, bool stream,
-                   uint64_t deadline = GetTickCount64() + 1100) {
-    for (auto ip : line.servers)
-        try {
-            bool tcp = stream;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                Socket s(socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0));
-                s.timeout(remaining(deadline));
-                auto source = endpoint(line.local, 0);
-                auto index = htonl(line.index);
-                if ((index && setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (char *)&index, sizeof index)) ||
-                    bind(s, (sockaddr *)&source, sizeof source) ||
-                    !dial(s, endpoint(ip, line.port), remaining(deadline)))
-                    break;
-                if (!sendAll(s, tcp ? frame(q) : q))
-                    break;
-                string raw;
-                if (tcp)
-                    raw = readFrame(s, deadline);
-                else {
-                    raw.resize(65535);
-                    if (!ready(s, remaining(deadline)))
-                        break;
-                    int n = recv(s, raw.data(), int(raw.size()), 0);
-                    if (n <= 0)
-                        break;
-                    raw.resize(n);
-                }
-                auto packet = inspect(raw, q);
-                // NXDOMAIN is authoritative. SERVFAIL and REFUSED are not.
-                if ((raw.at(3) & 15) != 0 && (raw.at(3) & 15) != 3)
-                    break;
-                if (!tcp && packet.truncated) {
-                    tcp = true;
-                    continue;
-                }
-                return {std::move(raw), packet};
-            }
-        } catch (const std::exception &) {
+Answer dnsAttempt(const DnsLine &line, Ip ip, const string &q, bool stream, uint64_t deadline,
+                  bool compare) try {
+    string request = q;
+    // Use a fresh upstream ID for each attempt. Only the original
+    // client's ID may be returned to the relay or a waiting client.
+    require(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(request.data()), 2,
+                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0,
+            "无法生成 DNS 查询编号");
+    Socket s(socket(AF_INET, stream ? SOCK_STREAM : SOCK_DGRAM, 0));
+    s.timeout(remaining(deadline));
+    auto source = endpoint(line.local, 0);
+    auto index = htonl(line.index);
+    if ((index && setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (char *)&index, sizeof index)) ||
+        bind(s, (sockaddr *)&source, sizeof source) || !dial(s, endpoint(ip, line.port), remaining(deadline)))
+        return {};
+    if (!sendAll(s, stream ? frame(request) : request))
+        return {};
+    string raw;
+    if (stream)
+        raw = readFrame(s, deadline);
+    else {
+        raw.resize(65535);
+        if (!ready(s, remaining(deadline)))
+            return {};
+        int n = recv(s, raw.data(), int(raw.size()), 0);
+        if (n <= 0)
+            return {};
+        raw.resize(n);
+    }
+    auto packet = inspect(raw, request);
+    auto rcode = raw.at(3) & 15;
+    if (rcode == 2 || (compare && rcode != 0 && rcode != 3))
+        return {};
+    raw.replace(0, 2, q, 0, 2);
+    return {std::move(raw), std::move(packet)};
+} catch (const std::exception &) {
+    return {};
+}
+Answer exchangeDns(const DnsLine &line, const string &q, bool stream, uint64_t timeout, bool compare) {
+    if (q.size() < 12)
+        return {};
+    for (auto ip : line.servers) {
+        auto deadline = GetTickCount64() + timeout;
+        auto answer = dnsAttempt(line, ip, q, stream, deadline, compare);
+        if (answer.raw.empty())
+            continue;
+        if (!stream && answer.packet.truncated) {
+            // Windows also retries via TCP. A failed retry must not discard a
+            // valid truncated reply or change that server's time budget.
+            auto full = dnsAttempt(line, ip, q, true, deadline, compare);
+            if (!full.raw.empty())
+                return full;
         }
+        return answer;
+    }
     return {};
 }
 } // namespace
@@ -202,18 +217,6 @@ string PendingDns::lookup(uint64_t revision, const Packet &q, bool stream, const
     promise.set_value(answer);
     return answer;
 }
-static string selectOwner(const std::map<string, DnsLine> &lines, const string &name) {
-    string owner;
-    int longest = 0;
-    for (auto &[id, line] : lines) {
-        int n = line.scope(name);
-        if (n > longest || (n > 0 && n == longest && line.order < lines.at(owner).order)) {
-            longest = n;
-            owner = id;
-        }
-    }
-    return owner;
-}
 string DnsRelay::owner(const string &host) {
     std::lock_guard g(lock);
     return selectOwner(lines, lower(host));
@@ -239,8 +242,11 @@ string DnsRelay::resolve(const string &q, bool stream) {
     string ownerId, preferred;
     {
         std::lock_guard g(lock);
+        if (lines.empty())
+            return failure(q);
         rev = revision;
         snapshot = lines;
+        snapshot.insert(nativeRoutes.begin(), nativeRoutes.end());
         ownerId = selectOwner(lines, query.name);
         if (!ownerId.empty()) {
             auto &line = lines.at(ownerId);
@@ -251,52 +257,53 @@ string DnsRelay::resolve(const string &q, bool stream) {
             for (auto &[id, line] : lines)
                 if (line.full && line.local && !line.servers.empty() && choices.size() < 20)
                     choices.push_back(line);
-            auto it = preferences.find(query.name);
-            if (it != preferences.end() && it->second.second > GetTickCount64())
-                preferred = it->second.first;
+            preferred = preferences.get(query.name, GetTickCount64());
         }
     }
     auto decision = chooseAnswer(
         snapshot, choices, preferred, !ownerId.empty(), query.kind,
-        [&](const DnsLine &source, uint64_t deadline) -> Answer {
+        [&](const DnsLine &source) -> Answer {
+            const bool compare = ownerId.empty();
+            auto timeout = resolverTimeout(source.servers.size(), compare);
             if (!source.egress)
-                return exchangeDns(source, q, stream, deadline);
-            auto bytes = pending.lookup(rev, query, stream, q, deadline,
-                                        [&] { return exchangeDns(source, q, stream, deadline).raw; });
+                return exchangeDns(source, q, stream, timeout, compare);
+            auto bytes = pending.lookup(rev, query, stream, q, GetTickCount64() + dnsLimitMs,
+                                        [&] { return exchangeDns(source, q, stream, timeout, compare).raw; });
             if (bytes.empty())
                 return {};
             auto packet = inspect(bytes, q);
             return {std::move(bytes), std::move(packet)};
-        });
+        },
+        bestPath);
     auto &winner = decision.answer;
     auto &provider = decision.source;
     std::lock_guard g(lock);
     if (rev != revision)
         return failure(q);
-    if (query.kind == 1 && !decision.reused)
-        preferences.erase(query.name);
+    // One result per question, irrespective of how many external sources
+    // were compared. Keep the loopback listener alive for private suffixes.
+    bool wasDegraded = external.degraded();
+    external.record(decision.externalReply);
+    if (!wasDegraded && external.degraded())
+        events.notify();
+    if (query.kind == 1 && ownerId.empty())
+        preferences.update(query.name, preferred, decision, GetTickCount64());
     if (winner.raw.empty())
         return failure(q);
     if (query.kind == 1) {
         auto now = GetTickCount64();
-        if (decision.learn && ownerId.empty()) {
-            if (preferences.size() >= 1024)
-                std::erase_if(preferences, [&](auto &e) { return e.second.second <= now; });
-            if (preferences.size() >= 1024)
-                preferences.erase(preferences.begin());
-            preferences[query.name] = {provider, now + std::min(300u, winner.packet.ttl) * 1000};
-        }
         for (auto [index, ip] : decision.samples)
             for (auto &source : base)
                 if (source.index == index && hints[index].observe(ip, source.synthetic, now))
                     probeDue = 0;
-        for (auto ip : winner.packet.ips) {
-            if (std::any_of(base.begin(), base.end(),
-                            [&](auto &b) { return b.id == provider && b.synthetic.contains(ip); }))
-                continue;
-            auto [length, via] = routeOwner(snapshot, ip);
-            if (length && targets[via].size() < 128)
-                targets[via].insert(ip);
+        Prefix skip{};
+        for (auto &b : base)
+            if (b.id == provider)
+                skip = b.synthetic;
+        for (auto &[ip, via] : routeTargets(snapshot, winner.packet, skip)) {
+            auto &batch = targets[via];
+            if (batch.size() < 128 && batch.insert(ip).second && batch.size() == 1)
+                manager.changed();
         }
     }
     if (!stream && winner.raw.size() > 512) {
@@ -354,13 +361,14 @@ static Prefix detectPool(const DnsLine &line, std::stop_token stop) {
             q += label;
         }
         q.append("\0\0\1\0\1", 5);
-        auto answer = exchangeDns(line, q, false, GetTickCount64() + 400);
+        auto answer = exchangeDns(line, q, false, 400, true);
         return answer.packet.ips.size() == 1 ? answer.packet.ips[0] : 0;
     };
-    return confirmPool(query);
+    return confirmPool(randomId(), query);
 }
 void DnsRelay::refresh(std::stop_token stop) {
     while (!stop.stop_requested()) {
+        auto observed = events.revision();
         try {
             auto sources = discover();
             bool probe = false;
@@ -368,10 +376,13 @@ void DnsRelay::refresh(std::stop_token stop) {
                 std::lock_guard g(lock);
                 if (!std::equal(base.begin(), base.end(), sources.begin(), sources.end(),
                                 [](auto &a, auto &b) {
-                                    return a.id == b.id && a.local == b.local && a.servers == b.servers &&
+                                    return a.id == b.id && a.index == b.index && a.port == b.port &&
+                                           a.local == b.local && a.servers == b.servers &&
                                            a.egress == b.egress && a.tunnel == b.tunnel;
                                 })) {
                     base = sources;
+                    external = {};
+                    manager.changed();
                     preferences.clear();
                     hints.clear();
                     probeDue = 0;
@@ -404,9 +415,16 @@ void DnsRelay::refresh(std::stop_token stop) {
                         source.servers.resize(1);
                         auto pool = detectPool(source, stop);
                         std::lock_guard g(lock);
+                        if (events.revision() != observed) {
+                            // A result from the previous adapter cannot
+                            // authorize excluding a subnet on the new one.
+                            probeDue = 0;
+                            break;
+                        }
                         for (auto &b : base)
                             if (b.id == source.id && !(b.synthetic == pool)) {
                                 b.synthetic = pool;
+                                manager.changed();
                                 preferences.clear();
                                 ++revision;
                             }
@@ -414,8 +432,11 @@ void DnsRelay::refresh(std::stop_token stop) {
             }
         } catch (std::exception const &) { /* Retry discovery after the network settles. */
         }
-        for (int i = 0; i < 50 && !stop.stop_requested(); i++)
+        for (int i = 0; i < 50 && !stop.stop_requested(); i++) {
             Sleep(100);
+            if (i >= 4 && observed != events.revision())
+                break;
+        }
     }
 }
 unsigned short DnsRelay::port() const {
@@ -428,6 +449,7 @@ bool DnsRelay::join(DnsLine line, unsigned short requested) {
     std::lock_guard g(lock);
     if (workers.empty()) {
         base = discover();
+        external = {};
         probeDue = 0;
         hints.clear();
         if (base.empty())
@@ -462,6 +484,7 @@ bool DnsRelay::join(DnsLine line, unsigned short requested) {
             workers.emplace_back([this, i](std::stop_token t) { serve(t, i < 2); });
         workers.emplace_back([this](std::stop_token t) { refresh(t); });
     }
+    nativeRoutes.erase(line.id);
     lines[line.id] = line;
     preferences.clear();
     ++revision;
@@ -469,7 +492,20 @@ bool DnsRelay::join(DnsLine line, unsigned short requested) {
 }
 void DnsRelay::update(DnsLine line) {
     std::lock_guard g(lock);
+    nativeRoutes.erase(line.id);
     lines[line.id] = line;
+    preferences.clear();
+    ++revision;
+}
+// A line using native DNS can still own a business route. Include only
+// its effective prefixes in scoring, never use it as a relay upstream.
+void DnsRelay::publishRoutes(const DnsLine &line) {
+    std::lock_guard g(lock);
+    DnsLine routes;
+    routes.id = line.id;
+    routes.order = line.order;
+    routes.routes = line.routes;
+    nativeRoutes[line.id] = std::move(routes);
     preferences.clear();
     ++revision;
 }
@@ -477,12 +513,13 @@ void DnsRelay::leave(const string &id) {
     std::lock_guard lifetime(lifecycle);
     {
         std::lock_guard g(lock);
-        if (!lines.erase(id))
+        bool native = nativeRoutes.erase(id) != 0;
+        if (!lines.erase(id) && !native)
             return;
         targets.erase(id);
         preferences.clear();
         ++revision;
-        if (!lines.empty())
+        if (native || !lines.empty())
             return;
     }
     shutdownRelay();

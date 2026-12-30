@@ -98,13 +98,15 @@ static bool createAdapter(bool tap, bool forRetry) {
 bool addAdapter(bool tap) { return createAdapter(tap, false); }
 
 // Called at most once per manual connection attempt.
-bool provisionAdapter(bool tap) {
+bool provisionAdapter(bool tap, std::stop_token stop) {
     static std::mutex gate;
     std::lock_guard g(gate);
+    if (stop.stop_requested())
+        return false;
     const wchar_t *msg =
         tap ? L"TAP 虚拟网卡不足，是否添加一块并重试连接？" : L"DCO 虚拟网卡不足，是否添加一块并重试连接？";
     if (MessageBoxW(nullptr, msg, L"RouteLoom",
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES)
         return false;
-    return createAdapter(tap, true);
+    return !stop.stop_requested() && createAdapter(tap, true);
 }

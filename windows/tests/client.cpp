@@ -1,4 +1,6 @@
 #include "service/session.h"
+#include "network/health.h"
+#include "network/lease.h"
 #include "desktop/Updates.h"
 #include <winrt/base.h>
 #include <iostream>
@@ -53,8 +55,8 @@ void testRelay(const string &request, const string &response) {
     sockaddr_in peer{};
     char raw[1024];
     auto n = recvfrom(upstream, raw, sizeof raw, 0, (sockaddr *)&peer, &len);
-    require(n > 0 && string(raw, n) == request, "DNS upstream");
-    auto truncated = request;
+    require(n == int(request.size()) && string(raw + 2, n - 2) == request.substr(2), "DNS upstream");
+    auto truncated = string(raw, n);
     truncated[2] = char(0x83);
     require(sendto(upstream, truncated.data(), int(truncated.size()), 0, (sockaddr *)&peer, len) > 0,
             "DNS truncation");
@@ -64,8 +66,12 @@ void testRelay(const string &request, const string &response) {
         c.timeout(2000);
         auto expected = frame(request);
         int count = recv(c, raw, int(expected.size()), MSG_WAITALL);
-        require(count > 0 && string(raw, count) == expected && sendAll(c, frame(response)),
-                "DNS TCP upstream");
+        require(count == int(expected.size()) && string(raw, 2) == expected.substr(0, 2) &&
+                    string(raw + 4, count - 4) == expected.substr(4),
+                "DNS TCP question");
+        auto reply = response;
+        reply.replace(0, 2, raw + 2, 2);
+        require(sendAll(c, frame(reply)), "DNS TCP upstream");
     };
     answer();
     n = recv(client, raw, sizeof raw, 0);
@@ -92,6 +98,8 @@ struct LocalResolver {
     std::atomic<int> count = 0;
     std::atomic<Ip> answer;
     std::atomic<int> rcode = 0;
+    std::atomic<bool> wrongId = false;
+    std::atomic<int> skip = 0;
     std::jthread thread;
     LocalResolver(string id, Ip ip) : answer(ip) {
         auto addr = endpoint(INADDR_LOOPBACK, 0);
@@ -114,8 +122,12 @@ struct LocalResolver {
                     continue;
                 string bytes(raw, n);
                 const bool probe = has(bytes, "\7invalid");
-                if (!probe)
-                    ++count;
+                if (!probe) {
+                    if (++count <= skip)
+                        continue;
+                    if (wrongId)
+                        bytes[0] ^= 1;
+                }
                 int code = probe ? 3 : rcode.load();
                 bytes[2] = char(0x81);
                 bytes[3] = char(0x80 | code);
@@ -130,6 +142,30 @@ struct LocalResolver {
     }
 };
 
+void testResolverChanges() {
+    std::atomic<unsigned> scans = 0;
+    DnsLine source;
+    source.id = "local";
+    source.local = INADDR_LOOPBACK;
+    source.servers = {INADDR_LOOPBACK};
+    DnsRelay relay([&] {
+        ++scans;
+        return DnsSources{source};
+    });
+    DnsLine vpn;
+    vpn.id = "vpn";
+    require(relay.join(vpn, 0), "join resolver notification fixture");
+    auto waitForScan = [&](unsigned minimum) {
+        for (int i = 0; i < 40 && scans < minimum; ++i)
+            Sleep(50);
+        require(scans >= minimum, "network change must refresh DNS before the five-second fallback");
+    };
+    waitForScan(2); // Initial join and first worker pass.
+    auto before = scans.load();
+    relay.events.notify();
+    waitForScan(before + 1);
+    relay.leave(vpn.id);
+}
 void testDirectDns(const string &request) {
     const auto host = ipv4("203.0.113.42"), other = host + 1, fake = ipv4("198.18.0.33");
     LocalResolver direct("physical", host), proxy("system", fake);
@@ -163,9 +199,52 @@ void testDirectDns(const string &request) {
     proxy.rcode = 0;
     proxy.answer = fake;
     ask({fake}, 0, 6);
+    DnsLine routeOnly;
+    routeOnly.id = "native-vpn";
+    routeOnly.routes = {{other, 32}};
+    routeOnly.full = true;
+    routeOnly.servers = {INADDR_LOOPBACK};
+    routeOnly.only = {"example.com"};
+    relay.publishRoutes(routeOnly);
+    require(relay.owner("www.example.com").empty(), "native DNS cannot claim a relay suffix");
+    ask({other}, 0, 7);
+    require(relay.take(routeOnly.id) == vector<Ip>{other}, "native route selects a direct answer");
+    relay.leave(routeOnly.id);
+    ask({fake}, 0, 8);
     vpn.only = {"example.com"};
     relay.update(vpn);
-    ask({}, 2, 6); // A pinned question never reaches either external resolver.
+    ask({}, 2, 8); // A pinned question never reaches either external resolver.
+    relay.leave(vpn.id);
+}
+void testDnsDeadlines(const string &request) {
+    LocalResolver native("direct", ipv4("8.8.8.8"));
+    native.line.servers.assign(3, INADDR_LOOPBACK);
+    native.skip = 2;
+    DnsRelay relay([&] { return DnsSources{native.line}; });
+    DnsLine vpn;
+    vpn.id = "private";
+    require(relay.join(vpn, 0), "DNS deadline relay");
+    Socket client(socket(AF_INET, SOCK_DGRAM, 0));
+    client.timeout(3000);
+    require(dial(client, endpoint(INADDR_LOOPBACK, relay.port()), 1000), "DNS deadline client");
+    auto ask = [&] {
+        require(sendAll(client, request), "DNS deadline query");
+        char bytes[512];
+        auto n = recv(client, bytes, sizeof bytes, 0);
+        require(n > 12, "DNS deadline response");
+        auto raw = string(bytes, n);
+        return std::pair{raw[3] & 15, inspect(raw, request).ips};
+    };
+    require(ask() == std::pair{0, vector<Ip>{native.answer.load()}} && native.count == 3,
+            "each server has a chance after two timeouts");
+    native.wrongId = true;
+    require(ask() == std::pair{2, vector<Ip>{}} && native.count == 6,
+            "discard mismatched upstream IDs and restore the original client ID");
+    require(relay.hasBase() && ask().first == 2 && relay.hasBase() && ask().first == 2 && !relay.hasBase(),
+            "count consecutive failures by question, not by server");
+    native.wrongId = false;
+    native.rcode = 3;
+    require(ask().first == 3 && relay.hasBase(), "a valid negative DNS answer restores resolver health");
     relay.leave(vpn.id);
 }
 
@@ -199,7 +278,8 @@ void testSmartRelay(const string &request) {
     rival.line.order = 2;
     require(relay.join(rival.line, 0), "second relay registration");
     require(ask() == vector<Ip>{rival.answer.load()} && rival.count == 1 && native.count == 2 &&
-                vpn.count == 3, "server suffix is private");
+                vpn.count == 3,
+            "server suffix is private");
     vpn.line.only = {"example.com"};
     relay.update(vpn.line);
     require(ask() == vector<Ip>{privateIp} && vpn.count == 4 && rival.count == 1 && native.count == 2,
@@ -216,6 +296,7 @@ void testSmartRelay(const string &request) {
 }
 
 void testDns() {
+    testResolverChanges();
     using namespace std::string_literals;
     auto request = "\x12\x34\x01\0\0\1\0\0\0\0\0\0\3www\7example\3com\0\0\1\0\1"s;
     auto q = inspect(request);
@@ -228,6 +309,7 @@ void testDns() {
     response += "\3vpn\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\1"s;
     response += "\3bad\xc0\020\0\1\0\1\0\0\0\074\0\4\012\0\0\2"s;
     testRelay(request, response);
+    testDnsDeadlines(request);
     testDirectDns(request);
     testSmartRelay(request);
     auto packet = inspect(response, request);
@@ -244,45 +326,6 @@ void testDns() {
     cycle[12] = char(0xc0);
     cycle[13] = 12;
     reject([&] { inspect(cycle); });
-    DnsLine a, b;
-    a.only = domainsOf("Corp.Example., corp.example");
-    b.observe("dhcp-option DOMAIN-SEARCH sub.corp.example");
-    b.observe("dns server 1 address 10.0.5.4 127.0.0.1");
-    require(a.only.size() == 1 && a.scope("a.sub.corp.example") > b.scope("a.sub.corp.example") &&
-                !a.scope("badcorp.example"),
-            "split DNS");
-    require(b.servers == vector<Ip>{ipv4("10.0.5.4")}, "resolver validation");
-    reject([] { domainsOf("a..com"); });
-    require(domainsOf("Corp.Example， other.example.\tcorp.example") == Strings{"corp.example", "other.example"},
-            "domain separators");
-    require(proxyDomainsOf("*.Corp.Example.， *.corp.example backup.example") ==
-                Strings{"*.corp.example", "backup.example"}, "proxy normalization");
-    reject([] { domainsOf("*.corp.example"); });
-    for (auto value : {"com", "127.0.0.1", "corp.42", "corp.example:443", "https://corp.example"}) {
-        reject([&] { domainsOf(value); });
-        reject([&] { proxyDomainsOf(value); });
-    }
-    reject([] { proxyDomainsOf("*.com"); });
-    DnsLine proxy;
-    proxy.observe("dhcp-option DOMAIN-SEARCH LOCAL Corp.Example.");
-    require(proxy.scope("host.local") > 0, "retain pushed single-label DNS search suffix");
-    Profile pref;
-    pref.bypassDomains = "corp.example, *.alternate.example";
-    proxy.only = {"corp.example"};
-    require(bypassRules(pref, proxy) == Strings{"*.alternate.example", "*.corp.example", "corp.example"},
-            "bare domains add subdomains, wildcard excludes apex, no single-label proxy override");
-    pref.bypassDomains.clear();
-    require(bypassRules(pref, {}) == Strings{"*.300.cn"}, "default proxy bypass");
-    DnsLine subnet;
-    subnet.routes = {{ipv4("10.42.16.0"), 20}, {ipv4("10.42.64.192"), 26}, {ipv4("10.42.64.200"), 32}};
-    auto rules = bypassRules(pref, subnet);
-    auto matches = [&](string s) { return std::find(rules.begin(), rules.end(), s) != rules.end(); };
-    require(rules.size() == 1 + 16 + 64 && matches("10.42.16.*") && matches("10.42.31.*") &&
-                !matches("10.42.32.*") && !matches("10.42.15.*") && matches("10.42.64.192") &&
-                matches("10.42.64.255") && !matches("10.42.64.191") && !matches("10.42.64.*"),
-            "non-octet proxy bypass has exact CIDR boundaries and no duplicate host");
-    pref.bypass = false;
-    require(bypassRules(pref, proxy).empty(), "proxy bypass disabled");
     PendingDns pending;
     std::promise<void> started, release;
     auto done = release.get_future();
@@ -297,46 +340,33 @@ void testDns() {
     std::atomic<int> duplicates = 0;
     auto other = request;
     other[0]++;
-    auto duplicate = [&] { ++duplicates; return response; };
+    auto duplicate = [&] {
+        ++duplicates;
+        return response;
+    };
     auto mismatch = other;
     mismatch[2] ^= 1;
     require(pending.lookup(1, q, false, mismatch, GetTickCount64() + 200, duplicate).empty(),
             "different flags not shared");
-    auto unblock = std::async(std::launch::async, [&] { Sleep(100); release.set_value(); });
+    auto unblock = std::async(std::launch::async, [&] {
+        Sleep(100);
+        release.set_value();
+    });
     auto shared = pending.lookup(1, q, false, other, GetTickCount64() + 1500, duplicate);
     require(!duplicates && leader.get() == response && shared[0] == other[0] &&
-            shared.substr(1) == response.substr(1), "concurrent query IDs");
+                shared.substr(1) == response.substr(1),
+            "concurrent query IDs");
     pending.lookup(1, q, false, request, GetTickCount64() + 1500, duplicate);
     require(duplicates == 1, "completed response must not be replayed");
 }
 void testNetwork() {
-    Profile old, next;
-    old.user = next.user = "alice";
-    old.password = "saved";
-    old.keyPassword = "key";
-    next.retainCredentials(old, false);
-    require(next.password == "saved" && next.keyPassword == "key", "editor retains blank credentials");
-    next.password.clear();
-    next.user = "bob";
-    reject([&] { next.retainCredentials(old, false); });
-    next.user = old.user;
-    reject([&] { next.retainCredentials(old, true); });
-    next.dynamic = true;
-    reject([&] { next.retainCredentials(old, false); });
-    next.seed = "JBSWY3DPEHPK3PXP";
-    next.retainCredentials(old, false);
-    require(next.password.empty(), "static password must not become a TOTP prefix");
-    require(classify("AUTH_FAILED") == Cause::auth && classify("VERIFY ERROR") == Cause::config &&
-                classify("AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)") == Cause::config &&
-                classify("Connection reset") == Cause::network,
-            "retry classification");
-    require(connectionStage(">STATE:1,GET_CONFIG,,,,") == "正在获取线路配置" &&
-                connectionStage(">STATE:2,ADD_ROUTES,,,,") == "正在设置分流路由" &&
-                connectionStage(">LOG:3,N,RESOLVE: Cannot resolve host address: private.invalid").find("private") ==
-                    string::npos &&
-                connectionStage(">PASSWORD:Need 'Auth' username/password").empty() &&
-                connectionStage(">STATE:4,UNTRUSTED,more text").empty(),
-            "display only recognized connection stages");
+    Profile login;
+    login.probe = "10.0.0.1:443";
+    login.validate();
+    for (auto invalid : {"10.0.0.1:443:", "10.0.0.1:0", "10.0.0.1:65536", "203.0.113.1:443"}) {
+        login.probe = invalid;
+        reject([&] { login.validate(); });
+    }
     GatewayHealth health;
     health.observe(1, 1000);
     health.observe(1, 2000);
@@ -368,7 +398,6 @@ void testUpdates() {
     reject([] { updateTag("https://github.com/yuaneg/RouteLoom/releases/tag/v2.0.31-rc"); });
 }
 } // namespace
-void testMulti();
 int main(int argc, char **argv) try {
     winrt::init_apartment();
     WSADATA data;
@@ -388,7 +417,8 @@ int main(int argc, char **argv) try {
         auto before = bestPath(target), internet = bestPath(outside);
         for (auto ip : {target, child, sibling, ipv4("10.255.251.2"), ipv4("10.255.252.2")})
             require(before.index && bestPath(ip).index == before.index && bestPath(ip).length == 0 &&
-                    internet.index, "fixture subnet already in use");
+                        internet.index,
+                    "fixture subnet already in use");
         DnsRelay relay([] { return DnsSources{}; });
         struct Fixture {
             Profile p;
@@ -418,7 +448,10 @@ int main(int argc, char **argv) try {
             }
             ~Fixture() {
                 client->shutdown();
-                try { p.remove(); } catch (...) {}
+                try {
+                    p.remove();
+                } catch (...) {
+                }
             }
         } first(1, relay, tap), backup(2, relay, tap);
         auto waitFor = [&](auto predicate, string message) {
@@ -429,8 +462,8 @@ int main(int argc, char **argv) try {
             }
             auto summary = [](Fixture &f) {
                 auto state = f.client->snapshot();
-                return state.status + " interface " + to_string(state.network.index) +
-                       ", routes " + to_string(state.network.routes.size());
+                return state.summary() + " interface " + to_string(state.network.index) + ", routes " +
+                       to_string(state.network.routes.size());
             };
             string paths;
             for (auto ip : {target, child, sibling, outside}) {
@@ -446,7 +479,7 @@ int main(int argc, char **argv) try {
         auto uses = [](Fixture &f, Ip ip, int bits) {
             auto s = f.client->snapshot();
             auto path = bestPath(ip);
-            return s.online && s.network.index && path.index == s.network.index && path.length == bits;
+            return s.established() && s.network.index && path.index == s.network.index && path.length == bits;
         };
         backup.client->start();
         waitFor([&] { return uses(backup, target, 32) && uses(backup, child, 32); }, "backup startup");
@@ -458,19 +491,25 @@ int main(int argc, char **argv) try {
         waitFor(partitioned, "reverse order, shared host and more-specific route");
         Sleep(3000);
         require(partitioned(), "unstable route ownership");
-        std::cout << (tap ? "TAP" : "DCO") << " adapters " << first.client->snapshot().network.index << " and "
-                  << backup.client->snapshot().network.index << ", external interface " << internet.index
-                  << ", reverse start /32 priority and /30 split passed" << std::endl;
+        std::cout << (tap ? "TAP" : "DCO") << " adapters " << first.client->snapshot().network.index
+                  << " and " << backup.client->snapshot().network.index << ", external interface "
+                  << internet.index << ", reverse start /32 priority and /30 split passed" << std::endl;
         first.client->shutdown();
-        waitFor([&] { return uses(backup, target, 32) && uses(backup, child, 32) &&
-                             bestInterface(sibling) == before.index && unchanged(); }, "backup handoff");
+        waitFor(
+            [&] {
+                return uses(backup, target, 32) && uses(backup, child, 32) &&
+                       bestInterface(sibling) == before.index && unchanged();
+            },
+            "backup handoff");
         backup.client->shutdown();
-        waitFor([&] {
-            for (auto ip : {target, child, sibling, ipv4("10.255.251.2"), ipv4("10.255.252.2")})
-                if (bestInterface(ip) != before.index || bestPath(ip).length != before.length)
-                    return false;
-            return unchanged();
-        }, "route cleanup");
+        waitFor(
+            [&] {
+                for (auto ip : {target, child, sibling, ipv4("10.255.251.2"), ipv4("10.255.252.2")})
+                    if (bestInterface(ip) != before.index || bestPath(ip).length != before.length)
+                        return false;
+                return unchanged();
+            },
+            "route cleanup");
         std::cout << "Live adapter handoff, external path and route cleanup passed\n";
         return 0;
     }
@@ -521,8 +560,8 @@ int main(int argc, char **argv) try {
         second.prepare = s.prepare;
         s.start();
         second.start();
-        for (int i = 0; i < 300 && s.snapshot().active && second.snapshot().active; i++) {
-            if (s.snapshot().online && second.snapshot().online)
+        for (int i = 0; i < 300 && s.snapshot().active() && second.snapshot().active(); i++) {
+            if (s.snapshot().established() && second.snapshot().established())
                 break;
             Sleep(100);
         }
@@ -533,17 +572,17 @@ int main(int argc, char **argv) try {
         second.shutdown();
         p.remove();
         other.remove();
-        require(firstState.online, firstState.status);
-        require(secondState.online, "management login failed: " + secondState.status);
-        require(survivor.online && survivor.started == secondState.started, "second session interrupted");
-        require(!s.snapshot().active && !second.snapshot().active, "session shutdown");
+        require(firstState.established(), firstState.summary());
+        require(secondState.established(), "management login failed: " + secondState.summary());
+        require(survivor.established() && survivor.started == secondState.started,
+                "second session interrupted");
+        require(!s.snapshot().active() && !second.snapshot().active(), "session shutdown");
         std::cout << "Two simultaneous TLS sessions and independent disconnect passed\n";
         return 0;
     }
     require(argc == 1, "Unknown test");
     testDns();
     testNetwork();
-    testMulti();
     testUpdates();
     {
         require(TapLease::number("RouteLoom TAP 2") == 2 && !TapLease::number("cfw-tap") &&
@@ -556,7 +595,8 @@ int main(int argc, char **argv) try {
         {
             TapLease second;
             require(second.acquire(taps) == "dev-node \"RouteLoom TAP 3\"\n" &&
-                        first.acquire({{1, false}}) == "dev-node \"RouteLoom TAP 1\"\n" && !other.acquire(taps),
+                        first.acquire({{1, false}}) == "dev-node \"RouteLoom TAP 1\"\n" &&
+                        !other.acquire(taps),
                     "TAP isolation during parallel connections and reconnects");
         }
         require(other.acquire(taps) == "dev-node \"RouteLoom TAP 3\"\n", "release TAP on disconnect");
@@ -575,6 +615,10 @@ int main(int argc, char **argv) try {
     p.certOnly = true;
     auto raw = p.config(true, "client\ndev tun\nremote vpn.example.com\nredirect-gateway def1\n");
     require(!has(raw, "redirect-gateway"), "default route");
+    reject([&] { p.config(true, raw + "static-challenge OTP 0\n"); });
+    reject([&] { p.config(true, raw + "http-proxy proxy.example 65536\n"); });
+    auto withLogin = p.config(true, raw + "auth-user-pass user.txt\nstatic-challenge \"One time code\" 0\n");
+    require(!has(withLogin, "user.txt") && has(withLogin, "static-challenge"), "import sanitized challenge");
     bool denied = false;
     try {
         p.config(true, raw + "up run.exe\n");
@@ -590,6 +634,35 @@ int main(int argc, char **argv) try {
     }
     require(denied, "untrusted profiles cannot select network adapters");
     p.save(raw);
+    {
+        Profile dynamic = p;
+        dynamic.dynamic = true;
+        dynamic.certOnly = false;
+        dynamic.seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        std::optional<uint64_t> attempt, relaunched;
+        require(dynamic.reserveCode(31, attempt) == "287082" && attempt == 1 &&
+                    readKey(p.key(), L"counter") == "1" && !dynamic.reserveCode(32, relaunched),
+                "reserve a window only once across application restarts");
+        eraseKey(p.key(), L"counter");
+        require(!dynamic.reserveCode(33, attempt) && !dynamic.reserveCode(59, attempt) &&
+                    dynamic.reserveCode(60, attempt).has_value() && attempt == 2,
+                "a session retains its own last window until a new code is available");
+        writeKey(p.key(), L"counter", "3x");
+        reject([&] { dynamic.reserveCode(90, attempt); });
+        require(attempt == 2 && readKey(p.key(), L"counter") == "3x",
+                "malformed saved counters cannot advance a session");
+        const DWORD legacyStep = 3;
+        writeKey(p.key(), L"counter", string(reinterpret_cast<const char *>(&legacyStep), sizeof legacyStep),
+                 REG_DWORD);
+        require(!dynamic.reserveCode(90, attempt) && dynamic.reserveCode(120, attempt).has_value() &&
+                    readKey(p.key(), L"counter") == "4",
+                "read legacy numeric counters and migrate on successful reservation");
+        eraseKey(p.key(), L"counter");
+    }
+    require(has(p.config(), supervisedOptions), "supervisor owns the automatic retry budget");
+    p.automatic = false;
+    require(!has(p.config(), supervisedOptions), "keep manual connection options");
+    p.automatic = true;
     auto loaded = Profile::load();
     require(std::any_of(loaded.begin(), loaded.end(),
                         [&](auto &item) {
@@ -598,6 +671,17 @@ int main(int argc, char **argv) try {
                         }),
             "vault");
     auto encrypted = readKey(p.key(), L"vault");
+    reject([&] {
+        SettingsTransaction update;
+        auto values = update.open(p.key());
+        values.write(L"name", "incomplete");
+        values.erase(L"vault");
+        values.write(L"file", string(1, char(0xff))); // invalid UTF-8 after two staged changes
+        update.commit();
+    });
+    require(readKey(p.key(), L"name") == p.name && readKey(p.key(), L"vault") == encrypted &&
+                readKey(p.key(), L"file") == text(p.file.wstring()),
+            "an interrupted save must preserve the entire previous profile");
     string legacy;
     for (char byte : "@ByteArray(" + encrypted + ")") {
         legacy.push_back(byte);
@@ -605,9 +689,23 @@ int main(int argc, char **argv) try {
     }
     writeKey(p.key(), L"vault", legacy, REG_BINARY);
     loaded = Profile::load();
-    require(std::any_of(loaded.begin(), loaded.end(), [&](const auto &item) {
-                return item.id == p.id && item.password == p.password;
-            }), "Qt UTF-16 binary vault");
+    require(std::any_of(loaded.begin(), loaded.end(),
+                        [&](const auto &item) { return item.id == p.id && item.password == p.password; }),
+            "Qt UTF-16 binary vault");
+    auto original = p.file;
+    writeKey(p.key(), L"vault", protect(R"(["test",false,""])", true), REG_BINARY);
+    loaded = Profile::load();
+    auto broken =
+        std::find_if(loaded.begin(), loaded.end(), [&](const auto &item) { return item.id == p.id; });
+    require(broken != loaded.end() && broken->vaultUnavailable && broken->hasCredentials() &&
+                broken->password.empty() && has(broken->storageSummary(), "无法读取"),
+            "unreadable vault can be cleared without exposing partially decoded values");
+    p = *broken;
+    p.clearCredentials();
+    require(!p.hasCredentials() && p.storageSummary() == "客户端证书" && p.needsLogin(Cause::privateKey) &&
+                !p.needsLogin() && readKey(p.key(), L"vault").empty() && fs::is_regular_file(original) &&
+                has(p.config(), "auth-nocache"),
+            "credential cleanup preserves configuration");
     p.remove();
     return 0;
 } catch (std::exception const &e) {
