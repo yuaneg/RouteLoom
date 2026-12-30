@@ -60,17 +60,17 @@ struct WindowSizing {
 // Scale from the original 256 px artwork on every monitor change, never
 // from the previous monitor's small caption icon. Only free icons we own.
 struct WindowIcons {
-    HICON large = nullptr, small = nullptr, notification = nullptr;
+    HICON largeIcon = nullptr, smallIcon = nullptr, notificationIcon = nullptr;
     WindowIcons() = default;
     WindowIcons(const WindowIcons &) = delete;
     WindowIcons &operator=(const WindowIcons &) = delete;
     ~WindowIcons() {
-        if (large)
-            DestroyIcon(large);
-        if (small)
-            DestroyIcon(small);
-        if (notification)
-            DestroyIcon(notification);
+        if (largeIcon)
+            DestroyIcon(largeIcon);
+        if (smallIcon)
+            DestroyIcon(smallIcon);
+        if (notificationIcon)
+            DestroyIcon(notificationIcon);
     }
     void update(HWND hwnd, unsigned dpi) {
         auto set = [hwnd, dpi](int metric, WPARAM kind, HICON &current) {
@@ -84,18 +84,18 @@ struct WindowIcons {
                 current = icon;
             }
         };
-        set(SM_CXICON, ICON_BIG, large);
-        set(SM_CXSMICON, ICON_SMALL, small);
+        set(SM_CXICON, ICON_BIG, largeIcon);
+        set(SM_CXSMICON, ICON_SMALL, smallIcon);
     }
     void updateTray(NOTIFYICONDATAW &tray) {
-        // The notification area can stay on a different display from the window.
+        // The notificationIcon area can stay on a different display from the window.
         HICON icon = nullptr;
         if (SUCCEEDED(LoadIconMetric(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), LIM_SMALL, &icon))) {
-            if (notification)
-                DestroyIcon(notification);
-            notification = icon;
+            if (notificationIcon)
+                DestroyIcon(notificationIcon);
+            notificationIcon = icon;
         }
-        tray.hIcon = notification ? notification : LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+        tray.hIcon = notificationIcon ? notificationIcon : LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
     }
 };
 } // namespace DesktopLayout
