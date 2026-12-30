@@ -347,7 +347,7 @@ git clone https://github.com/yuaneg/RouteLoom.git
 cd RouteLoom/macos
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo test --locked
-./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.32 ./build-app.sh
+./build-app.sh  # 指定本地版本时可改用 RELEASE_VERSION=2.0.34 ./build-app.sh
 open "$(python3 packaging/app_name.py).app"
 ```
 
@@ -355,11 +355,14 @@ open "$(python3 packaging/app_name.py).app"
 
 ### 双平台发布
 
-[GitHub Actions](https://github.com/yuaneg/RouteLoom/actions/workflows/release.yml) 在 `main` 推送、面向 `main` 的拉取请求和手动运行时构建两个平台，产物可从对应运行页面下载。推送 `v主版本.次版本.修订号` 格式的标签会自动发布 Release。
+两个平台默认读取仓库根目录的 [VERSION](VERSION)。更新该文件和 macOS Cargo 包版本，确认提交后推送与版本一致的标签，例如 `v2.0.34`。标签不匹配时会停止发布。
 
-本地构建默认使用 [VERSION](VERSION)。维护者更新该文件和 macOS Cargo 包版本、提交并确认主分支构建通过后，从同一提交推送新标签。标签版本写入 macOS 应用、Windows 客户端及安装程序。两个平台的构建、测试和 SHA-256 校验均成功后才发布，已发布的同名版本不会被覆盖。
+[发布工作流](.github/workflows/release.yml) 在推送版本标签后按顺序执行。
 
-如果标签构建因运行机器不足而中断，可在 [Publish verified release](https://github.com/yuaneg/RouteLoom/actions/workflows/publish.yml) 中选择 `main`，输入已有标签后运行。恢复流程只接受同一仓库、同一提交且版本号匹配的成功 `main` 推送构建，重新校验两个平台的附件后发布。若构建产物已过期，请重跑原标签的构建任务。
+1. [Windows](.github/workflows/windows.yml) 构建 x64 安装程序，验证客户端和安装包版本，在两种 OpenVPN 环境下完成安装测试。校验 SHA-256 后立即公开 Release 和 Windows 附件。
+2. [macOS](.github/workflows/macos.yml) 随后从同一提交构建通用版。校验应用版本和 SHA-256 后，将 DMG、ZIP、引擎源码及校验文件追加到同一个 Release，更新说明。期间可在[发行列表](https://github.com/yuaneg/RouteLoom/releases)下载新版 Windows 包。两端附件齐全后才将新版本设为 Latest，保持两端默认下载地址可用。
+
+向 `main` 推送、提交面向 `main` 的拉取请求或手动运行构建时只产生测试包。也可单独运行 Windows 或 macOS 工作流。若 macOS 失败，Windows 包仍可下载。在原标签运行页面选择「Re-run failed jobs」继续。需要补发时，可在 [Publish verified release](https://github.com/yuaneg/RouteLoom/actions/workflows/publish.yml) 选择 `main`、已有标签及 `windows`、`macos` 或 `both`。补发只接受同一仓库、同一提交且版本匹配的成功 `main` 推送构建，保留已发布的附件。
 
 <a id="tests"></a>
 

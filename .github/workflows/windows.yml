@@ -26,15 +26,19 @@ jobs:
       - name: Build and verify Windows installer
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            if ($env:GITHUB_REF_NAME -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Invalid release tag' }
-            $env:RELEASE_VERSION = $env:GITHUB_REF_NAME.Substring(1)
+          $env:RELEASE_VERSION = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$env:RELEASE_VERSION") {
+            throw 'Release tag does not match VERSION'
           }
           try { ./windows/build.ps1 }
           catch {
             Write-Host "::error::Windows build failed at $($_.InvocationInfo.ScriptLineNumber) - $($_.Exception.Message)"
             throw
           }
+          # build.ps1 checks the binary version in both the client and NSIS installer.
+          $installer = (Get-Item target/RouteLoom-Windows-x64-Setup.exe).VersionInfo
+          "$($installer.FileMajorPart).$($installer.FileMinorPart).$($installer.FileBuildPart)" |
+            Set-Content target/windows-version.txt -Encoding ascii
       - name: Exercise installation, service handshake, repair and removal
         shell: pwsh
         run: |
@@ -53,4 +57,5 @@ jobs:
           path: |
             target/RouteLoom-Windows-x64-Setup.exe
             target/RouteLoom-Windows-x64-Setup.sha256
+            target/windows-version.txt
           if-no-files-found: error
