@@ -31,7 +31,32 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     std::future<string> lookup;
     TextBlock output{nullptr};
     Line editing;
+    vector<Line> pendingLogins;
+    bool drafting = false;
+    uint64_t pageId = 0, lookupPage = 0;
+    int automaticHeight = 0;
+    void fitPanel(int height) {
+        if (IsZoomed(panel) || IsIconic(panel))
+            return;
+        RECT bounds{};
+        MONITORINFO monitor{sizeof monitor};
+        if (!GetWindowRect(panel, &bounds) ||
+            !GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST), &monitor))
+            return;
+        int dpi = GetDpiForWindow(panel);
+        // Respect manual resizing. Only resize windows still at our last preset.
+        if (automaticHeight && std::abs(MulDiv(bounds.bottom - bounds.top, 96, dpi) - automaticHeight) > 2)
+            return;
+        auto work = monitor.rcWork;
+        int pixels = std::min<int>(MulDiv(height, dpi, 96), work.bottom - work.top);
+        int y = std::clamp<LONG>(bounds.top, work.top, work.bottom - pixels);
+        int width = automaticHeight ? bounds.right - bounds.left : MulDiv(555, dpi, 96);
+        if (SetWindowPos(panel, nullptr, bounds.left, y, width, pixels, SWP_NOZORDER | SWP_NOACTIVATE))
+            automaticHeight = MulDiv(pixels, 96, dpi);
+    }
     void page(string title, Action back = {}) {
+        ++pageId;
+        drafting = false;
         cards.clear();
         editing = nullptr;
         output = nullptr;
@@ -41,20 +66,41 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         body.Padding({24, 18, 24, 24});
         if (back)
             body.Children().Append(row(label(title, 23, true), button("返回", back)));
+        if (back)
+            fitPanel(560);
         scroll.Content(body);
         scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
         window.Content(scroll);
     }
+    bool needsLogin(const Line &line) const {
+        const auto &p = line->profile;
+        return !p.certOnly && (p.user.empty() || (p.password.empty() && p.seed.empty()) ||
+                               (!p.dynamic && line->snapshot().rejected));
+    }
+    void nextLogin() {
+        while (!pendingLogins.empty()) {
+            auto line = pendingLogins.front();
+            pendingLogins.erase(pendingLogins.begin());
+            if (!line->snapshot().active && needsLogin(line)) {
+                if (!smoke)
+                    show();
+                edit(line, true);
+                return;
+            }
+        }
+    }
     void toggle(Line line, bool on) {
+        if (line->snapshot().stopping)
+            return;
         if (on) {
             if (line == editing) {
                 notify("请先保存或取消当前编辑");
                 return;
             }
-            auto &p = line->profile;
-            if (!p.certOnly && (p.user.empty() || (p.password.empty() && p.seed.empty()))) {
+            if (needsLogin(line)) {
                 show();
-                edit(line);
+                if (!drafting)
+                    edit(line, true);
                 return;
             }
             line->start();
@@ -62,62 +108,112 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             line->stop();
     }
     void changeAll(bool on) {
+        pendingLogins.clear();
         for (auto &line : lines)
-            if (line->snapshot().active != on)
+            if (line->snapshot().active != on) {
+                if (on && needsLogin(line)) {
+                    pendingLogins.push_back(line);
+                    continue;
+                }
                 toggle(line, on);
+            }
+        if (on)
+            nextLogin();
     }
-    void edit(Line line = {}) {
+    void edit(Line line = {}, bool connecting = false) {
+        if (drafting) {
+            show();
+            return;
+        }
         if (line && line->snapshot().active) {
             notify("请先断开这条线路");
             return;
         }
         Profile p;
-        if (line)
+        if (line) {
             p = line->profile;
-        else
+            if (connecting && line->snapshot().rejected && !p.dynamic)
+                p.password.clear();
+        } else {
             p.id = randomId();
-        auto editor = std::make_shared<Editor>(p);
-        if (!line && !smoke) {
-            auto path = chooseProfile();
-            if (path.empty())
-                return;
-            editor->select(path);
+            p.position = lines.empty() ? 1 : lines.back()->profile.position + 1;
         }
-        page(line ? "编辑线路" : "导入线路", [this] { home(); });
+        auto editor = std::make_shared<Editor>(p);
+        page("");
+        drafting = true;
+        fitPanel(690);
         editing = line;
-        body.Children().Append(row(editor->source, button("更换配置", [editor] {
+        body.Spacing(10);
+        body.Padding({24, 4, 24, 12});
+        body.Children().Append(label("线路配置", 15, true));
+        body.Children().Append(row(editor->source, button("选择文件…", [editor] {
                                        auto path = chooseProfile();
                                        if (!path.empty())
                                            editor->select(path);
                                    })));
-        body.Children().Append(card(editor->form));
+        body.Children().Append(editor->form);
+        if (line && connecting && line->snapshot().rejected)
+            editor->login.PlaceholderText(L"上次验证失败，请重新输入密码");
         auto controls = stack(8, true);
         auto save = [this, editor, line](bool connect) {
             ::require(!line || !line->snapshot().active, "请先断开连接");
+            auto name = trim(text(editor->name.Text()));
+            for (auto &other : lines)
+                ::require(other == line || other->profile.name != name, "线路名称已存在");
             auto saved = editor->save();
             auto item = line;
             if (item)
-                item->profile = saved;
+                item->replaceProfile(saved);
             else {
                 item = std::make_shared<Session>(saved, &relay);
                 lines.push_back(item);
             }
             home();
-            if (connect)
+            if (connect) {
                 toggle(item, true);
+                nextLogin();
+            } else
+                pendingLogins.clear();
         };
-        controls.Children().Append(button("保存并连接", [save] { save(true); }, true));
-        controls.Children().Append(button("保存", [save] { save(false); }));
+        controls.Children().Append(button("取消", [this] {
+            pendingLogins.clear();
+            home();
+        }));
+        controls.Children().Append(button("保存", [save] { save(false); }, line && !connecting));
+        if (!line || connecting)
+            controls.Children().Append(button(line ? "保存并连接" : "导入并连接", [save] { save(true); }, true));
+        auto left = stack(5, true);
         if (line)
-            controls.Children().Append(button("删除线路", [this, line] {
+            left.Children().Append(button("删除线路", [this, line] {
                 if (!line->snapshot().active &&
-                    confirm("移除这条线路及本地保存的凭据？原始配置文件将保留。")) {
+                    confirm("删除「" + line->profile.name + "」的导入副本及保存凭据？原始配置和其他线路将保留。")) {
                     line->profile.remove();
                     std::erase(lines, line);
+                    pendingLogins.clear();
                     home();
                 }
             }));
-        body.Children().Append(controls);
+        // Keep actions accessible even with the advanced panel expanded.
+        Grid layout;
+        auto title = line ? "编辑线路" : "导入 OpenVPN 线路";
+        auto header = label(connecting && !pendingLogins.empty()
+                                ? "连接线路  ·  还有 " + to_string(pendingLogins.size()) + " 条待填写"
+                                : string(title), 22, true);
+        header.Margin({24, 16, 24, 12});
+        auto footer = row(left, controls);
+        footer.Margin({24, 12, 24, 16});
+        for (int i = 0; i < 3; ++i) {
+            RowDefinition def;
+            def.Height({1, i == 1 ? GridUnitType::Star : GridUnitType::Auto});
+            layout.RowDefinitions().Append(def);
+        }
+        window.Content(nullptr);
+        Grid::SetRow(scroll, 1);
+        Grid::SetRow(footer, 2);
+        layout.Children().Append(header);
+        layout.Children().Append(scroll);
+        layout.Children().Append(footer);
+        window.Content(layout);
     }
     void append(Line line) {
         auto c = std::make_shared<ProfileCard>();
@@ -182,6 +278,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     }
     void home() {
         page("");
+        fitPanel(lines.empty() ? 405 : lines.size() == 1 ? 370 : lines.size() == 2 ? 490 : 590);
         auto brand = stack(3);
         brand.Children().Append(label("RouteLoom", 26, true));
         count = label("", 13);
@@ -202,7 +299,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             empty.HorizontalAlignment(HorizontalAlignment::Center);
             empty.Children().Append(profileIcon(L"\uE774"));
             empty.Children().Append(label("导入 OpenVPN 配置，添加第一条线路", 15));
-            auto start = button("选择 .ovpn 文件", [this] { edit(); }, true);
+            auto start = button("导入线路", [this] { edit(); }, true);
             start.HorizontalAlignment(HorizontalAlignment::Center);
             empty.Children().Append(start);
             body.Children().Append(card(empty));
@@ -221,17 +318,21 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     }
     void diagnose() {
         page("网络诊断", [this] { home(); });
+        body.Children().Append(label("使用系统 DNS 检查最多 8 个 IPv4 地址的实际出口，不连接目标网站。", 13));
         TextBox host;
         host.PlaceholderText(L"域名或 IPv4 地址");
         output = label("");
         body.Children().Append(
             row(host, button(
-                          "检测",
+                          "检查出口",
                           [this, host] {
                               if (lookup.valid())
                                   return;
                               auto target = lower(trim(text(host.Text())));
+                              if (target.ends_with('.'))
+                                  target.pop_back();
                               ::require(validDomain(target), "请输入有效域名或 IPv4 地址");
+                              lookupPage = pageId;
                               auto owner = relay.owner(target);
                               struct RouteInfo {
                                   string id, name;
@@ -250,12 +351,15 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                                   hints.ai_socktype = SOCK_STREAM;
                                   if (getaddrinfo(target.c_str(), nullptr, &hints, &addresses))
                                       return string("无法解析域名，请检查 DNS 和线路状态");
-                                  string report = "DNS 分流    系统自动选择";
+                                  string report = "匹配的 DNS 配置    系统自动选择";
                                   for (auto &line : current)
                                       if (line.id == owner)
-                                          report = "DNS 分流    " + line.name;
-                                  for (auto p = addresses; p; p = p->ai_next) {
+                                          report = "匹配的 DNS 配置    " + line.name;
+                                  std::set<Ip> seen;
+                                  for (auto p = addresses; p && seen.size() < 8; p = p->ai_next) {
                                       auto ip = ntohl(((sockaddr_in *)p->ai_addr)->sin_addr.s_addr);
+                                      if (!seen.insert(ip).second)
+                                          continue;
                                       auto index = bestInterface(ip);
                                       string via = index ? "系统接口 " + to_string(index) : "无可用路由";
                                       for (auto &line : current) {
@@ -266,10 +370,11 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                                       report += "\n" + ipText(ip) + "    →    " + via;
                                   }
                                   freeaddrinfo(addresses);
-                                  return report;
+                                  return report + "\n\n代理或应用内置 DNS 可能使用其他出口。";
                               });
                           },
                           true)));
+        output.IsTextSelectionEnabled(true);
         body.Children().Append(output);
         for (auto &line : lines) {
             auto s = line->snapshot();
@@ -281,9 +386,10 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             body.Children().Append(card(label(detail)));
         }
     }
-    void settingsPage() {
-        page("设置", [this] { home(); });
-        body.Children().Append(label("凭据管理", 17, true));
+    void credentialsPage() {
+        page("凭据管理", [this] { settingsPage(); });
+        if (lines.empty())
+            body.Children().Append(label("尚未导入线路。"));
         for (auto &l : lines) {
             auto buttons = stack(6, true);
             buttons.Children().Append(button("编辑", [this, l] { edit(l); }));
@@ -297,17 +403,33 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                 p.seed.clear();
                 p.keyPassword.clear();
                 p.remember = false;
-                settingsPage();
+                credentialsPage();
             }));
             body.Children().Append(
                 card(row(label(l->profile.name + (l->profile.remember ? " · 已保存" : "")), buttons)));
         }
-        body.Children().Append(label("网络助手", 17, true));
+    }
+    void networkPage() {
+        page("网络助手管理", [this] { settingsPage(); });
+        body.Children().Append(label("OpenVPN 交互服务负责建立连接。每条并发线路需要一块空闲的匹配网卡。"));
         body.Children().Append(button("管理 Windows 服务", [] { openLink(L"services.msc"); }));
-        body.Children().Append(button("添加并发线路网卡…", [] {
-            if (confirm("仅当多条线路同时连接时网卡不足才需要添加。是否授权创建一块 DCO 网卡？"))
-                ::require(addAdapter(), "无法启动网卡工具");
+        body.Children().Append(label("并发线路网卡", 15, true));
+        body.Children().Append(label("配置中含 dev tap 时选择 TAP。使用 DCO 的 dev tun 线路请选择 DCO。", 13));
+        auto adapters = stack(10, true);
+        adapters.Children().Append(button("添加专用 TAP 网卡…", [] {
+            if (confirm("创建一块 RouteLoom 专用 TAP 网卡？启用专用网卡后，每条并发 TAP 线路都需要一块。"))
+                ::require(addAdapter(true), "无法启动网卡工具");
         }));
+        adapters.Children().Append(button("添加 DCO 网卡…", [] {
+            if (confirm("仅当并发连接时 DCO 网卡不足才需要添加。是否创建一块 DCO 网卡？"))
+                ::require(addAdapter(false), "无法启动网卡工具");
+        }));
+        body.Children().Append(adapters);
+    }
+    void settingsPage() {
+        page("设置", [this] { home(); });
+        body.Children().Append(button("凭据管理", [this] { credentialsPage(); }));
+        body.Children().Append(button("网络助手管理", [this] { networkPage(); }));
         body.Children().Append(label("RouteLoom  " + string(ROUTELOOM_VERSION), 17, true));
         body.Children().Append(button("检查更新", [this] { updates(); }));
         body.Children().Append(button("卸载 RouteLoom", [] { openLink(L"ms-settings:appsfeatures"); }));
@@ -331,7 +453,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
                 if (s.challenge && !IsWindowVisible(panel))
                     show();
             }
-            if (!count && !editing &&
+            if (!count && !drafting &&
                 std::any_of(lines.begin(), lines.end(), [](auto &l) { return l->snapshot().challenge; }))
                 home();
             if (!smoke && lastRules != rules) {
@@ -340,6 +462,13 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             }
             for (auto &c : cards)
                 c->refresh(c->session->snapshot());
+            if (trayAdded) {
+                auto tip = wide("RouteLoom · 已连接 " + to_string(n) + " / " + to_string(lines.size()));
+                if (tip != tray.szTip) {
+                    wcscpy_s(tray.szTip, tip.c_str());
+                    Shell_NotifyIconW(NIM_MODIFY, &tray);
+                }
+            }
             if (count) {
                 count.Text(wide(lines.empty() ? "OpenVPN"
                                               : "已连接 " + to_string(n) + " / " + to_string(lines.size()) +
@@ -358,7 +487,7 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             }
             if (lookup.valid() && lookup.wait_for(0s) == std::future_status::ready) {
                 auto report = lookup.get();
-                if (output)
+                if (output && pageId == lookupPage)
                     output.Text(wide(report));
             }
         } catch (...) {
@@ -369,39 +498,56 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
     }
     void menu() {
         HMENU h = CreatePopupMenu();
+        HMENU current = h;
         vector<Action> actions;
-        auto item = [&](wstring title, Action a, bool checked = false) {
+        auto item = [&](wstring title, Action a, bool checked = false, bool enabled = true) {
             actions.push_back(a);
-            AppendMenuW(h, MF_STRING | (checked ? MF_CHECKED : 0), actions.size(), title.c_str());
+            AppendMenuW(current, MF_STRING | (checked ? MF_CHECKED : 0) | (enabled ? 0 : MF_GRAYED),
+                        actions.size(), title.c_str());
         };
+        if (!lines.empty())
+            AppendMenuW(h, MF_STRING | MF_GRAYED, 0, L"我的线路");
         for (auto &l : lines) {
             auto s = l->snapshot();
             item(
                 wide(l->profile.name + "    " + s.status), [this, l] { toggle(l, !l->snapshot().active); },
-                s.active);
-            if (s.active)
+                s.active && !s.stopping, !s.stopping && editing != l);
+            if (s.active && !s.stopping)
                 item(wide("重连 " + l->profile.name), [l] { l->reconnect(); });
         }
         if (!lines.empty()) {
-            item(L"全部连接", [this] { changeAll(true); });
-            item(L"全部断开", [this] { changeAll(false); });
+            AppendMenuW(h, MF_SEPARATOR, 0, nullptr);
+            item(L"全部连接", [this] { changeAll(true); }, false, !drafting && !allOn());
+            item(L"全部断开", [this] { changeAll(false); }, false,
+                 std::any_of(lines.begin(), lines.end(), [](auto &l) { return l->snapshot().active; }));
             AppendMenuW(h, MF_SEPARATOR, 0, nullptr);
         }
         item(L"打开 RouteLoom", [] { show(); });
+        item(lookup.valid() ? L"正在诊断…" : L"网络诊断…", [this] {
+            show();
+            diagnose();
+        }, false, !drafting && !lookup.valid());
         item(L"导入线路…", [this] {
             show();
             edit();
-        });
-        item(L"网络诊断…", [this] {
+        }, false, !drafting);
+        current = CreatePopupMenu();
+        item(L"凭据管理", [this] {
             show();
-            diagnose();
+            credentialsPage();
         });
-        item(L"设置…", [this] {
+        item(L"网络助手管理", [this] {
             show();
-            settingsPage();
+            networkPage();
         });
-        item(L"检查更新", [this] { updates(); });
-        item(L"退出", [this] { quit(); });
+        AppendMenuW(current, MF_SEPARATOR, 0, nullptr);
+        item(L"卸载 RouteLoom…", [] { openLink(L"ms-settings:appsfeatures"); });
+        AppendMenuW(h, MF_POPUP | (drafting ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(current), L"设置");
+        current = h;
+        item(versionQuery.valid() ? L"正在检查更新…" : L"检查更新…",
+             [this] { updates(); }, false, !versionQuery.valid());
+        AppendMenuW(h, MF_SEPARATOR, 0, nullptr);
+        item(L"退出 RouteLoom", [this] { quit(); });
         POINT p;
         GetCursorPos(&p);
         SetForegroundWindow(panel);
@@ -463,9 +609,6 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
         window = Window();
         window.Title(L"RouteLoom");
         check_hresult(window.as<IWindowNative>()->get_WindowHandle(&panel));
-        auto scale = GetDpiForWindow(panel);
-        SetWindowPos(panel, nullptr, 0, 0, MulDiv(555, scale, 96), MulDiv(670, scale, 96),
-                     SWP_NOMOVE | SWP_NOZORDER);
         SetWindowSubclass(panel, procedure, 1, reinterpret_cast<DWORD_PTR>(this));
         timer = DispatcherTimer();
         timer.Interval(500ms);
@@ -493,8 +636,24 @@ struct App : ApplicationT<App, IXamlMetadataProvider> {
             p.id = randomId();
             lines.push_back(std::make_shared<Session>(p, &relay));
             home();
+            edit();
+            home();
             edit(lines.front());
+            home();
+            Profile second;
+            second.id = randomId();
+            second.name = "备用测试线路";
+            lines.push_back(std::make_shared<Session>(second, &relay));
+            changeAll(true);
+            ::require(drafting && editing == lines.front() && pendingLogins.size() == 1, "批量连接顺序异常");
+            home();
+            nextLogin();
+            ::require(drafting && editing == lines.back() && pendingLogins.empty(), "下一条凭据提示异常");
+            home();
+            ::require(!lines.front()->snapshot().active && !lines.back()->snapshot().active, "空凭据触发连接");
             settingsPage();
+            credentialsPage();
+            networkPage();
             diagnose();
             quit();
         } else

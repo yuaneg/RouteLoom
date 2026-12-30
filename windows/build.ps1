@@ -7,7 +7,17 @@ function Invoke-BuildTool([string]$Tool, [string[]]$Arguments) {
 try {
     $version = if ($env:RELEASE_VERSION) { $env:RELEASE_VERSION } else { (Get-Content VERSION -Raw).Trim() }
     if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid version $version" }
-    Invoke-BuildTool cmake @('-S','windows','-B','target/windows-build','-G','Visual Studio 17 2022','-A','x64')
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $tools = @('-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64')
+    $vs = & $vswhere @tools -property installationPath
+    if (!$vs) { throw 'Visual Studio C++ x64 tools missing' }
+    $major = ([version](& $vswhere @tools -property installationVersion)).Major
+    $generator = switch ($major) {
+        17 { 'Visual Studio 17 2022' }
+        18 { 'Visual Studio 18 2026' }
+        default { throw "Unsupported Visual Studio version $major" }
+    }
+    Invoke-BuildTool cmake @('-S','windows','-B','target/windows-build','-G',$generator,'-A','x64',"-DCMAKE_GENERATOR_INSTANCE=$vs")
     cmake --build target/windows-build --config Release --parallel | Tee-Object target/native-build.log
     if ($LASTEXITCODE) {
         Get-Content target/native-build.log | Select-String 'error ' | Select-Object -First 10 | ForEach-Object { Write-Host "::error::$_" }
@@ -24,26 +34,28 @@ try {
     ./windows/desktop/build.ps1
     $dist = "$PWD/target/windows-dist"
     Copy-Item target/winui-bin $dist -Recurse
-    Get-ChildItem $dist -Recurse -Filter '*.pdb' | Remove-Item
+    Get-ChildItem $dist -Recurse -File -Include '*.pdb','*.ilk' | Remove-Item
     Copy-Item -LiteralPath 'target/windows-build/Release/RouteLoomRoutes.exe','assets/RouteLoom.png','LICENSE','windows/README.md' -Destination $dist
     if (!(Test-Path "$dist/Microsoft.UI.Xaml.dll")) { throw 'Missing self-contained WinUI runtime' }
+    if (!(Test-Path "$dist/RouteLoom.pri")) { throw 'Missing merged WinUI resources' }
     if (Get-ChildItem $dist -Recurse -Include 'Qt6*.dll','routeloom_win.dll','qwindows.dll') {
         throw 'Unexpected legacy dependency in Windows payload'
     }
     # Include the app-local Visual C++ runtime for PCs without Visual Studio.
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
         Sort-Object FullName -Descending | Select-Object -First 1
     if (!$crt) { throw 'Visual C++ runtime missing' }
     Copy-Item "$($crt.FullName)\*.dll" $dist
-    $process = Start-Process "$dist/RouteLoom.exe" -ArgumentList '--smoke-test' -PassThru
+    $process = Start-Process "$dist/RouteLoom.exe" -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
     if (!$process.WaitForExit(20000)) { $process.Kill(); throw 'Launch timed out' }
     if ($process.ExitCode) { throw "Launch failed $($process.ExitCode)" }
     $msi = "$PWD/target/engine-win.msi"
     $url = 'https://build.openvpn.net/downloads/releases/OpenVPN-2.7.10-I001-amd64.msi'
-    Invoke-WebRequest $url -OutFile $msi
-    if ((Get-FileHash $msi).Hash -ne '77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3' -or
+    $expected = '77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3'
+    if (!(Test-Path -LiteralPath $msi -PathType Leaf) -or (Get-FileHash -LiteralPath $msi).Hash -ne $expected) {
+        Invoke-WebRequest $url -OutFile $msi
+    }
+    if ((Get-FileHash -LiteralPath $msi).Hash -ne $expected -or
         (Get-AuthenticodeSignature $msi).Status -ne 'Valid') { throw 'OpenVPN MSI validation failed' }
     # Only extract signed files at build time. Setup does not invoke msiexec
     # or alter features of another installed OpenVPN version.

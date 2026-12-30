@@ -5,7 +5,8 @@
 
 struct Snapshot {
     string status = "未连接", address;
-    bool online = false, active = false, challenge = false, smart = false;
+    bool online = false, active = false, challenge = false, smart = false, stopping = false;
+    bool rejected = false;
     uint64_t started = 0, received = 0, sent = 0;
     Strings rules;
     DnsLine network;
@@ -23,6 +24,8 @@ struct Management {
 };
 enum class Cause { unknown, network, auth, config };
 Cause classify(const string &);
+string connectionStage(const string &line);
+Strings bypassRules(const Profile &p, const DnsLine &dns);
 class Session {
     DnsRelay *relay;
     inline static std::atomic<uint64_t> nextOrder{0};
@@ -37,13 +40,19 @@ class Session {
     std::jthread worker;
     void run(Profile p, std::stop_token stop);
     void connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &established, string &extra,
-                     int &attempts, string &learned);
+                     int &attempts, string &learned, TapLease &tap);
     void status(string s);
 
   public:
     Profile profile;
     explicit Session(Profile p, DnsRelay *dns = nullptr) : relay(dns), profile(std::move(p)) {}
     ~Session() { shutdown(); }
+    void replaceProfile(Profile saved) {
+        std::lock_guard g(lock);
+        require(!state.active, "请先断开连接");
+        profile = std::move(saved);
+        state = {};
+    }
     void shutdown() {
         stop();
         if (worker.joinable())
@@ -58,7 +67,14 @@ class Session {
         std::lock_guard g(lock);
         answer = value;
     }
-    void stop() { worker.request_stop(); }
+    void stop() {
+        worker.request_stop();
+        std::lock_guard g(lock);
+        if (state.active) {
+            state.stopping = true;
+            state.status = "正在断开";
+        }
+    }
     void reconnect() {
         if (snapshot().active)
             restart = true;

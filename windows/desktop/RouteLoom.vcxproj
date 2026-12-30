@@ -18,16 +18,24 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset Condition="'$(VisualStudioVersion)' == '18.0'">v145</PlatformToolset>
+    <PlatformToolset Condition="'$(VisualStudioVersion)' != '18.0'">v143</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <Import Project="$(Packages)Microsoft.Windows.SDK.BuildTools.10.0.22621.756\build\Microsoft.Windows.SDK.BuildTools.props" />
   <Import Project="$(Packages)Microsoft.Windows.CppWinRT.2.0.240405.15\build\native\Microsoft.Windows.CppWinRT.props" />
   <Import Project="$(Packages)Microsoft.WindowsAppSDK.1.6.250205002\build\native\Microsoft.WindowsAppSDK.props" />
+  <!-- VS installations without the optional AppxPackage workload still need
+       a merged PRI for the self-contained WinUI runtime. -->
+  <PropertyGroup Condition="!Exists('$(MSBuildExtensionsPath)\Microsoft\VisualStudio\v$(VisualStudioVersion)\AppxPackage\Microsoft.Build.Packaging.Pri.Tasks.dll')">
+    <StandaloneMsix>$(Packages)Microsoft.Windows.SDK.BuildTools.MSIX.1.7.261201100\build\Microsoft.Windows.SDK.BuildTools.MSIX</StandaloneMsix>
+  </PropertyGroup>
+  <Import Project="$(StandaloneMsix).props" Condition="'$(StandaloneMsix)' != ''" />
   <PropertyGroup>
     <OutDir>$(BuildRoot)winui-bin\</OutDir>
     <IntDir>$(BuildRoot)winui-obj\</IntDir>
+    <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -38,6 +46,9 @@
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <Manifest>
+      <AdditionalManifestFiles>$(ProjectDir)app.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
+    </Manifest>
     <Link>
       <SubSystem>Windows</SubSystem>
       <AdditionalDependencies>$(BuildRoot)windows-build\Release\client.lib;iphlpapi.lib;ws2_32.lib;crypt32.lib;advapi32.lib;wininet.lib;winhttp.lib;shell32.lib;ole32.lib;uuid.lib;bcrypt.lib;windowsapp.lib;comctl32.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -52,6 +63,13 @@
     <None Include="packages.config" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <PropertyGroup Condition="'$(StandaloneMsix)' != ''">
+    <EnableCoreMrtTooling>true</EnableCoreMrtTooling>
+  </PropertyGroup>
+  <Import Project="$(StandaloneMsix).targets" Condition="'$(StandaloneMsix)' != ''" />
+  <PropertyGroup Condition="'$(StandaloneMsix)' != ''">
+    <EnableCoreMrtTooling>false</EnableCoreMrtTooling>
+  </PropertyGroup>
   <Import Project="$(Packages)Microsoft.Windows.SDK.BuildTools.10.0.22621.756\build\Microsoft.Windows.SDK.BuildTools.targets" />
   <Import Project="$(Packages)Microsoft.Web.WebView2.1.0.2651.64\build\native\Microsoft.Web.WebView2.targets" />
   <Import Project="$(Packages)Microsoft.Windows.CppWinRT.2.0.240405.15\build\native\Microsoft.Windows.CppWinRT.targets" />

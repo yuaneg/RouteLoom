@@ -8,6 +8,12 @@ struct Claim {
     vector<Prefix> grants;
 };
 using Claims = std::map<string, Claim>;
+struct SyntheticPool {
+    Prefix network;
+    int index;
+};
+vector<Prefix> verifiedExclusions(const vector<SyntheticPool> &, const vector<SystemRoute> &,
+                                  const vector<Prefix> &, const vector<Ip> &, int own);
 struct RoutePlan {
     vector<Prefix> effective, install;
 };

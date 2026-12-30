@@ -46,8 +46,9 @@ struct ProfileCard {
     bool updating = false;
     void refresh(const Snapshot &state) {
         updating = true;
-        toggle.IsOn(state.active);
-        retry.Visibility(state.active ? Visibility::Visible : Visibility::Collapsed);
+        toggle.IsOn(state.active && !state.stopping);
+        toggle.IsEnabled(!state.stopping);
+        retry.Visibility(state.active && !state.stopping ? Visibility::Visible : Visibility::Collapsed);
         edit.IsEnabled(!state.active);
         indicator.Background(SolidColorBrush(state.online   ? Windows::UI::Color{255, 19, 173, 118}
                                              : state.active ? Windows::UI::Color{255, 236, 154, 33}

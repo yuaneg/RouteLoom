@@ -215,37 +215,36 @@ void applyBypass(Strings desired) {
     const auto old = readKey(internet, L"ProxyOverride", "\x01");
     auto existing = old == "\x01" ? Strings() : split(old, ';');
     auto added = readKey(journal, L"added");
-    for (auto &s : split(added, ';')) {
-        auto it = std::find(existing.begin(), existing.end(), s);
-        if (it != existing.end())
-            existing.erase(it);
-    }
+    auto previous = split(added, ';');
+    std::multiset<string> pending(previous.begin(), previous.end());
+    std::erase_if(existing, [&](const string &s) {
+        auto it = pending.find(s);
+        if (it == pending.end())
+            return false;
+        pending.erase(it);
+        return true;
+    });
+    std::set<string> present;
+    for (auto &s : existing)
+        present.insert(lower(s));
     Strings owned;
     for (auto &v : desired)
-        if (!v.empty() &&
-            std::none_of(existing.begin(), existing.end(), [&](auto &e) { return lower(e) == lower(v); })) {
+        if (!v.empty() && present.insert(lower(v)).second) {
             existing.push_back(v);
             owned.push_back(v);
         }
     if (added.empty() && owned.empty())
         return;
+    auto merged = join(existing, ';');
+    // The cleanup journal and WinINet value must both be readable by readKey.
+    require(wide(merged).size() < 512 * 1024, "代理例外过多，已保留原有设置");
     if (added.empty())
         writeKey(journal, L"existed", old == "\x01" ? "false" : "true");
     writeKey(journal, L"added", join(owned, ';'));
     if (existing.empty() && readKey(journal, L"existed") == "false")
         eraseKey(internet, L"ProxyOverride");
     else
-        writeKey(internet, L"ProxyOverride", join(existing, ';'));
+        writeKey(internet, L"ProxyOverride", merged);
     InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
     InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
-}
-bool addAdapter() {
-    PWSTR root = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &root)))
-        return false;
-    auto path = wstring(root) + OpenVpn::engineDir + L"\\bin\\tapctl.exe";
-    CoTaskMemFree(root);
-    return fs::exists(path) &&
-           reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"runas", path.c_str(), L"create --hwid ovpn-dco",
-                                                   nullptr, SW_SHOWNORMAL)) > 32;
 }

@@ -68,6 +68,8 @@ void Profile::save(string replacement) {
     } else
         require(managed(*this), "配置副本无效");
     try {
+        if (position && file.empty())
+            writeKey(path, L"position", to_string(position));
         for (auto &[k, m] : fields)
             writeKey(path, k, this->*m);
         for (auto &[k, m] : flags)
@@ -105,6 +107,10 @@ vector<Profile> Profile::load() {
             continue;
         auto path = p.key();
         p.file = wide(readKey(path, L"file"));
+        auto order = readKey(path, L"position");
+        auto [end, error] = std::from_chars(order.data(), order.data() + order.size(), p.position);
+        if (error != std::errc{} || end != order.data() + order.size() || p.position > UINT32_MAX)
+            p.position = 0;
         for (auto &[k, m] : fields)
             p.*m = readKey(path, k);
         for (auto &[k, m] : flags) {
@@ -112,6 +118,20 @@ vector<Profile> Profile::load() {
             p.*m = v == "true" || v == "1";
         }
         auto data = readKey(path, L"vault");
+        // Qt QSettings may store the entire @ByteArray wrapper as UTF-16LE
+        // in REG_BINARY. Each original byte maps to one Latin-1 code point.
+        if (data.starts_with(std::string_view("@\0B\0", 4)) && data.size() % 2 == 0) {
+            string decoded;
+            decoded.reserve(data.size() / 2);
+            for (size_t i = 0; i < data.size(); i += 2) {
+                if (data[i + 1] != 0)
+                    break;
+                decoded.push_back(data[i]);
+            }
+            if (decoded.size() == data.size() / 2 && decoded.starts_with("@ByteArray(") &&
+                decoded.ends_with(')'))
+                data = std::move(decoded);
+        }
         // Earlier builds stored binary registry values with a ByteArray marker.
         if (data.starts_with("@ByteArray(") && data.ends_with(')'))
             data = data.substr(11, data.size() - 12);
@@ -130,6 +150,11 @@ vector<Profile> Profile::load() {
         result.push_back(std::move(p));
     }
     RegCloseKey(h);
+    std::stable_sort(result.begin(), result.end(),
+                     [](auto &a, auto &b) { return a.position < b.position; });
+    uint64_t last = 0;
+    for (auto &p : result)
+        p.position = last = std::max(last + 1, p.position);
     return result;
 }
 string otp(string seed, uint64_t step) {
@@ -176,20 +201,55 @@ bool validDomain(const string &domain) {
             return false;
     return true;
 }
-Strings domainsOf(string value) {
+bool validSuffix(const string &host) {
+    auto dot = host.rfind('.');
+    return dot != string::npos && validDomain(host) &&
+           host.find_first_of("abcdefghijklmnopqrstuvwxyz", dot + 1) != string::npos;
+}
+static Strings domainList(string value, bool proxy) {
+    for (auto i = value.find("，"); i != string::npos; i = value.find("，", i + 1))
+        value.replace(i, string("，").size(), ",");
     for (auto &c : value)
-        if (c == ',' || c == '\t' || c == '\n')
+        if (c == ',' || c == '\t' || c == '\n' || c == '\r')
             c = ' ';
     Strings out;
     for (auto d : split(lower(value))) {
         if (d.ends_with('.'))
             d.pop_back();
-        require(validDomain(d), "专用域名格式错误");
+        auto host = proxy && d.starts_with("*.") ? d.substr(2) : d;
+        require(validSuffix(host), proxy ? "请填写完整的代理绕过域名，如 corp.example 或 *.corp.example"
+                                         : "请填写完整的专用域名，如 corp.example，无需添加 *.");
         if (std::find(out.begin(), out.end(), d) == out.end())
             out.push_back(d);
     }
-    require(out.size() <= 16, "最多设置 16 个域名");
+    require(out.size() <= (proxy ? 32 : 16), proxy ? "最多设置 32 个绕过域名" : "最多设置 16 个专用域名");
     return out;
+}
+Strings domainsOf(string value) { return domainList(std::move(value), false); }
+Strings proxyDomainsOf(string value) { return domainList(std::move(value), true); }
+void Profile::retainCredentials(const Profile &old, bool changedFile) {
+    if (!changedFile && keyPassword.empty())
+        keyPassword = old.keyPassword;
+    if (certOnly) {
+        user.clear();
+        password.clear();
+        seed.clear();
+        dynamic = false;
+        return;
+    }
+    if (!changedFile && !old.certOnly && user == old.user && dynamic == old.dynamic) {
+        if (password.empty())
+            password = old.password;
+        if (dynamic && seed.empty())
+            seed = old.seed;
+    }
+    if (!dynamic)
+        seed.clear();
+    require(!user.empty() && (dynamic ? !seed.empty() : !password.empty()),
+            dynamic ? "请填写用户名和 TOTP 密钥" : "请填写用户名和密码");
+    if (dynamic)
+        require(seed.find_last_not_of('=') != string::npos && seed.find_last_not_of('=') >= 7,
+                "请输入有效的 Base32 密钥");
 }
 void Profile::validate() const {
     for (auto &s : {user, password, keyPassword, seed})
@@ -203,10 +263,7 @@ void Profile::validate() const {
                 "请填写分流 DNS IPv4 地址和域名");
     domainsOf(domains);
     if (bypass)
-        for (auto d : split(lower(bypassDomains), ',')) {
-            d = trim(d);
-            require(validDomain(d.starts_with("*.") ? d.substr(2) : d), "代理绕过域名格式错误");
-        }
+        proxyDomainsOf(bypassDomains);
     if (!probe.empty()) {
         auto pair = split(probe, ':');
         require(pair.size() == 2 && privateAddress(ipv4(pair[0])) &&

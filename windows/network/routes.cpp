@@ -7,14 +7,15 @@
 #include <netioapi.h>
 #include <icmpapi.h>
 
-int bestInterface(Ip ip) {
-
-    DWORD index = 0;
-    if (GetBestInterface(htonl(ip), &index) == NO_ERROR)
-        return int(index);
-
-    return 0;
+ExitPath bestPath(Ip ip) {
+    SOCKADDR_INET dest{}, source{};
+    dest.Ipv4 = endpoint(ip, 0);
+    MIB_IPFORWARD_ROW2 row{};
+    if (GetBestRoute2(nullptr, 0, nullptr, &dest, 0, &row, &source))
+        return {};
+    return {int(row.InterfaceIndex), row.DestinationPrefix.PrefixLength};
 }
+int bestInterface(Ip ip) { return bestPath(ip).index; }
 
 int localInterface(const Ip &address) {
     if (!address)
@@ -24,7 +25,10 @@ int localInterface(const Ip &address) {
         return 0;
     int index = 0;
     for (ULONG i = 0; i < table->NumEntries; i++)
-        if (ntohl(table->Table[i].Address.Ipv4.sin_addr.s_addr) == address)
+        // A disconnected TAP can retain a deprecated DHCP lease for months.
+        // Never resolve a new tunnel to that stale copy of the same address.
+        if (table->Table[i].DadState == IpDadStatePreferred &&
+            ntohl(table->Table[i].Address.Ipv4.sin_addr.s_addr) == address)
             index = table->Table[i].InterfaceIndex;
     FreeMibTable(table);
     return index;
@@ -73,12 +77,15 @@ vector<SystemRoute> routeTable(const Ip &local) {
     vector<SystemRoute> result;
 
     int index = localInterface(local);
-    std::set<int> vpn, virtualLinks;
+    std::set<int> live, vpn, virtualLinks;
     MIB_IF_TABLE2 *adapters = nullptr;
     if (GetIfTable2(&adapters))
         return {};
     for (ULONG i = 0; i < adapters->NumEntries; i++) {
         auto &row = adapters->Table[i];
+        if (row.OperStatus != IfOperStatusUp)
+            continue;
+        live.insert(row.InterfaceIndex);
         auto d = lower(text(row.Description) + " " + text(row.Alias));
         if (has(d, "openvpn") || has(d, "ovpn") || has(d, "tap-windows"))
             vpn.insert(row.InterfaceIndex);
@@ -94,14 +101,16 @@ vector<SystemRoute> routeTable(const Ip &local) {
         return {};
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const auto &entry = table->Table[i];
-        const auto &d = entry.DestinationPrefix;
-        if (!d.PrefixLength)
+        if (!live.contains(entry.InterfaceIndex))
             continue;
+        const auto &d = entry.DestinationPrefix;
+        // Keep default routes for Fake-IP ownership checks. Prefix::contains
+        // intentionally ignores /0 for regular grant and repair decisions.
         result.push_back(SystemRoute{{ntohl(d.Prefix.Ipv4.sin_addr.s_addr), d.PrefixLength},
                                      int(entry.InterfaceIndex) == index,
                                      entry.NextHop.Ipv4.sin_addr.s_addr == 0 &&
                                          !virtualLinks.contains(int(entry.InterfaceIndex)),
-                                     vpn.contains(int(entry.InterfaceIndex))});
+                                     vpn.contains(int(entry.InterfaceIndex)), int(entry.InterfaceIndex)});
     }
     FreeMibTable(table);
 

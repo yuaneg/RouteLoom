@@ -11,7 +11,13 @@ struct Prefix {
 struct SystemRoute {
     Prefix prefix;
     bool own, local, otherVpn;
+    int index = 0;
 };
+struct ExitPath {
+    int index = 0;
+    int length = 0;
+};
+ExitPath bestPath(Ip ip);
 vector<Prefix> repairs(const vector<Prefix> &grants, const vector<SystemRoute> &table, Ip peer);
 vector<SystemRoute> routeTable(const Ip &local);
 int bestInterface(Ip ip);

@@ -59,36 +59,66 @@ DnsSources systemResolvers() {
             if (ip && (ip >> 24) != 127 && (ip >> 24) < 224)
                 source.servers.push_back(ip);
         }
-        if (source.servers.empty())
-            continue;
         if (source.tunnel) {
-            source.egress =
-                bestInterface(0x01010101) == source.index || bestInterface(0xd0000001) == source.index;
-            if (!source.egress) {
-                if (sources.size() < 8)
-                    sources.push_back(source);
-                continue;
+            if (sources.size() < 8)
+                sources.push_back(source);
+            if (!source.servers.empty() && item->Ipv4Metric < tunnelMetric &&
+                bestInterface(source.servers.front()) == source.index) {
+                tunnelMetric = item->Ipv4Metric;
+                tunnel = source;
             }
+        } else if (!source.servers.empty() && item->FirstGatewayAddress && item->Ipv4Metric < primaryMetric) {
+            primaryMetric = item->Ipv4Metric;
+            primary = source;
         }
-        auto &metric = source.tunnel ? tunnelMetric : primaryMetric;
-        if (item->Ipv4Metric >= metric)
-            continue;
-        if (!source.tunnel && !item->FirstGatewayAddress)
-            continue;
-        if (source.tunnel) {
-            // A split-only virtual adapter is not a general DNS exit.
-            if (bestInterface(0x01010101) != source.index && bestInterface(0xd0000001) != source.index)
-                continue;
-        }
-        metric = item->Ipv4Metric;
-        (source.tunnel ? tunnel : primary) = source;
     }
-    if (!tunnel.servers.empty())
-        sources.insert(sources.begin(), tunnel);
+    // Follow the actual system DNS route, not a public IP that might
+    // have its own unrelated /32. A tunnel without DNS can carry it too.
+    if (!primary.servers.empty()) {
+        auto server = primary.servers.front();
+        auto index = bestInterface(server);
+        tunnel = {};
+        auto found = std::find_if(sources.begin(), sources.end(), [&](auto &s) { return s.index == index; });
+        if (found != sources.end()) {
+            tunnel = *found;
+            if (tunnel.servers.empty())
+                tunnel.servers.push_back(server);
+            tunnel.egress = true;
+        }
+    } else if (tunnel.index)
+        tunnel.egress = true;
+    std::erase_if(sources, [&](auto &s) { return s.servers.empty() || s.index == tunnel.index; });
     if (!primary.servers.empty())
-        sources.insert(sources.begin() + (!tunnel.servers.empty() ? 1 : 0), primary);
+        sources.insert(sources.begin(), primary);
+    if (tunnel.egress)
+        sources.insert(sources.begin(), tunnel);
 
     return sources;
+}
+void DnsLine::extendRoutes(Ip gateway) {
+    if (!full && only.empty() && domains.empty())
+        return;
+    for (Ip server : servers) {
+        if (server == local || server == gateway ||
+            std::any_of(routes.begin(), routes.end(), [&](auto r) { return r.contains(server); }))
+            continue;
+        if (auto host = parseRoute("route " + ipText(server)); host && routes.size() < 128)
+            routes.push_back(*host);
+    }
+}
+DnsLine DnsLine::reachable(const vector<Prefix> &effective, Ip gateway) const {
+    auto line = *this;
+    line.routes = effective;
+    std::erase_if(line.servers, [&](Ip ip) {
+        return ip != gateway && std::none_of(effective.begin(), effective.end(),
+                                             [&](Prefix r) { return r.contains(ip); });
+    });
+    // Retain user pins even without a usable upstream: never leak their requests.
+    if (line.servers.empty()) {
+        line.domains.clear();
+        line.full = false;
+    }
+    return line;
 }
 void DnsLine::observe(string option) {
     auto v = split(option);
@@ -114,12 +144,14 @@ void DnsLine::observe(string option) {
                 servers.push_back(r->base);
         } else if (kind == "DOMAIN" || kind == "DOMAIN-SEARCH" || kind == "ADAPTER_DOMAIN_SUFFIX" ||
                    kind == "resolve-domains" || kind == "search-domains") {
-            try {
-                for (auto &d : domainsOf(v[i]))
-                    if (domains.size() < 16 && std::find(domains.begin(), domains.end(), d) == domains.end())
-                        domains.push_back(d);
-            } catch (const std::exception &) {
-            }
+            // A pushed search suffix can be a single label. Only user-entered
+            // rules and automatic proxy exceptions require a full domain.
+            auto d = lower(v[i]);
+            while (d.ends_with('.'))
+                d.pop_back();
+            if (domains.size() < 16 && validDomain(d) &&
+                std::find(domains.begin(), domains.end(), d) == domains.end())
+                domains.push_back(std::move(d));
         }
     }
 }

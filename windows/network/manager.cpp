@@ -15,6 +15,61 @@ void subtract(Prefix grant, Prefix cut, vector<Prefix> &out) {
     }
 }
 } // namespace
+// Predict the route after withdrawing only this connection's lease. A DNS
+// observation alone never authorizes withdrawing a real business route.
+vector<Prefix> verifiedExclusions(const vector<SyntheticPool> &pools, const vector<SystemRoute> &table,
+                                  const vector<Prefix> &grants, const vector<Ip> &reserved, int own) {
+    vector<Prefix> out;
+    if (!own)
+        return out;
+    for (auto [pool, iface] : pools) {
+        if (!iface || iface == own || !pool.length)
+            continue;
+        for (auto grant : grants) {
+            auto overlap = grant.length > pool.length ? grant : pool;
+            if (!grant.contains(overlap.base) || !pool.contains(overlap.base))
+                continue;
+            int best = -1;
+            for (const auto &row : table) {
+                auto p = row.prefix;
+                if (row.index == iface && p.length <= overlap.length &&
+                    (!p.length || p.contains(overlap.base)))
+                    best = std::max(best, p.length);
+            }
+            if (best < 0)
+                continue;
+            vector<Prefix> fragments{overlap};
+            auto keep = [&](Prefix cut) {
+                vector<Prefix> next;
+                for (auto p : fragments)
+                    subtract(p, cut, next);
+                fragments.swap(next);
+            };
+            for (auto ip : reserved)
+                if (ip && overlap.contains(ip))
+                    keep({ip, 32});
+            for (const auto &row : table) {
+                if (row.own || row.index == own || row.index == iface || row.prefix.length < best)
+                    continue;
+                if (!row.prefix.length) {
+                    fragments.clear();
+                    break;
+                }
+                if (row.prefix.contains(overlap.base) || overlap.contains(row.prefix.base))
+                    keep(row.prefix);
+                if (fragments.empty() || fragments.size() > 128)
+                    break;
+            }
+            if (fragments.size() <= 128)
+                out.insert(out.end(), fragments.begin(), fragments.end());
+        }
+    }
+    std::sort(out.begin(), out.end(), [](Prefix a, Prefix b) {
+        return std::tie(a.base, a.length) < std::tie(b.base, b.length);
+    });
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
 vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vector<Prefix> &blocked,
                               bool install) {
     vector<Prefix> result;
@@ -40,7 +95,8 @@ vector<Prefix> allocateRoutes(const Claims &claims, const string &id, const vect
                                                   [&](Prefix f) {
                                                       return f.length >= r.length && r.contains(f.base);
                                                   }))) ||
-                        (r.length == grant.length && other.order < own.order))
+                        (r.length == grant.length &&
+                         std::tie(other.order, key) < std::tie(own.order, id)))
                         exclude(r);
         for (auto r : fragments)
             if (std::find(result.begin(), result.end(), r) == result.end())

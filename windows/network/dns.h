@@ -1,6 +1,7 @@
 #pragma once
 #include "manager.h"
 #include "forward/fake.h"
+#include <future>
 struct DnsLine {
     string id;
     uint64_t order = 0;
@@ -13,6 +14,8 @@ struct DnsLine {
     vector<Prefix> routes;
     bool full = false, tunnel = false;
     Prefix synthetic{};
+    void extendRoutes(Ip gateway);
+    DnsLine reachable(const vector<Prefix> &, Ip gateway) const;
     void observe(string);
     int scope(const string &) const;
 };
@@ -25,6 +28,18 @@ struct Packet {
     vector<Ip> ips;
 };
 Packet inspect(const string &bytes, const string &request = {});
+class PendingDns {
+    struct Flight {
+        string wire;
+        std::shared_future<string> answer;
+    };
+    using Key = std::tuple<uint64_t, string, unsigned, bool>;
+    std::mutex mutex;
+    std::map<Key, Flight> pending;
+  public:
+    string lookup(uint64_t revision, const Packet &, bool stream, const string &query,
+                  uint64_t deadline, std::function<string()> exchange);
+};
 class DnsRelay {
     std::mutex lock, lifecycle;
     void shutdownRelay();
@@ -32,6 +47,7 @@ class DnsRelay {
     DnsSources base;
     std::function<DnsSources()> discover;
     std::map<string, std::pair<string, uint64_t>> preferences;
+    PendingDns pending;
     std::map<string, std::set<Ip>> targets;
     uint64_t revision = 0, probeDue = 0;
     std::map<int, PassiveProbe> hints;
@@ -49,7 +65,7 @@ class DnsRelay {
     unsigned short port() const;
     void leave(const string &);
     void update(DnsLine);
-    vector<Prefix> pools();
+    vector<SyntheticPool> pools();
     vector<Ip> take(const string &);
     string owner(const string &);
 };

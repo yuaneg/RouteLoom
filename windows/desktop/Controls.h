@@ -3,6 +3,10 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+// The Win32 macro collides with the WinUI animation clock projection.
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>

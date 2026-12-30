@@ -148,7 +148,19 @@ string readKey(const wstring &, const wstring &, string fallback = {});
 void writeKey(const wstring &, const wstring &, const string &, DWORD type = REG_SZ);
 void eraseKey(const wstring &, const wstring &);
 void applyBypass(Strings);
-bool addAdapter();
+bool addAdapter(bool tap);
 inline const wstring settings = L"Software\\RouteLoom\\RouteLoom";
 
 bool provisionAdapter(bool tap);
+// A named TAP stays assigned to a single session across route adjustments.
+// No adapter name is taken from imported profiles or management log text.
+class TapLease {
+    unsigned slot = 0;
+  public:
+    TapLease() = default;
+    TapLease(const TapLease &) = delete;
+    ~TapLease();
+    static unsigned number(std::string_view alias);
+    std::optional<string> acquire(const std::map<unsigned, bool> &adapters);
+    std::optional<string> acquire();
+};
