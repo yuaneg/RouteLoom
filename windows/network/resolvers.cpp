@@ -61,6 +61,15 @@ DnsSources systemResolvers() {
         }
         if (source.servers.empty())
             continue;
+        if (source.tunnel) {
+            source.egress =
+                bestInterface(0x01010101) == source.index || bestInterface(0xd0000001) == source.index;
+            if (!source.egress) {
+                if (sources.size() < 8)
+                    sources.push_back(source);
+                continue;
+            }
+        }
         auto &metric = source.tunnel ? tunnelMetric : primaryMetric;
         if (item->Ipv4Metric >= metric)
             continue;
@@ -75,9 +84,9 @@ DnsSources systemResolvers() {
         (source.tunnel ? tunnel : primary) = source;
     }
     if (!tunnel.servers.empty())
-        sources.push_back(tunnel);
+        sources.insert(sources.begin(), tunnel);
     if (!primary.servers.empty())
-        sources.push_back(primary);
+        sources.insert(sources.begin() + (!tunnel.servers.empty() ? 1 : 0), primary);
 
     return sources;
 }

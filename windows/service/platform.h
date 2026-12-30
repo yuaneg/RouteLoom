@@ -150,3 +150,5 @@ void eraseKey(const wstring &, const wstring &);
 void applyBypass(Strings);
 bool addAdapter();
 inline const wstring settings = L"Software\\RouteLoom\\RouteLoom";
+
+bool provisionAdapter(bool tap);

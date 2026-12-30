@@ -1,0 +1,20 @@
+#pragma once
+#include "routes.h"
+
+// One plan per active session. Keep original grants separate from the
+// fragments actually installed so a retiring line can return its range.
+struct Claim {
+    uint64_t order;
+    vector<Prefix> grants;
+};
+using Claims = std::map<string, Claim>;
+vector<Prefix> allocateRoutes(const Claims &, const string &, const vector<Prefix> &blocked);
+class RouteManager {
+    std::mutex mutex;
+    Claims active;
+
+  public:
+    void publish(const string &, Claim);
+    void release(const string &);
+    vector<Prefix> plan(const string &, const vector<Prefix> &blocked);
+};

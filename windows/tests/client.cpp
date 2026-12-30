@@ -143,6 +143,7 @@ void testUpdates() {
     reject([] { updateTag("https://github.com/yuaneg/RouteLoom/releases/tag/v2.0.31-rc"); });
 }
 } // namespace
+void testMulti();
 int main(int argc, char **argv) try {
     winrt::init_apartment();
     WSADATA data;
@@ -195,6 +196,7 @@ int main(int argc, char **argv) try {
     require(argc == 1, "Unknown test");
     testDns();
     testNetwork();
+    testMulti();
     testUpdates();
     require(otp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1) == "287082", "TOTP");
     require(protect(protect("test", true), false) == "test", "DPAPI");

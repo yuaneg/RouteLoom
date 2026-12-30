@@ -1,0 +1,56 @@
+#include "network/forward/multi.h"
+void testMulti() {
+    auto broad = *parseRoute("route 10.0.0.0 255.0.0.0"), child = *parseRoute("route 10.20.0.0 255.255.0.0");
+    RouteManager manager;
+    manager.publish("z", {1, {broad}});
+    manager.publish("a", {2, {broad, child}});
+    auto covers = [](const vector<Prefix> &routes, Ip ip) {
+        return std::any_of(routes.begin(), routes.end(), [&](auto r) { return r.contains(ip); });
+    };
+    auto lan = *parseRoute("route 10.30.1.0 255.255.255.0");
+    auto z = manager.plan("z", {lan}), a = manager.plan("a", {lan});
+    require(covers(z, ipv4("10.40.0.1")) && !covers(z, lan.base) && !covers(z, child.base) &&
+                a == vector<Prefix>{child},
+            "shared route ownership");
+    manager.release("z");
+    require(covers(manager.plan("a", {}), lan.base), "route handoff");
+    DnsLine first, second, local;
+    first.id = "z";
+    first.routes = {broad};
+    first.order = 1;
+    second.id = "a";
+    second.routes = {child};
+    second.order = 2;
+    local.id = "system";
+    std::map<string, DnsLine> lines{{"z", first}, {"a", second}};
+    auto reply = [](string address) {
+        Packet p;
+        p.positive = true;
+        p.ips = {ipv4(address)};
+        return Answer{"ok", p};
+    };
+    std::atomic<int> calls = 0;
+    auto ask = [&](auto &line, uint64_t until) {
+        ++calls;
+        return reply(line.id == "a" ? "10.20.1.1" : line.id == "z" ? "10.1.1.1" : "8.8.8.8");
+    };
+    auto result = chooseAnswer(lines, {local, first, second}, "", false, 1, ask);
+    require(result.source == "a" && calls == 3, "most specific DNS owner");
+    calls = 0;
+    result = chooseAnswer(lines, {local, first, second}, "a", false, 1, ask);
+    require(result.reused && calls == 1, "private DNS preference");
+    auto changed = [&](auto &l, uint64_t until) { return l.id == "a" ? reply("8.8.8.8") : ask(l, until); };
+    result = chooseAnswer(lines, {local, first, second}, "a", false, 1, changed);
+    require(!result.reused && result.source == "z", "preference relearning");
+    result = chooseAnswer(lines, {first}, "", true, 1, [](auto &, auto) { return Answer{}; });
+    require(result.answer.raw.empty(), "restricted lookup failed closed");
+    local.egress = true;
+    local.tunnel = true;
+    local.synthetic = broad;
+    result =
+        chooseAnswer(lines, {local, second}, "", false, 1, [&](auto &, auto) { return reply("10.20.1.1"); });
+    require(result.source == "a", "synthetic pool isolation");
+    result = chooseAnswer(lines, {local, first}, "", false, 1,
+                          [&](auto &l, auto) { return l.egress ? Answer{} : reply("8.8.8.8"); });
+    require(result.failedExit && result.answer.raw.empty(), "proxy outage");
+}

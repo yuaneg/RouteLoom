@@ -25,6 +25,10 @@ enum class Cause { unknown, network, auth, config };
 Cause classify(const string &);
 class Session {
     DnsRelay *relay;
+    inline static std::atomic<uint64_t> nextOrder{0};
+    const uint64_t order = ++nextOrder;
+    std::optional<vector<Prefix>> installed;
+    bool adjusting = false, adapterTried = false;
     mutable std::mutex lock;
     Snapshot state;
     std::optional<string> answer;

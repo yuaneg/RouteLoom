@@ -113,10 +113,13 @@ void Session::start() {
     worker = std::jthread([this, p = profile](std::stop_token token) { run(p, token); });
 }
 void Session::run(Profile p, std::stop_token stop) {
+    installed.reset();
+    adapterTried = false;
     int delay = 3, attempts = 0;
     bool established = false;
     string extra, learned;
     while (!stop.stop_requested()) {
+        adjusting = false;
         Cause cause = Cause::unknown;
         string error;
         try {
@@ -127,8 +130,14 @@ void Session::run(Profile p, std::stop_token stop) {
             error = "系统调用失败";
             cause = Cause::config;
         }
-        if (relay)
+        if (relay) {
             relay->leave(p.id);
+            if (!adjusting) {
+                relay->manager.release(p.id);
+                installed.reset();
+                extra.clear();
+            }
+        }
         {
             std::lock_guard g(lock);
             if (state.online)
@@ -153,6 +162,8 @@ void Session::run(Profile p, std::stop_token stop) {
             delay = std::min(60, delay * 2);
     }
     std::lock_guard g(lock);
+    if (relay)
+        relay->manager.release(p.id);
     state.active = false;
     if (stop.stop_requested())
         state.status = "已断开";
@@ -186,8 +197,10 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
     auto data = p.config();
     DnsLine dns;
     dns.id = p.id;
+    dns.order = order;
     dns.only = domainsOf(p.domains);
     Ip gateway = 0, peer = 0;
+    bool publishedPlan = false;
     bool noPull = false, compatible = true;
     vector<std::pair<string, bool>> filters;
     auto observe = [&](string option, bool pushed) {
@@ -234,7 +247,21 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
     bool smart = compatible && relay && relay->join(dns);
     if (smart)
         data += "dns server -128 address 127.0.0.1\n";
-    data += extra;
+    if (installed) {
+        // OpenVPN still owns installation and cleanup. Do not edit another
+        // tunnel's table or grant the elevated helper new permissions.
+        string filtered = "pull-filter ignore \"route \"\n";
+        for (auto &option : split(data, '\n')) {
+            auto clean = option;
+            std::replace(clean.begin(), clean.end(), '\t', ' ');
+            if (!parseRoute(clean))
+                filtered += option + "\n";
+        }
+        for (auto r : *installed)
+            filtered += r.directive();
+        data = std::move(filtered);
+    } else
+        data += extra;
     if (prepare)
         prepare(data);
     Management m;
@@ -314,7 +341,16 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
             if (has(line, "All ovpn-dco adapters") || has(line, "All TAP-Windows") ||
                 has(line, "There are no available TAP-Windows")) {
                 cause = Cause::config;
-                throw std::runtime_error("虚拟网卡不足，请在设置中添加网卡");
+                if (!adapterTried && !stop.stop_requested()) {
+                    adapterTried = true;
+                    bool tap = has(line, "TAP-Windows");
+                    status("正在等待添加并发网卡授权");
+                    if (provisionAdapter(tap)) {
+                        restart = true;
+                        return;
+                    }
+                }
+                throw std::runtime_error("虚拟网卡不足，请检查驱动或添加并发网卡");
             }
             if (line.starts_with(">PASSWORD:Need 'Auth'"))
                 authorize(has(line, " SC:"));
@@ -355,6 +391,8 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                     dns.local = ipv4(at(v, 3));
                     peer = ipv4(at(v, 4));
                     dns.index = localInterface(dns.local);
+                    if (relay)
+                        relay->manager.publish(p.id, {order, dns.routes});
                     if (smart)
                         relay->update(dns);
                     std::lock_guard g(lock);
@@ -413,10 +451,46 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                     status("已连接");
             }
         }
-        if (p.repair && dns.index && now >= monitor) {
+        if (now >= monitor && dns.local) {
+            if (!dns.index) {
+                dns.index = localInterface(dns.local);
+                if (dns.index && smart)
+                    relay->update(dns);
+            }
+            if (!dns.index) {
+                monitor = now + 2000;
+                continue;
+            }
             monitor = now + 2000;
             auto table = routeTable(dns.local);
-            auto plan = repairs(dns.routes, table, peer);
+            auto grants = dns.routes;
+            if (relay && !table.empty()) {
+                vector<Prefix> blocked;
+                for (auto &e : table)
+                    if (!e.own && e.local && !e.otherVpn)
+                        blocked.push_back(e.prefix);
+                if (peer)
+                    blocked.push_back({peer, 32});
+                auto selected = relay->manager.plan(p.id, blocked);
+                if (selected != (installed ? *installed : grants)) {
+                    installed = std::move(selected);
+                    extra.clear();
+                    adjusting = true;
+                    restart = true;
+                    status("正在重新分配多线路路由");
+                    return;
+                }
+                grants = std::move(selected);
+                if (smart && !publishedPlan && dns.routes != grants) {
+                    publishedPlan = true;
+                    auto effective = dns;
+                    effective.routes = grants;
+                    relay->update(effective);
+                }
+            }
+            if (!p.repair)
+                continue;
+            auto plan = repairs(grants, table, peer);
             auto pools = smart ? relay->pools() : vector<Prefix>{};
             if (smart)
                 for (auto ip : relay->take(p.id))
@@ -427,18 +501,21 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                 if (std::any_of(pools.begin(), pools.end(),
                                 [&](auto pool) { return pool.contains(r.base) || r.contains(pool.base); }))
                     continue;
-                if (guard.refine(r, dns.routes, table, dns.local, peer, dns.index))
+                if (guard.refine(r, grants, table, dns.local, peer, dns.index))
                     continue;
                 unresolved = true;
                 auto rule = r.directive();
-                if (attempts < 2 && !has(extra, rule) && std::count(extra.begin(), extra.end(), '\n') < 128 &&
+                if (!installed && attempts < 2 && !has(extra, rule) &&
+                    std::count(extra.begin(), extra.end(), '\n') < 128 &&
                     std::find(dns.routes.begin(), dns.routes.end(), r) != dns.routes.end()) {
                     extra += rule;
                     restart = true;
                 }
             }
-            if (restart)
+            if (restart) {
+                adjusting = true;
                 ++attempts;
+            }
             if (unresolved)
                 status("已连接，部分路由冲突");
         }
