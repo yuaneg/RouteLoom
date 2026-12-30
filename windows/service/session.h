@@ -26,7 +26,8 @@ Cause classify(const string &);
 class Session {
     DnsRelay *relay;
     inline static std::atomic<uint64_t> nextOrder{0};
-    const uint64_t order = ++nextOrder;
+    uint64_t order = 0;
+    string replacementFilters;
     std::optional<vector<Prefix>> installed;
     bool adjusting = false, adapterTried = false;
     mutable std::mutex lock;

@@ -10,6 +10,11 @@ void testMulti() {
     require(pool.length == 15 && sample == 4, "benchmark pool");
     require(!confirmPool([](string) { return ipv4("10.0.0.4"); }).length, "fixed reply is not a pool");
     auto broad = *parseRoute("route 10.0.0.0 255.0.0.0"), child = *parseRoute("route 10.20.0.0 255.255.0.0");
+    require(routeFilter("route 10.0.0.0 255.0.0.0") == "pull-filter ignore \"route 10.0.0.0 255.0.0.0\"\n" &&
+                routeFilter("route 10.0.0.0 255.0.0.0 net_gateway").empty() &&
+                routeFilter("route 8.8.0.0 255.255.0.0").empty() &&
+                routeFilter("route 10.0.0.0 255.0.0.0 vpn_gateway\"").empty(),
+            "selective pushed route filters");
     RouteManager manager;
     manager.publish("z", {1, {broad}});
     manager.publish("a", {2, {broad, child}});

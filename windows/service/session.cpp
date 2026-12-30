@@ -109,6 +109,7 @@ void Session::start() {
         state.status = "正在连接";
         answer.reset();
     }
+    order = ++nextOrder;
     restart = false;
     worker = std::jthread([this, p = profile](std::stop_token token) { run(p, token); });
 }
@@ -200,6 +201,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
     dns.order = order;
     dns.only = domainsOf(p.domains);
     Ip gateway = 0, peer = 0;
+    string pushedRoutes;
     vector<Prefix> publishedPlan, previousPools;
     bool noPull = false, compatible = true;
     vector<std::pair<string, bool>> filters;
@@ -235,8 +237,14 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
             compatible = false;
         if (auto r = parseRoute(option);
             r && dns.routes.size() < 128 &&
-            std::find(dns.routes.begin(), dns.routes.end(), *r) == dns.routes.end())
+            std::find(dns.routes.begin(), dns.routes.end(), *r) == dns.routes.end()) {
             dns.routes.push_back(*r);
+        }
+        if (pushed && at(words, 0) == "route" && pushedRoutes.size() < 16384) {
+            auto filter = routeFilter(option);
+            if (!filter.empty() && !has(pushedRoutes, filter))
+                pushedRoutes += filter;
+        }
         if (at(words, 0) == "route-gateway")
             gateway = ipv4(at(words, 1));
         if (!pushed || p.dns.empty())
@@ -250,7 +258,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
     if (installed) {
         // OpenVPN still owns installation and cleanup. Do not edit another
         // tunnel's table or grant the elevated helper new permissions.
-        string filtered = "pull-filter ignore \"route \"\n";
+        string filtered = replacementFilters;
         for (auto &option : split(data, '\n')) {
             auto clean = option;
             std::replace(clean.begin(), clean.end(), '\t', ' ');
@@ -474,6 +482,7 @@ void Session::connectOnce(Profile p, std::stop_token stop, Cause &cause, bool &e
                     blocked.push_back({peer, 32});
                 auto selected = relay->manager.plan(p.id, blocked);
                 if (selected.install != (installed ? *installed : grants)) {
+                    replacementFilters = pushedRoutes;
                     installed = std::move(selected.install);
                     extra.clear();
                     adjusting = true;

@@ -22,3 +22,6 @@ class RouteManager {
     void release(const string &);
     RoutePlan plan(const string &, const vector<Prefix> &blocked);
 };
+
+// Only suppress routes replaced by the coordinator. Keep unrelated pushes.
+string routeFilter(const string &option);

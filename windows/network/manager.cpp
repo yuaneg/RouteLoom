@@ -63,3 +63,9 @@ RoutePlan RouteManager::plan(const string &id, const vector<Prefix> &blocked) {
     // session's narrower routes must not reconnect the broad tunnel.
     return {allocateRoutes(active, id, blocked), allocateRoutes(active, id, blocked, true)};
 }
+string routeFilter(const string &option) {
+    if (!parseRoute(option) || !option.starts_with("route ") || option.size() > 180 ||
+        option.find_first_not_of("0123456789. _abcdefghijklmnopqrstuvwxyz") != string::npos)
+        return {};
+    return "pull-filter ignore \"" + option + "\"\n";
+}
