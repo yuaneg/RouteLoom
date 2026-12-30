@@ -251,9 +251,9 @@ pub(super) fn resolve(
     let proxy_mode = base.extra.egress.is_some();
     if !proxy_mode {
         sources.extend(base.extra.tunnels.keys().copied().map(Target::Tunnel));
-        if !base.servers.is_empty() {
-            sources.push(Target::Native);
-        }
+    }
+    if (!proxy_mode || is_a) && !base.servers.is_empty() {
+        sources.push(Target::Native);
     }
     if let Some(proxy) = base.extra.egress {
         sources.push(Target::Egress(proxy));
@@ -317,6 +317,7 @@ pub(super) fn resolve(
             query.health.preferences.lock().unwrap().hosts.remove(host);
         }
     }
+    let mut native_fallback = None;
     let mut consider = |source, answer: Option<Answer>| {
         observed(source, answer.is_some());
         let Some(answer) = answer else {
@@ -338,9 +339,11 @@ pub(super) fn resolve(
             }
         }
         let score = rank(lines, source, &answer.1, &paths);
-        // In proxy mode only a routed VPN answer may replace Egress,
-        // including when Egress returns NXDOMAIN or an empty answer.
-        if proxy_mode && matches!(source, Source::Vpn(_)) && score.prefix == 0 {
+        // Only a route match can displace a valid proxy response, even NXDOMAIN.
+        if proxy_mode && score.prefix == 0 && !matches!(source, Source::Egress(_)) {
+            if source == Source::Native {
+                native_fallback = Some(answer);
+            }
             return;
         }
         if best
@@ -391,10 +394,13 @@ pub(super) fn resolve(
             }
         }
     }
-    // Defer the native query until both the VPN and proxy paths fail.
-    // Never learn the fallback as a preference over a recovered proxy.
+    // Reuse the parallel A response. Other record types still query on failure.
     if proxy_mode && best.is_none() && !base.servers.is_empty() {
-        let answer = Target::Native.ask(query);
+        let answer = if is_a {
+            native_fallback
+        } else {
+            Target::Native.ask(query)
+        };
         query.health.record(answer.is_some());
         return answer.map(|a| (a, None));
     }

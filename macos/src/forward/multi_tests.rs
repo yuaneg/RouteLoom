@@ -323,7 +323,7 @@ fn egress_public_fake_ip_and_real_ip_do_not_override_vpn_routes() {
     assert_eq!(ask(&lines, &health), [1, 2, 3, 4]);
     assert_eq!(
         (local.count(), proxy.count(), a.count(), b.count()),
-        (0, 2, 2, 2)
+        (2, 2, 2, 2)
     );
     *b.result.lock().unwrap() = Reply::Ip(B);
     *proxy.result.lock().unwrap() = Reply::Ip(fake);
@@ -332,7 +332,7 @@ fn egress_public_fake_ip_and_real_ip_do_not_override_vpn_routes() {
     assert_eq!(ask(&lines, &health), B);
     assert_eq!(
         (local.count(), proxy.count(), a.count(), b.count()),
-        (0, 3, 3, 4)
+        (3, 3, 3, 4)
     );
     lines[0] = a.vpn("9.9.9.9/32", 3);
     assert_eq!(ask(&lines, &health), [9, 9, 9, 9]);
@@ -355,21 +355,21 @@ fn egress_unavailable_falls_back_recovers_and_respects_scopes() {
     *proxy.result.lock().unwrap() = Reply::Ip([9, 9, 9, 9]);
     assert_eq!(ask(&lines), Some([9, 9, 9, 9]));
     assert!(!h.degraded());
-    assert_eq!((local.count(), proxy.count()), (2, 3));
+    assert_eq!((local.count(), proxy.count()), (3, 3));
     Arc::get_mut(&mut lines[0])
         .unwrap()
         .dns
         .only
         .push(HOST.into());
     assert_eq!(ask(&lines), None);
-    assert_eq!((local.count(), proxy.count()), (2, 3));
+    assert_eq!((local.count(), proxy.count()), (3, 3));
     let l = Arc::get_mut(&mut lines[0]).unwrap();
     l.dns.only.clear();
     l.dns.full = false;
     assert_eq!(ask(&lines), Some([9, 9, 9, 9]));
     Arc::get_mut(&mut lines[0]).unwrap().dns.native_only = true;
     assert_eq!(ask(&lines), Some(PUBLIC));
-    assert_eq!((local.count(), proxy.count()), (3, 4));
+    assert_eq!((local.count(), proxy.count()), (5, 4));
 }
 
 #[test]
@@ -444,15 +444,21 @@ fn concurrent_identical_questions_keep_their_ids_and_use_egress() {
 }
 
 #[test]
-fn egress_does_not_consult_native_even_when_native_knows_a_routed_ip() {
+fn native_host_route_beats_proxy_fake_ip_without_vpn_dns() {
     let proxy = Mock::new(Reply::Ip([198, 18, 0, 7]));
-    let local = Mock::new(Reply::Ip([8, 8, 8, 8]));
-    let mut line = line("private.test", "8.8.8.8/32", false);
-    Arc::get_mut(&mut line).unwrap().dns.multi = true;
+    let local = Mock::new(Reply::Ip([203, 0, 113, 42]));
+    let mut line = line("private.test", "203.0.113.42/32", false);
+    let dns = &mut Arc::get_mut(&mut line).unwrap().dns;
+    dns.multi = true;
+    dns.servers.clear();
     let lines = vec![line];
-    let (_, answer) = via_proxy(&lines, &proxy, &local, &Arc::default()).unwrap();
+    let health = Arc::default();
+    let (_, answer) = via_proxy(&lines, &proxy, &local, &health).unwrap();
+    assert_eq!(addresses(&answer).next(), Some(Ip::new(203, 0, 113, 42)));
+    *local.result.lock().unwrap() = Reply::Ip([203, 0, 113, 43]);
+    let (_, answer) = via_proxy(&lines, &proxy, &local, &health).unwrap();
     assert_eq!(addresses(&answer).next(), Some(Ip::new(198, 18, 0, 7)));
-    assert_eq!((local.count(), proxy.count()), (0, 1));
+    assert_eq!((local.count(), proxy.count()), (2, 2));
 }
 
 #[test]
@@ -472,7 +478,7 @@ fn egress_negative_answers_are_final_unless_vpn_has_a_route() {
     *vpn.result.lock().unwrap() = Reply::Ip(A);
     *proxy.result.lock().unwrap() = Reply::Error(2);
     assert_eq!(addresses(&ask()).next(), Some(Ip::from(A)));
-    assert_eq!(local.count(), 0);
+    assert_eq!(local.count(), 3);
 }
 
 #[test]
@@ -584,5 +590,5 @@ fn only_external_answers_request_background_validation() {
     via_proxy(&lines, &proxy, &local, &health).unwrap();
     assert!(health.passive.lock().unwrap().begin(Instant::now()));
     assert!(health.pools.lock().unwrap().is_empty());
-    assert_eq!(local.count(), 0);
+    assert_eq!(local.count(), 2);
 }

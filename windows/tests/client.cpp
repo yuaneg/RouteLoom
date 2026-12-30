@@ -187,6 +187,69 @@ private slots:
         QCOMPARE(relay.owner("app.corp.test"), QString("other"));
         relay.leave("other");
     }
+    void directDnsAlongsideSystemExit() {
+        QUdpSocket primary, tunnel, client;
+        QByteArray real = QByteArray::fromHex("cb00712a");
+        QByteArray fake = QByteArray::fromHex("c6120021");
+        int direct = 0, system = 0;
+        auto listen = [&](QUdpSocket &server, int &hits, QByteArray &ip) {
+            QVERIFY(server.bind(QHostAddress::LocalHost, 0));
+            connect(&server, &QUdpSocket::readyRead, &server, [&] {
+                while (server.hasPendingDatagrams()) {
+                    auto packet = server.receiveDatagram();
+                    auto bytes = packet.data();
+                    if (bytes.contains("invalid")) continue;
+                    ++hits;
+                    bytes[2] = char(0x81);
+                    if (ip.size() == 4) {
+                        bytes[7] = 1;
+                        bytes += QByteArray::fromHex("c00c000100010000003c0004") + ip;
+                    } else {
+                        bytes[3] = ip.at(0);
+                    }
+                    server.writeDatagram(bytes, packet.senderAddress(), quint16(packet.senderPort()));
+                }
+            });
+        };
+        listen(primary, direct, real);
+        listen(tunnel, system, fake);
+        DnsLine native;
+        native.id = "physical";
+        native.local = QHostAddress::LocalHost;
+        native.servers = {native.local};
+        native.port = primary.localPort();
+        auto exit = native;
+        exit.id = "system";
+        exit.tunnel = true;
+        exit.port = tunnel.localPort();
+        DnsRelay relay([&] { return DnsSources{exit, native}; });
+        DnsLine vpn;
+        vpn.id = "business";
+        vpn.routes = {{0xcb00712au, 32}};
+        QVERIFY(relay.join(vpn, 0));
+        auto ask = [&] {
+            auto bytes = QByteArray::fromHex("1234010000010000000000000364657604746573740000010001");
+            QCOMPARE(client.writeDatagram(bytes, QHostAddress::LocalHost, relay.port()), bytes.size());
+            QTRY_VERIFY_WITH_TIMEOUT(client.hasPendingDatagrams(), 3000);
+        };
+        ask();
+        QCOMPARE(client.receiveDatagram().data().right(4), real);
+        real = QByteArray::fromHex("cb00712b");
+        ask();
+        QCOMPARE(client.receiveDatagram().data().right(4), fake);
+        fake = QByteArray(1, char(3)); // NXDOMAIN
+        ask();
+        QCOMPARE(client.receiveDatagram().data().at(3) & 15, 3);
+        fake = QByteArray(1, char(2)); // SERVFAIL
+        ask();
+        QCOMPARE(client.receiveDatagram().data().right(4), real);
+        vpn.only = {"dev.test"};
+        relay.update(vpn);
+        ask();
+        QCOMPARE(client.receiveDatagram().data().at(3) & 15, 2);
+        QCOMPARE(direct, 4);
+        QCOMPARE(system, 4);
+    }
     void syntheticDnsProbe() {
         for (bool fake : {false,true}) {
             QUdpSocket tunnel;

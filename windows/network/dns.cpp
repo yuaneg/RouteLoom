@@ -304,7 +304,9 @@ void DnsRelay::query(QByteArray request, bool stream, Reply send) {
         const auto &line = lines[restricted];
         if (!line.servers.isEmpty() && !line.local.isNull()) targets << line;
     } else {
-        if (proxy) targets << base.first();
+        // Keep the system exit and the interface-bound primary resolver
+        // distinct even when they advertise the same server address.
+        if (proxy && q.kind != 1) targets << base.first();
         else targets = base;
         for (const auto &line : lines)
             if (line.full && !line.servers.isEmpty() && !line.local.isNull() && targets.size() < 12)
@@ -352,9 +354,10 @@ void DnsRelay::query(QByteArray request, bool stream, Reply send) {
                     }
                 }
             }
-            auto rank = Rank{length, own, bool(m.truncated), bool(m.positive), fake, !vpn, -i};
-            // A proxy's negative answer still wins over an unrelated public
-            // result from the VPN. Only a granted business route can replace it.
+            // A primary answer without a grant is only a fallback, below
+            // even a negative proxy answer. A matching /32 still wins.
+            const bool fallback = proxy && q.kind == 1 && !vpn && !line.tunnel && !length;
+            auto rank = Rank{fallback ? -1 : length, own, bool(m.truncated), bool(m.positive), fake, !vpn, -i};
             if (!a.raw.isEmpty() && (!proxy || !vpn || !restricted.isEmpty() || length || q.kind != 1)
                 && (round->winner.raw.isEmpty() || rank > round->score)) {
                 round->winner = std::move(a);
@@ -370,7 +373,8 @@ void DnsRelay::query(QByteArray request, bool stream, Reply send) {
                 return send(failure(request));
             }
             if (q.kind == 1) preferences.remove(host);
-            if (restricted.isEmpty() && q.kind == 1 && answer.packet.positive && answer.packet.ttl
+            if (restricted.isEmpty() && q.kind == 1 && std::get<0>(round->score) >= 0
+                && answer.packet.positive && answer.packet.ttl
                 && (std::get<1>(round->score) || !lines.contains(round->source))) {
                 if (preferences.size() >= 1024) preferences.erase(preferences.begin());
                 preferences[host] = {round->source, QDeadlineTimer(1000 * int(answer.packet.ttl))};
