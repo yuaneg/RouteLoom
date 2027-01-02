@@ -418,13 +418,19 @@ struct Panel:View{
         let process=Process()
         process.executableURL=binary
         process.arguments=[repair ? "--repair-helper" : "--install-helper"]
+        let errors=Pipe()
+        process.standardError=errors
         installing=process
-        process.terminationHandler={ [weak self] task in
+        do{try process.run()}catch{installing=nil;showSetupFailure(restore:restore,reason:error.localizedDescription);return}
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let data=errors.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let reason=String(decoding:data,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
             DispatchQueue.main.async {
                 guard let self else{return}
                 self.installing=nil
-                guard task.terminationStatus==0 else{
-                    self.showSetupFailure(restore:restore)
+                guard process.terminationStatus==0 else{
+                    self.showSetupFailure(restore:restore,reason:reason)
                     return
                 }
                 UserDefaults.standard.removeObject(forKey:"helperRemoved")
@@ -442,9 +448,8 @@ struct Panel:View{
                 }
             }
         }
-        do{try process.run()}catch{installing=nil;showSetupFailure(restore:restore)}
     }
-    private func showSetupFailure(restore:Bool){
+    private func showSetupFailure(restore:Bool,reason:String=""){
         let alert=NSAlert()
         alert.alertStyle = .warning
         alert.messageText="网络助手尚未就绪"
@@ -453,6 +458,9 @@ struct Panel:View{
         2. 点击「重新授权」，在 macOS 弹窗中使用管理员账号确认。修复会重启共享助手，可能中断其他线路，保留配置和钥匙串。
         3. 如果没有弹窗或仍然失败，请查看「手动修复指引」。
         """
+        if !reason.isEmpty {
+            alert.informativeText += "\n\n失败详情：" + String(reason.prefix(400))
+        }
         alert.addButton(withTitle:"稍后")
         alert.addButton(withTitle:"重新授权")
         alert.addButton(withTitle:"手动修复指引")

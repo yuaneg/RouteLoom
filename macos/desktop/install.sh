@@ -10,6 +10,7 @@ name=@helperName@
 case "$name" in *@*) echo "请使用构建后的脚本" >&2; exit 1;; esac
 tool=/Library/PrivilegedHelperTools/$name
 plist=/Library/LaunchDaemons/$name.plist
+codesign --verify --deep --strict ../..
 plutil -lint network.plist
 codesign --verify --strict ../MacOS/@executableName@
 if [ ! -d /Library/PrivilegedHelperTools ]; then
@@ -17,6 +18,16 @@ if [ ! -d /Library/PrivilegedHelperTools ]; then
 fi
 install -o root -g wheel -m 755 ../MacOS/@executableName@ "$tool.new"
 install -o root -g wheel -m 644 network.plist "$plist.new"
+# Only prepare the two verified, root-owned staging files. Leave the app intact.
+cmp ../MacOS/@executableName@ "$tool.new"
+cmp network.plist "$plist.new"
+codesign --verify --strict "$tool.new"
+for file in "$tool.new" "$plist.new"; do
+    attrs=$(xattr "$file")
+    if printf '%s\n' "$attrs" | grep -Fxq com.apple.quarantine; then
+        xattr -d com.apple.quarantine "$file"
+    fi
+done
 if launchctl print "system/$name" >/dev/null 2>&1; then
     launchctl bootout "system/$name"
     tries=0
